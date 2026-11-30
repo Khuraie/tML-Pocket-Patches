@@ -62,6 +62,8 @@ public static class Patcher
 
     private static bool IsForeground => !Main.dedServ && Main.instance?.IsActive == true;
 
+    internal static int ActiveTargetFps => timingHook != null && IsForeground ? 120 : 60;
+
     private static void LoadContent(LoadOrig orig, CancellationToken token)
     {
         RemoveTiming();

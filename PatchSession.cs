@@ -34,6 +34,8 @@ public sealed class PatchSession : IDisposable
             bool enableGcTuning = enabled.Contains("mobile-perf-gc") || IsTruthyEnv("TML_PERF_GC_TUNING");
             if (enableGcTuning && Performance.GcTuningPatch.Initialize() != 0)
                 Console.WriteLine("[MobilePatches] GC tuning patch initialization failed; continuing with default GC behavior.");
+            if (Performance.AdpfPatch.Initialize(bridge) != 0)
+                Console.WriteLine("[MobilePatches] ADPF bridge patch initialization failed; continuing without ADPF hooks.");
             Console.WriteLine($"[MobilePatches] Ready; required=touch,fullscreen,console,resources,hosting; optional={string.Join(',', enabled)}; gcTuning={(enableGcTuning ? "on" : "off")}.");
             return session;
         }
@@ -63,6 +65,7 @@ public sealed class PatchSession : IDisposable
         var present = typeof(GraphicsDevice).GetMethod("Present", flags, null, Type.EmptyTypes, null)!;
         hooks.Add(new Hook(present, (PresentHook)((original, device) =>
         {
+            Performance.AdpfPatch.OnBeforePresent(bridge);
             if (FullscreenPresentPatch.PresentPrefix(device, bridge, out bool presented))
             {
                 original(device);
@@ -79,6 +82,7 @@ public sealed class PatchSession : IDisposable
     public void Dispose()
     {
         FrameStatistics.Unpublish();
+        Performance.AdpfPatch.Shutdown();
         Performance.GcTuningPatch.Shutdown();
         FrameRate.Patcher.Shutdown();
         Hosting.Patcher.Shutdown();
