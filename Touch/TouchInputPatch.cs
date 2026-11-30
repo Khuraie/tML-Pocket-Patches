@@ -1,5 +1,6 @@
 using System;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
 using MobileLauncher.Bootstrap.Compatibility;
@@ -22,6 +23,15 @@ internal static class TouchInputPatch
 {
     private const int NO_FINGER = -1;
 
+    private delegate void OnIsMouseVisibleChangedOrig(bool visible);
+    private delegate void OnIsMouseVisibleChangedHook(OnIsMouseVisibleChangedOrig orig, bool visible);
+    private delegate MouseState MouseGetStateOrig();
+    private delegate MouseState MouseGetStateHook(MouseGetStateOrig orig);
+    private delegate void DrawCursorOrig(Vector2 bonus, bool smart);
+    private delegate void DrawCursorHook(DrawCursorOrig orig, Vector2 bonus, bool smart);
+    private delegate void DrawCursorSingleOrig(SpriteBatch sb, Color color, float rot, float scale, Vector2 manualPosition, int cursorSlot, int specialMode);
+    private delegate void DrawCursorSingleHook(DrawCursorSingleOrig orig, SpriteBatch sb, Color color, float rot, float scale, Vector2 manualPosition, int cursorSlot, int specialMode);
+
     private static int _primaryFingerId = NO_FINGER;
     private static Vector2 _lastPosition;
     private static bool _touchPressed;
@@ -32,6 +42,7 @@ internal static class TouchInputPatch
     private static readonly FieldInfo _touchDeviceExists = typeof(TouchPanel).GetField(
         "TouchDeviceExists", BindingFlags.Static | BindingFlags.NonPublic)
         ?? throw new MissingFieldException("FNA TouchPanel.TouchDeviceExists not found");
+    private static readonly Action<bool> _setTouchDeviceExists = CreateStaticFieldSetter<bool>(_touchDeviceExists);
     private static long _pollCount, _mouseInputCalls;
     private static long _nextPoll;
     private static long _nextDiagnostic, _nextError;
@@ -47,30 +58,121 @@ internal static class TouchInputPatch
         var platform = typeof(TouchPanel).Assembly.GetType("Microsoft.Xna.Framework.SDL2_FNAPlatform", true)!;
         _touches = (TouchLocation[])typeof(TouchPanel).GetField("touches", flags)!.GetValue(null)!;
         _previousTouches = new TouchLocation[_touches.Length];
-        void Skip(MethodInfo target, Action action) => hooks.Add(new RuntimeMethodHook(target,
-            (_, _) => { action(); return null; }));
-        // FrameworkDispatcher runs repeatedly while FNA waits for its next tick.
-        // These two hot paths must avoid reflection dispatch and object[] allocation.
+        // FrameworkDispatcher and input hooks run every frame (or up to 1 kHz).
+        // Use strongly typed MonoMod hooks to avoid reflection dispatch, object[]
+        // allocations, and MouseState boxing.
         hooks.Add(new Hook(platform.GetMethod("UpdateTouchPanelState", flags)!,
             (Action<Action>)PollTouchStateHook));
         hooks.Add(new Hook(typeof(FrameworkDispatcher).GetMethod("Update", flags)!,
             (Action<Action>)DispatcherHook));
-        Skip(platform.GetMethod("OnIsMouseVisibleChanged", flags)!, () => HideNativeCursorPrefix());
-        Skip(typeof(PlayerInput).GetMethod("MouseInput", flags)!, () => PlayerInputMouseInputPrefix());
+        hooks.Add(new Hook(platform.GetMethod("OnIsMouseVisibleChanged", flags)!,
+            (OnIsMouseVisibleChangedHook)OnIsMouseVisibleChangedHookImpl));
+        hooks.Add(new Hook(typeof(PlayerInput).GetMethod("MouseInput", flags)!,
+            (Action<Action>)PlayerInputMouseInputHook));
         var getState = typeof(Mouse).GetMethod("GetState", flags, null, Type.EmptyTypes, null)!;
-        hooks.Add(new RuntimeMethodHook(getState, (_, _) =>
-        {
-            var state = default(MouseState);
-            MouseGetStatePostfix(ref state);
-            return state;
-        }));
+        hooks.Add(new Hook(getState, (MouseGetStateHook)MouseGetStateHookImpl));
         foreach (var type in new[] { typeof(Main), typeof(Terraria.Utils) })
+        {
             foreach (var method in type.GetMethods(flags).Where(method =>
                 method.Name is "DrawCursor" or "DrawCursorSingle" or "DrawInterface_36_Cursor"))
-                hooks.Add(new RuntimeMethodHook(method, (_, next) =>
-                    AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var visible) && visible
-                        ? next() : null));
+            {
+                hooks.Add(CreateCursorVisibilityHook(method));
+            }
+        }
         Patcher.Log($"Adapter applied; native contacts -> FNA -> MobileJoystick; capacity={_touches.Length}.");
+    }
+
+    private static Action<T> CreateStaticFieldSetter<T>(FieldInfo field)
+    {
+        try
+        {
+            var dm = new DynamicMethod(
+                $"Set_{field.DeclaringType?.Name}_{field.Name}",
+                typeof(void),
+                new[] { typeof(T) },
+                field.DeclaringType ?? typeof(TouchInputPatch),
+                skipVisibility: true);
+            var il = dm.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Stsfld, field);
+            il.Emit(OpCodes.Ret);
+            return dm.CreateDelegate<Action<T>>();
+        }
+        catch
+        {
+            return value => field.SetValue(null, value);
+        }
+    }
+
+    private static IDisposable CreateCursorVisibilityHook(MethodInfo method)
+    {
+        ParameterInfo[] parameters = method.GetParameters();
+        if (parameters.Length == 0 && method.ReturnType == typeof(void))
+        {
+            return new Hook(method, (Action<Action>)DrawCursorNoArgHook);
+        }
+
+        if (parameters.Length == 2 &&
+            parameters[0].ParameterType == typeof(Vector2) &&
+            parameters[1].ParameterType == typeof(bool) &&
+            method.ReturnType == typeof(void))
+        {
+            return new Hook(method, (DrawCursorHook)DrawCursorMainHook);
+        }
+
+        if (parameters.Length == 7 &&
+            parameters[0].ParameterType == typeof(SpriteBatch) &&
+            parameters[1].ParameterType == typeof(Color) &&
+            parameters[2].ParameterType == typeof(float) &&
+            parameters[3].ParameterType == typeof(float) &&
+            parameters[4].ParameterType == typeof(Vector2) &&
+            parameters[5].ParameterType == typeof(int) &&
+            parameters[6].ParameterType == typeof(int) &&
+            method.ReturnType == typeof(void))
+        {
+            return new Hook(method, (DrawCursorSingleHook)DrawCursorSingleHookImpl);
+        }
+
+        return new RuntimeMethodHook(method, (_, next) =>
+            ShouldShowMouseCursor() ? next() : null);
+    }
+
+    private static bool ShouldShowMouseCursor() =>
+        AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var visible) && visible;
+
+    private static void OnIsMouseVisibleChangedHookImpl(OnIsMouseVisibleChangedOrig orig, bool visible) =>
+        HideNativeCursorPrefix();
+
+    private static void PlayerInputMouseInputHook(Action original) => PlayerInputMouseInputPrefix();
+
+    private static MouseState MouseGetStateHookImpl(MouseGetStateOrig orig)
+    {
+        var state = default(MouseState);
+        MouseGetStatePostfix(ref state);
+        return state;
+    }
+
+    private static void DrawCursorNoArgHook(Action orig)
+    {
+        if (ShouldShowMouseCursor()) orig();
+    }
+
+    private static void DrawCursorMainHook(DrawCursorOrig orig, Vector2 bonus, bool smart)
+    {
+        if (ShouldShowMouseCursor()) orig(bonus, smart);
+    }
+
+    private static void DrawCursorSingleHookImpl(
+        DrawCursorSingleOrig orig,
+        SpriteBatch sb,
+        Color color,
+        float rot,
+        float scale,
+        Vector2 manualPosition,
+        int cursorSlot,
+        int specialMode)
+    {
+        if (ShouldShowMouseCursor()) orig(sb, color, rot, scale, manualPosition, cursorSlot, specialMode);
     }
 
     private static void PollTouchStateHook(Action original) => UpdateTouchPanelStatePrefix();
@@ -106,7 +208,7 @@ internal static class TouchInputPatch
     // mod hooks) running, including devices first discovered after startup.
     public static void FrameworkDispatcherUpdatePrefix()
     {
-        _touchDeviceExists.SetValue(null, true);
+        _setTouchDeviceExists(true);
     }
 
     private static void PollTouchState()
@@ -159,17 +261,20 @@ internal static class TouchInputPatch
             if (!stillDown)
                 _touches[written++] = new TouchLocation(previous.Id, TouchLocationState.Released, previous.Position, previous.State, previous.Position);
         }
-        bool edge = false;
-        for (int i = 0; i < written; i++)
-            edge |= _touches[i].State == TouchLocationState.Pressed || _touches[i].State == TouchLocationState.Released;
-        Patcher.Trace("fna-touch", () =>
+        if (Patcher.ShouldTrace("fna-touch"))
         {
+            bool edge = false;
+            for (int i = 0; i < written; i++)
+                edge |= _touches[i].State == TouchLocationState.Pressed || _touches[i].State == TouchLocationState.Released;
             string contacts = "";
             for (int i = 0; i < written; i++)
                 contacts += $" {_touches[i].Id}:{_touches[i].State}@{_touches[i].Position}";
-            return $"polls={_pollCount}, device={device}, active={activeCount}, written={written}, " +
-                $"display={TouchPanel.DisplayWidth}x{TouchPanel.DisplayHeight}, contacts=[{contacts.Trim()}]";
-        }, edge);
+            Patcher.TraceMessage(
+                "fna-touch",
+                $"polls={_pollCount}, device={device}, active={activeCount}, written={written}, " +
+                $"display={TouchPanel.DisplayWidth}x{TouchPanel.DisplayHeight}, contacts=[{contacts.Trim()}]",
+                edge);
+        }
     }
 
     private static long GetActiveTouchDevice()
@@ -217,12 +322,17 @@ internal static class TouchInputPatch
             if (pressed) _pressedSamples++; else _releasedSamples++;
             bool edge = pressed != _lastDiagnosticPressed;
             _lastDiagnosticPressed = pressed;
-            Patcher.Trace("adapter", () =>
-                $"calls={_mouseInputCalls}, pressSamples={_pressedSamples}, releaseSamples={_releasedSamples}, " +
-                $"selected={_primaryFingerId}, active={_touchInputActive}, pressed={pressed}, touch={position}, " +
-                $"rawScale={PlayerInput.RawMouseScale}, mouse={PlayerInput.MouseInfo.X},{PlayerInput.MouseInfo.Y}, " +
-                $"keys=[{string.Join(",", PlayerInput.MouseKeys)}], gameActive={Main.instance?.IsActive}, " +
-                $"menu={Main.gameMenu}/{Main.menuMode}, screen={Main.screenWidth}x{Main.screenHeight}", edge);
+            if (Patcher.ShouldTrace("adapter"))
+            {
+                Patcher.TraceMessage(
+                    "adapter",
+                    $"calls={_mouseInputCalls}, pressSamples={_pressedSamples}, releaseSamples={_releasedSamples}, " +
+                    $"selected={_primaryFingerId}, active={_touchInputActive}, pressed={pressed}, touch={position}, " +
+                    $"rawScale={PlayerInput.RawMouseScale}, mouse={PlayerInput.MouseInfo.X},{PlayerInput.MouseInfo.Y}, " +
+                    $"keys=[{string.Join(",", PlayerInput.MouseKeys)}], gameActive={Main.instance?.IsActive}, " +
+                    $"menu={Main.gameMenu}/{Main.menuMode}, screen={Main.screenWidth}x{Main.screenHeight}",
+                    edge);
+            }
             return false;
         }
         catch (Exception ex)
@@ -242,11 +352,16 @@ internal static class TouchInputPatch
         if (pressed) _finalPressedSamples++;
         bool edge = pressed != _lastFinalPressed;
         _lastFinalPressed = pressed;
-        Patcher.Trace("terraria-input", () =>
-            $"left={Main.mouseLeft}, leftRelease={Main.mouseLeftRelease}, " +
-            $"triggerLeft={PlayerInput.Triggers.Current.MouseLeft}, pressedSamples={_finalPressedSamples}, " +
-            $"mouse={Main.mouseX},{Main.mouseY}, inputMode={PlayerInput.CurrentInputMode}, " +
-            $"gameActive={Main.instance?.IsActive}, menu={Main.gameMenu}/{Main.menuMode}", edge);
+        if (Patcher.ShouldTrace("terraria-input"))
+        {
+            Patcher.TraceMessage(
+                "terraria-input",
+                $"left={Main.mouseLeft}, leftRelease={Main.mouseLeftRelease}, " +
+                $"triggerLeft={PlayerInput.Triggers.Current.MouseLeft}, pressedSamples={_finalPressedSamples}, " +
+                $"mouse={Main.mouseX},{Main.mouseY}, inputMode={PlayerInput.CurrentInputMode}, " +
+                $"gameActive={Main.instance?.IsActive}, menu={Main.gameMenu}/{Main.menuMode}",
+                edge);
+        }
     }
 
     public static void MouseGetStatePostfix(ref MouseState __result)

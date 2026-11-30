@@ -35,6 +35,10 @@ public sealed class PerfConfig
 
     public bool TileBatching { get; init; }
 
+    public bool HotLoopPooling { get; init; }
+
+    public bool SimdLightBlur { get; init; }
+
     public bool ThermalAutoStepDown { get; init; }
 
     public bool RustKernelsEnabled { get; init; }
@@ -127,6 +131,8 @@ public sealed class PerfConfig
                 MaxActiveDustBudget = ReadBudgetInt(fields, nameof(MaxActiveDustBudget), 0, MinDustBudget, MaxDustBudget),
                 LightingUpdateBudget = ReadBudgetInt(fields, nameof(LightingUpdateBudget), 0, MinLightingCadence, MaxLightingCadence),
                 TileBatching = ReadBool(fields, nameof(TileBatching), false),
+                HotLoopPooling = ReadBool(fields, nameof(HotLoopPooling), false),
+                SimdLightBlur = ReadBool(fields, nameof(SimdLightBlur), false),
                 ThermalAutoStepDown = ReadBool(fields, nameof(ThermalAutoStepDown), false),
                 RustKernelsEnabled = ReadBool(fields, nameof(RustKernelsEnabled), false),
             };
@@ -145,6 +151,8 @@ public sealed class PerfConfig
         $"dustBudget={MaxActiveDustBudget}, " +
         $"lightingBudget={LightingUpdateBudget}, " +
         $"tileBatch={OnOff(TileBatching)}, " +
+        $"hotLoopPool={OnOff(HotLoopPooling)}, " +
+        $"simdLight={OnOff(SimdLightBlur)}, " +
         $"thermalStep={OnOff(ThermalAutoStepDown)}, " +
         $"rustKernels={OnOff(RustKernelsEnabled)}";
 

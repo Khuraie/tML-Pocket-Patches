@@ -221,6 +221,16 @@ public static class PerfPatchManager
         {
             RegisterModHook(hook);
         }
+
+        foreach (IDisposable hook in HotLoopPoolingPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in TileDrawBatchPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
     }
 
     internal static void RegisterModHook(IDisposable hook)

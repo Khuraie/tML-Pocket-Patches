@@ -1,0 +1,803 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+using Mono.Cecil;
+using MonoMod.Cil;
+using MonoMod.RuntimeDetour;
+using ReLogic.Graphics;
+using ReLogic.Threading;
+using Terraria;
+using Terraria.GameContent;
+using Terraria.GameContent.Drawing;
+using Terraria.GameInput;
+using Terraria.Graphics.Light;
+using Terraria.ModLoader;
+using Terraria.Utilities;
+using CecilOpCodes = Mono.Cecil.Cil.OpCodes;
+using EmitOpCodes = System.Reflection.Emit.OpCodes;
+
+namespace MobileLauncher.Patches.Performance;
+
+/// <summary>
+/// Profile-guided hot-loop allocation, syscall, and reflection eliminations:
+/// caches repeated controls asset/reflection queries, pools per-frame tile/wall
+/// <see cref="Stopwatch"/> and <see cref="DepthStencilState"/> allocations (guarded by
+/// <see cref="IlConflictGuard"/>), span-caches <c>Main.DrawFPS</c> formatting, and
+/// optionally accelerates <see cref="LightMap.BlurLine"/> with <see cref="Vector128{T}"/> SIMD.
+/// </summary>
+public static class HotLoopPoolingPatch
+{
+    private const long UiTextureAvailableCacheMs = 5000;
+    private const float LightBlurThreshold = 0.0185f;
+    private const BindingFlags AnyFlags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+    private delegate bool BoolOrig();
+    private delegate bool BoolHook(BoolOrig orig);
+    private delegate object? StaticObjOrig();
+    private delegate object? StaticObjHook(StaticObjOrig orig);
+    private delegate void DrawFpsOrig(Main main);
+    private delegate void DrawFpsHook(DrawFpsOrig orig, Main main);
+    private delegate void LightMapClearOrig(LightMap self);
+    private delegate void LightMapClearHook(LightMapClearOrig orig, LightMap self);
+    private delegate void BlurPassOrig(LightMap self);
+    private delegate void BlurPassHook(BlurPassOrig orig, LightMap self);
+
+    private sealed class BlurPassWork
+    {
+        public Vector3[] Colors = Array.Empty<Vector3>();
+        public LightMaskMode[] Mask = Array.Empty<LightMaskMode>();
+        public int Width;
+        public int Height;
+        public int NonVisiblePadding;
+        public Vector128<float> AirDecay;
+        public Vector128<float> SolidDecay;
+        public Vector128<float> WaterDecay;
+        public Vector128<float> HoneyDecay;
+        public FastRandom Random;
+    }
+
+    private static readonly BlurPassWork SharedBlurWork = new();
+    private static readonly ParallelForAction BlurColumnsAction = BlurColumnsRange;
+    private static readonly ParallelForAction BlurRowsAction = BlurRowsRange;
+
+    private static readonly Vector128<float> RgbLaneMask = Vector128.Create(~0u, ~0u, ~0u, 0u).AsSingle();
+    private static readonly Vector128<float> MinLightVec = Vector128.Create(LightBlurThreshold);
+
+    private static readonly Stopwatch TileDrawStopwatch = new();
+    private static readonly Stopwatch WallDrawStopwatch = new();
+    private static DepthStencilState? _cachedDepthEnabledState;
+
+    private static long _uiTextureAvailableExpiresAt;
+    private static bool _uiTextureAvailableCached;
+
+    private static Func<object?>? _recipeBrowserGetter;
+    private static Type? _cachedCalamityPlayerType;
+    private static int _cachedCalamityPlayerIndex = -1;
+
+    private static int _lastFpsValue = int.MinValue;
+    private static int _lastLiquidCount = int.MinValue;
+    private static int _lastGfxQualityPercent = int.MinValue;
+    private static string? _lastDebugWords;
+    private static string _cachedFpsText = string.Empty;
+
+    private static Func<LightMap, Vector3[]>? _getLightColors;
+    private static Func<LightMap, LightMaskMode[]>? _getLightMask;
+    private static Func<LightMap, FastRandom>? _getLightRandom;
+
+    internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        var created = new List<IDisposable>();
+        if (!config.HotLoopPooling && !config.SimdLightBlur)
+        {
+            ResetState();
+            return created;
+        }
+
+        ResetState();
+
+        try
+        {
+            var hookOrder = new DetourConfig("app.com.tmlpocket.perf.hotloop", priority: 900);
+            int controlsOptimized = 0;
+            int ilOptimizations = 0;
+            bool simdActive = false;
+
+            if (config.HotLoopPooling)
+            {
+                if (TryInstallUiTextureAvailableCache(created, hookOrder))
+                {
+                    controlsOptimized++;
+                }
+
+                if (TryInstallRecipeBrowserGetter(created, hookOrder))
+                {
+                    controlsOptimized++;
+                }
+
+                if (TryInstallCalamityPlayerFastLookup(created, hookOrder))
+                {
+                    controlsOptimized++;
+                }
+
+                GuardedHookResult tileSwResult = IlConflictGuard.TryInstallILHook(
+                    "HotLoopPooling.TileDrawingStopwatch",
+                    PerfPatchManager.Method(
+                        typeof(TileDrawing),
+                        nameof(TileDrawing.Draw),
+                        typeof(bool), typeof(bool), typeof(bool), typeof(int)),
+                    TryApplyTileDrawStopwatchPool,
+                    config: hookOrder);
+                if (tileSwResult.Hook is not null)
+                {
+                    created.Add(tileSwResult.Hook);
+                    ilOptimizations++;
+                }
+
+                GuardedHookResult wallSwResult = IlConflictGuard.TryInstallILHook(
+                    "HotLoopPooling.WallDrawingStopwatch",
+                    PerfPatchManager.Method(typeof(WallDrawing), nameof(WallDrawing.DrawWalls)),
+                    TryApplyWallDrawStopwatchPool,
+                    config: hookOrder);
+                if (wallSwResult.Hook is not null)
+                {
+                    created.Add(wallSwResult.Hook);
+                    ilOptimizations++;
+                }
+
+                GuardedHookResult renderWallsDepthResult = IlConflictGuard.TryInstallILHook(
+                    "HotLoopPooling.RenderWallsDepthState",
+                    PerfPatchManager.Method(typeof(Main), "RenderWalls"),
+                    TryApplyRenderWallsDepthStateCache,
+                    config: hookOrder);
+                if (renderWallsDepthResult.Hook is not null)
+                {
+                    created.Add(renderWallsDepthResult.Hook);
+                    ilOptimizations++;
+                }
+
+                created.Add(new Hook(
+                    PerfPatchManager.Method(typeof(Main), "DrawFPS"),
+                    (DrawFpsHook)OnDrawFPS,
+                    hookOrder));
+            }
+
+            if (config.SimdLightBlur && TryEnsureLightMapAccessors())
+            {
+                created.Add(new Hook(
+                    PerfPatchManager.Method(typeof(LightMap), nameof(LightMap.Clear)),
+                    (LightMapClearHook)OnLightMapClear,
+                    hookOrder));
+                created.Add(new Hook(
+                    PerfPatchManager.Method(typeof(LightMap), "BlurPass"),
+                    (BlurPassHook)OnLightMapBlurPass,
+                    hookOrder));
+                simdActive = true;
+            }
+
+            created.Add(new StateResetDisposable());
+            Console.WriteLine(
+                $"[MobilePerfHotLoop] Active: hotLoopPool={(config.HotLoopPooling ? "on" : "off")} " +
+                $"(controls={controlsOptimized}, il={ilOptimizations}), " +
+                $"simdLight={(simdActive ? (Vector128.IsHardwareAccelerated ? "on:vector128-hw" : "on:vector128-sw") : "off")}.");
+            return created;
+        }
+        catch
+        {
+            for (int i = created.Count - 1; i >= 0; i--)
+            {
+                created[i].Dispose();
+            }
+
+            ResetState();
+            throw;
+        }
+    }
+
+    internal static Stopwatch GetTileDrawStopwatch()
+    {
+        TileDrawStopwatch.Reset();
+        return TileDrawStopwatch;
+    }
+
+    internal static Stopwatch GetWallDrawStopwatch()
+    {
+        WallDrawStopwatch.Reset();
+        return WallDrawStopwatch;
+    }
+
+    internal static DepthStencilState GetDepthEnabledState()
+    {
+        DepthStencilState? state = _cachedDepthEnabledState;
+        if (state is null || state.IsDisposed)
+        {
+            state = new DepthStencilState
+            {
+                DepthBufferEnable = true,
+            };
+            _cachedDepthEnabledState = state;
+        }
+
+        return state;
+    }
+
+    internal static string FormatFpsReadout(int frameRate, int totalLiquids, int gfxQualityPercent, string? debugWords)
+    {
+        if (frameRate == _lastFpsValue &&
+            totalLiquids == _lastLiquidCount &&
+            gfxQualityPercent == _lastGfxQualityPercent &&
+            string.Equals(debugWords, _lastDebugWords, StringComparison.Ordinal))
+        {
+            return _cachedFpsText;
+        }
+
+        Span<char> buffer = stackalloc char[128];
+        int pos = 0;
+
+        if (frameRate.TryFormat(buffer, out int written))
+        {
+            pos += written;
+        }
+
+        AppendLiteral(buffer, ref pos, " (");
+        if (totalLiquids.TryFormat(buffer[pos..], out written))
+        {
+            pos += written;
+        }
+
+        AppendLiteral(buffer, ref pos, ") (");
+        if (gfxQualityPercent.TryFormat(buffer[pos..], out written))
+        {
+            pos += written;
+        }
+
+        AppendLiteral(buffer, ref pos, "%) ");
+
+        string formatted;
+        if (string.IsNullOrEmpty(debugWords))
+        {
+            formatted = new string(buffer[..pos]);
+        }
+        else if (pos + debugWords.Length <= buffer.Length)
+        {
+            debugWords.AsSpan().CopyTo(buffer[pos..]);
+            formatted = new string(buffer[..(pos + debugWords.Length)]);
+        }
+        else
+        {
+            formatted = string.Concat(buffer[..pos], debugWords);
+        }
+
+        _lastFpsValue = frameRate;
+        _lastLiquidCount = totalLiquids;
+        _lastGfxQualityPercent = gfxQualityPercent;
+        _lastDebugWords = debugWords;
+        _cachedFpsText = formatted;
+        return formatted;
+    }
+
+    internal static bool TryApplyTileDrawStopwatchPool(ILContext il) =>
+        TryReplaceStopwatchCtor(il, PerfPatchManager.Method(typeof(HotLoopPoolingPatch), nameof(GetTileDrawStopwatch)));
+
+    internal static bool TryApplyWallDrawStopwatchPool(ILContext il) =>
+        TryReplaceStopwatchCtor(il, PerfPatchManager.Method(typeof(HotLoopPoolingPatch), nameof(GetWallDrawStopwatch)));
+
+    internal static bool TryApplyRenderWallsDepthStateCache(ILContext il)
+    {
+        var cursor = new ILCursor(il);
+        if (!cursor.TryGotoNext(
+                MoveType.Before,
+                i => i.MatchNewobj(typeof(DepthStencilState)),
+                i => i.OpCode == CecilOpCodes.Dup,
+                i => i.MatchLdcI4(1),
+                i => i.MatchCallvirt(typeof(DepthStencilState), "set_DepthBufferEnable")))
+        {
+            return false;
+        }
+
+        // Replace `new DepthStencilState { DepthBufferEnable = true }` while keeping
+        // any branch labels pointing at the first instruction intact.
+        cursor.Next!.OpCode = CecilOpCodes.Call;
+        cursor.Next.Operand = il.Import(PerfPatchManager.Method(typeof(HotLoopPoolingPatch), nameof(GetDepthEnabledState)));
+        cursor.Index++;
+        cursor.RemoveRange(3);
+        return true;
+    }
+
+    internal static void BlurLineSimd(
+        Vector3[] colors,
+        LightMaskMode[] mask,
+        int startIndex,
+        int endIndex,
+        int stride,
+        Vector128<float> airVec,
+        Vector128<float> solidVec,
+        Vector128<float> waterVec,
+        Vector128<float> honeyVec,
+        FastRandom random)
+    {
+        ref Vector3 colorsRef = ref MemoryMarshal.GetArrayDataReference(colors);
+        ref LightMaskMode maskRef = ref MemoryMarshal.GetArrayDataReference(mask);
+        int lastSafeSimdIndex = colors.Length - 2;
+
+        Vector128<float> light = Vector128<float>.Zero;
+        Vector128<float> active = RgbLaneMask;
+        int stopIndex = endIndex + stride;
+
+        for (int i = startIndex; i != stopIndex; i += stride)
+        {
+            ref Vector3 col = ref Unsafe.Add(ref colorsRef, i);
+            Vector128<float> tileColor = i <= lastSafeSimdIndex
+                ? Unsafe.As<Vector3, Vector128<float>>(ref col)
+                : Vector128.Create(col.X, col.Y, col.Z, 0f);
+
+            Vector128<float> takeTile = Vector128.BitwiseAnd(Vector128.LessThan(light, tileColor), RgbLaneMask);
+            light = Vector128.ConditionalSelect(takeTile, tileColor, light);
+            active = Vector128.BitwiseOr(active, takeTile);
+
+            Vector128<float> elseActive = Vector128.AndNot(active, takeTile);
+            Vector128<float> belowMin = Vector128.LessThan(light, MinLightVec);
+            active = Vector128.AndNot(active, Vector128.BitwiseAnd(elseActive, belowMin));
+
+            Vector128<float> writeBack = Vector128.AndNot(elseActive, belowMin);
+            if (writeBack.ExtractMostSignificantBits() != 0)
+            {
+                Vector128<float> updated = Vector128.ConditionalSelect(writeBack, light, tileColor);
+                Unsafe.As<Vector3, Vector64<float>>(ref col) = updated.GetLower();
+                col.Z = updated.GetElement(2);
+            }
+
+            if (active.ExtractMostSignificantBits() == 0)
+            {
+                continue;
+            }
+
+            switch (Unsafe.Add(ref maskRef, i))
+            {
+                case LightMaskMode.None:
+                    light = Vector128.ConditionalSelect(active, Vector128.Multiply(light, airVec), light);
+                    break;
+                case LightMaskMode.Solid:
+                    light = Vector128.ConditionalSelect(active, Vector128.Multiply(light, solidVec), light);
+                    break;
+                case LightMaskMode.Water:
+                {
+                    float shimmer = random.WithModifier((ulong)i).Next(98, 100) / 100f;
+                    Vector128<float> waterStep = Vector128.Multiply(waterVec, Vector128.Create(shimmer));
+                    light = Vector128.ConditionalSelect(active, Vector128.Multiply(light, waterStep), light);
+                    break;
+                }
+                case LightMaskMode.Honey:
+                    light = Vector128.ConditionalSelect(active, Vector128.Multiply(light, honeyVec), light);
+                    break;
+            }
+        }
+    }
+
+    private static void BlurColumnsRange(int start, int end, object context)
+    {
+        var work = (BlurPassWork)context;
+        int height = work.Height;
+        int pad = work.NonVisiblePadding;
+        int forwardEndOffset = height - 1 - pad;
+        int reverseStartOffset = height - 1;
+
+        for (int x = start; x < end; x++)
+        {
+            int colBase = x * height;
+            BlurLineSimd(
+                work.Colors,
+                work.Mask,
+                colBase,
+                colBase + forwardEndOffset,
+                1,
+                work.AirDecay,
+                work.SolidDecay,
+                work.WaterDecay,
+                work.HoneyDecay,
+                work.Random);
+            BlurLineSimd(
+                work.Colors,
+                work.Mask,
+                colBase + reverseStartOffset,
+                colBase + pad,
+                -1,
+                work.AirDecay,
+                work.SolidDecay,
+                work.WaterDecay,
+                work.HoneyDecay,
+                work.Random);
+        }
+    }
+
+    private static void BlurRowsRange(int start, int end, object context)
+    {
+        var work = (BlurPassWork)context;
+        int width = work.Width;
+        int height = work.Height;
+        int pad = work.NonVisiblePadding;
+        int forwardEndCol = (width - 1 - pad) * height;
+        int reverseStartCol = (width - 1) * height;
+        int reverseEndCol = pad * height;
+
+        for (int y = start; y < end; y++)
+        {
+            BlurLineSimd(
+                work.Colors,
+                work.Mask,
+                y,
+                forwardEndCol + y,
+                height,
+                work.AirDecay,
+                work.SolidDecay,
+                work.WaterDecay,
+                work.HoneyDecay,
+                work.Random);
+            BlurLineSimd(
+                work.Colors,
+                work.Mask,
+                reverseStartCol + y,
+                reverseEndCol + y,
+                -height,
+                work.AirDecay,
+                work.SolidDecay,
+                work.WaterDecay,
+                work.HoneyDecay,
+                work.Random);
+        }
+    }
+
+    private static bool TryReplaceStopwatchCtor(ILContext il, MethodInfo replacement)
+    {
+        var cursor = new ILCursor(il);
+        if (!cursor.TryGotoNext(
+                MoveType.Before,
+                i => i.MatchNewobj(typeof(Stopwatch))))
+        {
+            return false;
+        }
+
+        cursor.Next!.OpCode = CecilOpCodes.Call;
+        cursor.Next.Operand = il.Import(replacement);
+        return true;
+    }
+
+    private static void OnDrawFPS(DrawFpsOrig orig, Main main)
+    {
+        if (!Main.showFrameRate)
+        {
+            return;
+        }
+
+        if (Main.spriteBatch is null || FontAssets.MouseText?.Value is null)
+        {
+            orig(main);
+            return;
+        }
+
+        string text = FormatFpsReadout(
+            Main.frameRate,
+            Liquid.numLiquid + LiquidBuffer.numLiquidBuffer,
+            (int)(Main.gfxQuality * 100f),
+            Main.debugWords);
+
+        int y = Main.gameMenu ? 4 : Main.screenHeight - 24;
+        var position = new Vector2(4f, y);
+        Vector2 measured = FontAssets.MouseText.Value.MeasureString(text);
+        if (PlayerInput.SettingsForUI.ShowGamepadHints && !Main.gameMenu)
+        {
+            position.X = (Main.screenWidth - 4) - measured.X;
+        }
+
+        byte c = Main.mouseTextColor;
+        Main.spriteBatch.DrawString(
+            FontAssets.MouseText.Value,
+            text,
+            position,
+            new Color(c, c, c, c),
+            0f,
+            Vector2.Zero,
+            1f,
+            SpriteEffects.None,
+            0f);
+    }
+
+    private static void OnLightMapClear(LightMapClearOrig orig, LightMap self)
+    {
+        Vector3[]? colors = _getLightColors?.Invoke(self);
+        LightMaskMode[]? mask = _getLightMask?.Invoke(self);
+        if (colors is null || mask is null)
+        {
+            orig(self);
+            return;
+        }
+
+        Array.Clear(colors, 0, colors.Length);
+        Array.Clear(mask, 0, mask.Length);
+    }
+
+    private static void OnLightMapBlurPass(BlurPassOrig orig, LightMap self)
+    {
+        Vector3[]? colors = _getLightColors?.Invoke(self);
+        LightMaskMode[]? mask = _getLightMask?.Invoke(self);
+        int width = self.Width;
+        int height = self.Height;
+        int pad = self.NonVisiblePadding;
+
+        if (colors is null || mask is null || _getLightRandom is null ||
+            width <= 0 || height <= 0 ||
+            pad < 0 || pad >= width || pad >= height ||
+            width * height > colors.Length || colors.Length != mask.Length)
+        {
+            orig(self);
+            return;
+        }
+
+        Vector3 water = self.LightDecayThroughWater;
+        Vector3 honey = self.LightDecayThroughHoney;
+        BlurPassWork work = SharedBlurWork;
+        work.Colors = colors;
+        work.Mask = mask;
+        work.Width = width;
+        work.Height = height;
+        work.NonVisiblePadding = pad;
+        work.AirDecay = Vector128.Create(self.LightDecayThroughAir);
+        work.SolidDecay = Vector128.Create(self.LightDecayThroughSolid);
+        work.WaterDecay = Vector128.Create(water.X, water.Y, water.Z, 0f);
+        work.HoneyDecay = Vector128.Create(honey.X, honey.Y, honey.Z, 0f);
+        work.Random = _getLightRandom(self);
+
+        FastParallel.For(0, width, BlurColumnsAction, work);
+        FastParallel.For(0, height, BlurRowsAction, work);
+    }
+
+    private static bool TryInstallUiTextureAvailableCache(List<IDisposable> created, DetourConfig hookOrder)
+    {
+        Type? assetsType = FindLoadedType("MobileJoystick.UiTextureAssets");
+        MethodInfo? getter = assetsType?.GetMethod("get_Available", AnyFlags, null, Type.EmptyTypes, null);
+        if (getter is null || getter.ReturnType != typeof(bool) || !getter.IsStatic)
+        {
+            return false;
+        }
+
+        created.Add(new Hook(getter, (BoolHook)OnUiTextureAssetsAvailable, hookOrder));
+        return true;
+    }
+
+    private static bool OnUiTextureAssetsAvailable(BoolOrig orig)
+    {
+        long now = Environment.TickCount64;
+        if (now < _uiTextureAvailableExpiresAt)
+        {
+            return _uiTextureAvailableCached;
+        }
+
+        bool value = orig();
+        _uiTextureAvailableCached = value;
+        _uiTextureAvailableExpiresAt = now + UiTextureAvailableCacheMs;
+        return value;
+    }
+
+    private static bool TryInstallRecipeBrowserGetter(List<IDisposable> created, DetourConfig hookOrder)
+    {
+        Type? externalUiType = FindLoadedType("MobileJoystick.MobileExternalUiSystem");
+        MethodInfo? getter = externalUiType?.GetMethod("get_RecipeBrowserRoot", AnyFlags, null, Type.EmptyTypes, null);
+        FieldInfo? instanceFieldHolder = externalUiType?.GetField("recipeBrowserInstance", AnyFlags);
+        if (getter is null || !getter.IsStatic || instanceFieldHolder is null)
+        {
+            return false;
+        }
+
+        if (instanceFieldHolder.GetValue(null) is not FieldInfo targetStaticField || !targetStaticField.IsStatic)
+        {
+            return false;
+        }
+
+        _recipeBrowserGetter = CreateStaticFieldGetter(targetStaticField);
+        if (_recipeBrowserGetter is null)
+        {
+            return false;
+        }
+
+        created.Add(new Hook(getter, (StaticObjHook)OnGetRecipeBrowserRoot, hookOrder));
+        return true;
+    }
+
+    private static object? OnGetRecipeBrowserRoot(StaticObjOrig orig) =>
+        _recipeBrowserGetter is not null ? _recipeBrowserGetter() : orig();
+
+    private static bool TryInstallCalamityPlayerFastLookup(List<IDisposable> created, DetourConfig hookOrder)
+    {
+        Type? calamityUiType = FindLoadedType("MobileJoystick.MobileCalamityUiSystem");
+        MethodInfo? getter = calamityUiType?.GetMethod("get_CalamityPlayer", AnyFlags, null, Type.EmptyTypes, null);
+        if (getter is null || !getter.IsStatic || getter.ReturnType != typeof(object))
+        {
+            return false;
+        }
+
+        created.Add(new Hook(getter, (StaticObjHook)OnGetCalamityPlayer, hookOrder));
+        return true;
+    }
+
+    private static object? OnGetCalamityPlayer(StaticObjOrig orig)
+    {
+        Player? localPlayer = Main.LocalPlayer;
+        if (localPlayer is null)
+        {
+            return null;
+        }
+
+        RefReadOnlyArray<ModPlayer> players = localPlayer.ModPlayers;
+        Type? targetType = _cachedCalamityPlayerType;
+        int cachedIndex = _cachedCalamityPlayerIndex;
+
+        if (targetType is not null)
+        {
+            if ((uint)cachedIndex < (uint)players.Length && players[cachedIndex].GetType() == targetType)
+            {
+                return players[cachedIndex];
+            }
+
+            for (int i = 0; i < players.Length; i++)
+            {
+                if (players[i].GetType() == targetType)
+                {
+                    _cachedCalamityPlayerIndex = i;
+                    return players[i];
+                }
+            }
+
+            return null;
+        }
+
+        object? found = orig();
+        if (found is not null)
+        {
+            Type foundType = found.GetType();
+            _cachedCalamityPlayerType = foundType;
+            for (int i = 0; i < players.Length; i++)
+            {
+                if (ReferenceEquals(players[i], found))
+                {
+                    _cachedCalamityPlayerIndex = i;
+                    break;
+                }
+            }
+        }
+
+        return found;
+    }
+
+    private static bool TryEnsureLightMapAccessors()
+    {
+        if (_getLightColors is not null && _getLightMask is not null && _getLightRandom is not null)
+        {
+            return true;
+        }
+
+        FieldInfo? colorsField = typeof(LightMap).GetField("_colors", AnyFlags);
+        FieldInfo? maskField = typeof(LightMap).GetField("_mask", AnyFlags);
+        FieldInfo? randomField = typeof(LightMap).GetField("_random", AnyFlags);
+        if (colorsField is null || maskField is null || randomField is null)
+        {
+            return false;
+        }
+
+        _getLightColors = CreateInstanceFieldGetter<LightMap, Vector3[]>(colorsField);
+        _getLightMask = CreateInstanceFieldGetter<LightMap, LightMaskMode[]>(maskField);
+        _getLightRandom = CreateInstanceFieldGetter<LightMap, FastRandom>(randomField);
+        return _getLightColors is not null && _getLightMask is not null && _getLightRandom is not null;
+    }
+
+    private static Type? FindLoadedType(string fullName)
+    {
+        foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            Type? type = assembly.GetType(fullName, throwOnError: false);
+            if (type is not null)
+            {
+                return type;
+            }
+        }
+
+        return null;
+    }
+
+    private static Func<object?>? CreateStaticFieldGetter(FieldInfo field)
+    {
+        try
+        {
+            var dm = new DynamicMethod(
+                $"GetStatic_{field.DeclaringType?.Name}_{field.Name}",
+                typeof(object),
+                Type.EmptyTypes,
+                field.DeclaringType ?? typeof(HotLoopPoolingPatch),
+                skipVisibility: true);
+            ILGenerator il = dm.GetILGenerator();
+            il.Emit(EmitOpCodes.Ldsfld, field);
+            if (field.FieldType.IsValueType)
+            {
+                il.Emit(EmitOpCodes.Box, field.FieldType);
+            }
+
+            il.Emit(EmitOpCodes.Ret);
+            return dm.CreateDelegate<Func<object?>>();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static Func<TOwner, TField>? CreateInstanceFieldGetter<TOwner, TField>(FieldInfo field)
+    {
+        try
+        {
+            var dm = new DynamicMethod(
+                $"GetField_{typeof(TOwner).Name}_{field.Name}",
+                typeof(TField),
+                new[] { typeof(TOwner) },
+                typeof(TOwner),
+                skipVisibility: true);
+            ILGenerator il = dm.GetILGenerator();
+            il.Emit(EmitOpCodes.Ldarg_0);
+            il.Emit(EmitOpCodes.Ldfld, field);
+            il.Emit(EmitOpCodes.Ret);
+            return dm.CreateDelegate<Func<TOwner, TField>>();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void AppendLiteral(Span<char> buffer, ref int pos, ReadOnlySpan<char> literal)
+    {
+        if (pos + literal.Length <= buffer.Length)
+        {
+            literal.CopyTo(buffer[pos..]);
+            pos += literal.Length;
+        }
+    }
+
+    private static void ResetState()
+    {
+        _uiTextureAvailableExpiresAt = 0;
+        _uiTextureAvailableCached = false;
+        _recipeBrowserGetter = null;
+        _cachedCalamityPlayerType = null;
+        _cachedCalamityPlayerIndex = -1;
+        _lastFpsValue = int.MinValue;
+        _lastLiquidCount = int.MinValue;
+        _lastGfxQualityPercent = int.MinValue;
+        _lastDebugWords = null;
+        _cachedFpsText = string.Empty;
+
+        DepthStencilState? state = _cachedDepthEnabledState;
+        _cachedDepthEnabledState = null;
+        if (state is not null && !state.IsDisposed)
+        {
+            try
+            {
+                state.Dispose();
+            }
+            catch
+            {
+                // Ignore graphics device teardown races on unload.
+            }
+        }
+    }
+
+    private sealed class StateResetDisposable : IDisposable
+    {
+        public void Dispose() => ResetState();
+    }
+}
