@@ -41,6 +41,12 @@ public sealed class PerfConfig
 
     public bool SimdLightBlur { get; init; }
 
+    public bool BigLittleParallelTuning { get; init; }
+
+    public bool AssetLookupCache { get; init; }
+
+    public bool OffscreenVisualDrawCulling { get; init; }
+
     public bool ThermalAutoStepDown { get; init; }
 
     public bool RustKernelsEnabled { get; init; }
@@ -136,6 +142,9 @@ public sealed class PerfConfig
                 SpriteBatchFastPath = ReadBool(fields, nameof(SpriteBatchFastPath), false),
                 HotLoopPooling = ReadBool(fields, nameof(HotLoopPooling), false),
                 SimdLightBlur = ReadBool(fields, nameof(SimdLightBlur), false),
+                BigLittleParallelTuning = ReadBool(fields, nameof(BigLittleParallelTuning), false),
+                AssetLookupCache = ReadBool(fields, nameof(AssetLookupCache), false),
+                OffscreenVisualDrawCulling = ReadBool(fields, nameof(OffscreenVisualDrawCulling), false),
                 ThermalAutoStepDown = ReadBool(fields, nameof(ThermalAutoStepDown), false),
                 RustKernelsEnabled = ReadBool(fields, nameof(RustKernelsEnabled), false),
             };
@@ -157,6 +166,9 @@ public sealed class PerfConfig
         $"spriteBatchFast={OnOff(SpriteBatchFastPath)}, " +
         $"hotLoopPool={OnOff(HotLoopPooling)}, " +
         $"simdLight={OnOff(SimdLightBlur)}, " +
+        $"parallelTune={OnOff(BigLittleParallelTuning)}, " +
+        $"assetCache={OnOff(AssetLookupCache)}, " +
+        $"visualDrawCull={OnOff(OffscreenVisualDrawCulling)}, " +
         $"thermalStep={OnOff(ThermalAutoStepDown)}, " +
         $"rustKernels={OnOff(RustKernelsEnabled)}";
 

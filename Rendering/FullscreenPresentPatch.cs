@@ -8,45 +8,166 @@ namespace MobileLauncher.Patches.Rendering;
 
 internal static class FullscreenPresentPatch
 {
+    internal enum SurfaceBackend
+    {
+        Unknown,
+        Egl,
+        SdlGpu,
+    }
+
     private readonly record struct PresentSizes(
         Point Surface, Point Backbuffer, Point Viewport, Point Preferred, Point Screen,
         Point? ScreenTarget, Point? TileTarget);
 
+    private const long DisplaySizePollIntervalMs = 500;
+
     private static PresentSizes? _lastPresentSizes;
     private static int _presentLogCount;
+    private static bool? _isAndroidVideoDriver;
+    private static SurfaceBackend _surfaceBackend;
+    private static GraphicsDevice? _lastDevice;
+    private static IntPtr _lastWindow;
+    private static int _cachedDisplayWidth;
+    private static int _cachedDisplayHeight;
+    private static long _nextDisplayPollTickMs;
+    private static IntPtr _lastSyncedWindow;
+    private static int _lastSyncedWidth;
+    private static int _lastSyncedHeight;
+
+    internal static SurfaceBackend CachedSurfaceBackend => _surfaceBackend;
+
+    internal static void ResetCachedSurfaceState()
+    {
+        _lastPresentSizes = null;
+        _presentLogCount = 0;
+        _isAndroidVideoDriver = null;
+        _surfaceBackend = SurfaceBackend.Unknown;
+        _lastDevice = null;
+        _lastWindow = IntPtr.Zero;
+        _cachedDisplayWidth = 0;
+        _cachedDisplayHeight = 0;
+        _nextDisplayPollTickMs = 0;
+        _lastSyncedWindow = IntPtr.Zero;
+        _lastSyncedWidth = 0;
+        _lastSyncedHeight = 0;
+    }
+
+    private static bool IsAndroidVideoDriver()
+    {
+        if (_isAndroidVideoDriver is bool cached)
+        {
+            return cached;
+        }
+
+        string? driver = SDL2.SDL.SDL_GetCurrentVideoDriver();
+        if (string.IsNullOrEmpty(driver))
+        {
+            return false;
+        }
+
+        bool isAndroid = string.Equals(driver, "Android", StringComparison.Ordinal);
+        _isAndroidVideoDriver = isAndroid;
+        return isAndroid;
+    }
 
     internal static bool SynchronizeDrawableSize(IntPtr window, int width, int height)
     {
         if (window == IntPtr.Zero || width <= 0 || height <= 0)
+        {
             return false;
+        }
 
         SDL2.SDL.SDL_GL_GetDrawableSize(window, out int oldWidth, out int oldHeight);
         if (oldWidth == width && oldHeight == height)
+        {
+            _lastSyncedWindow = window;
+            _lastSyncedWidth = width;
+            _lastSyncedHeight = height;
             return false;
+        }
 
         // Android SDL2 reports its logical window size as the GL drawable size.
         // FNA3D must see the real Surface size to allocate a scaling backbuffer.
         SDL2.SDL.SDL_SetWindowSize(window, width, height);
         SDL2.SDL.SDL_GL_GetDrawableSize(window, out int newWidth, out int newHeight);
+        _lastSyncedWindow = window;
+        _lastSyncedWidth = newWidth;
+        _lastSyncedHeight = newHeight;
         bool changed = newWidth != oldWidth || newHeight != oldHeight;
         if (changed)
+        {
             Console.WriteLine($"[TModLoaderFullscreenPatch] SDL drawable synchronized: {oldWidth}x{oldHeight} -> {newWidth}x{newHeight}.");
+        }
+
         return changed;
     }
 
-    private static bool TryGetTargetSurfaceSize(IAndroidBridge bridge, out int width, out int height, out bool isEgl)
+    internal delegate bool EglSizeProbe(out int width, out int height);
+
+    private static readonly EglSizeProbe DefaultEglProbe = EglSurfaceSize.TryGetCurrentSurfaceSize;
+
+    internal static bool TryResolveSurfaceSize(
+        IAndroidBridge bridge,
+        bool allowLockSdlGpu,
+        long nowTickMs,
+        EglSizeProbe probeEgl,
+        out int width,
+        out int height,
+        out bool isEgl,
+        out bool polledFreshDisplaySize)
     {
-        if (EglSurfaceSize.TryGetCurrentSurfaceSize(out width, out height))
+        polledFreshDisplaySize = false;
+
+        if (_surfaceBackend == SurfaceBackend.SdlGpu)
         {
+            isEgl = false;
+            if (_cachedDisplayWidth > 0 && _cachedDisplayHeight > 0 && nowTickMs < _nextDisplayPollTickMs)
+            {
+                width = _cachedDisplayWidth;
+                height = _cachedDisplayHeight;
+                return true;
+            }
+
+            polledFreshDisplaySize = true;
+            if (bridge.TryGetDisplaySize(out width, out height) && width > 0 && height > 0)
+            {
+                _cachedDisplayWidth = width;
+                _cachedDisplayHeight = height;
+                _nextDisplayPollTickMs = nowTickMs + DisplaySizePollIntervalMs;
+                return true;
+            }
+
+            if (_cachedDisplayWidth > 0 && _cachedDisplayHeight > 0)
+            {
+                width = _cachedDisplayWidth;
+                height = _cachedDisplayHeight;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (probeEgl(out width, out height))
+        {
+            _surfaceBackend = SurfaceBackend.Egl;
             isEgl = true;
             return true;
         }
 
         // SDL_GPU Vulkan has no EGL surface; fall back to Android display bounds
         // so SDL window dimensions stay synchronized across scaled backbuffers.
+        polledFreshDisplaySize = true;
         if (bridge.TryGetDisplaySize(out width, out height) && width > 0 && height > 0)
         {
             isEgl = false;
+            _cachedDisplayWidth = width;
+            _cachedDisplayHeight = height;
+            if (allowLockSdlGpu && _surfaceBackend == SurfaceBackend.Unknown)
+            {
+                _surfaceBackend = SurfaceBackend.SdlGpu;
+                _nextDisplayPollTickMs = nowTickMs + DisplaySizePollIntervalMs;
+            }
+
             return true;
         }
 
@@ -54,10 +175,38 @@ internal static class FullscreenPresentPatch
         return false;
     }
 
+    private static bool TryGetTargetSurfaceSize(
+        IAndroidBridge bridge,
+        bool allowLockSdlGpu,
+        out int width,
+        out int height,
+        out bool isEgl,
+        out bool polledFreshDisplaySize)
+    {
+        return TryResolveSurfaceSize(
+            bridge,
+            allowLockSdlGpu,
+            Environment.TickCount64,
+            DefaultEglProbe,
+            out width,
+            out height,
+            out isEgl,
+            out polledFreshDisplaySize);
+    }
+
     public static void ResetPrefix(PresentationParameters presentationParameters, IAndroidBridge bridge)
     {
-        if (SDL2.SDL.SDL_GetCurrentVideoDriver() == "Android" &&
-            TryGetTargetSurfaceSize(bridge, out int width, out int height, out _))
+        // Always re-query display bounds and drawable size across a device reset.
+        _nextDisplayPollTickMs = 0;
+        _lastSyncedWindow = IntPtr.Zero;
+        if (presentationParameters.DeviceWindowHandle != _lastWindow)
+        {
+            _lastWindow = presentationParameters.DeviceWindowHandle;
+            _surfaceBackend = SurfaceBackend.Unknown;
+        }
+
+        if (IsAndroidVideoDriver() &&
+            TryGetTargetSurfaceSize(bridge, allowLockSdlGpu: false, out int width, out int height, out _, out _))
         {
             SynchronizeDrawableSize(presentationParameters.DeviceWindowHandle, width, height);
         }
@@ -68,14 +217,41 @@ internal static class FullscreenPresentPatch
         presented = false;
         try
         {
-            if (SDL2.SDL.SDL_GetCurrentVideoDriver() != "Android" ||
-                !TryGetTargetSurfaceSize(bridge, out int width, out int height, out bool isEgl))
+            if (!IsAndroidVideoDriver())
             {
                 return true;
             }
 
             var parameters = device.PresentationParameters;
-            if (SynchronizeDrawableSize(parameters.DeviceWindowHandle, width, height))
+            IntPtr window = parameters.DeviceWindowHandle;
+            if (!ReferenceEquals(device, _lastDevice) || window != _lastWindow)
+            {
+                _lastDevice = device;
+                _lastWindow = window;
+                _surfaceBackend = SurfaceBackend.Unknown;
+                _nextDisplayPollTickMs = 0;
+                _lastSyncedWindow = IntPtr.Zero;
+            }
+
+            if (!TryGetTargetSurfaceSize(
+                    bridge,
+                    allowLockSdlGpu: window != IntPtr.Zero,
+                    out int width,
+                    out int height,
+                    out bool isEgl,
+                    out bool polledFreshDisplaySize))
+            {
+                return true;
+            }
+
+            bool skipDrawableSync = !isEgl &&
+                !polledFreshDisplaySize &&
+                window != IntPtr.Zero &&
+                window == _lastSyncedWindow &&
+                width == _lastSyncedWidth &&
+                height == _lastSyncedHeight;
+
+            if (!skipDrawableSync && SynchronizeDrawableSize(window, width, height))
             {
                 // The initial device or a recreated Surface may precede a managed Reset.
                 // Rebuild with the corrected drawable size, then redraw on the next frame.
@@ -121,7 +297,7 @@ internal static class FullscreenPresentPatch
                 return true;
             }
 
-            device.Present(null, new Rectangle(0, 0, width, height), parameters.DeviceWindowHandle);
+            device.Present(null, new Rectangle(0, 0, width, height), window);
             presented = true;
             return false;
         }

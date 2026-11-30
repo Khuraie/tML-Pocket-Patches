@@ -369,12 +369,12 @@ public static class HotLoopPoolingPatch
                     light = Vector128.ConditionalSelect(active, Vector128.Multiply(light, solidVec), light);
                     break;
                 case LightMaskMode.Water:
-                {
-                    float shimmer = random.WithModifier((ulong)i).Next(98, 100) / 100f;
-                    Vector128<float> waterStep = Vector128.Multiply(waterVec, Vector128.Create(shimmer));
-                    light = Vector128.ConditionalSelect(active, Vector128.Multiply(light, waterStep), light);
-                    break;
-                }
+                    {
+                        float shimmer = random.WithModifier((ulong)i).Next(98, 100) / 100f;
+                        Vector128<float> waterStep = Vector128.Multiply(waterVec, Vector128.Create(shimmer));
+                        light = Vector128.ConditionalSelect(active, Vector128.Multiply(light, waterStep), light);
+                        break;
+                    }
                 case LightMaskMode.Honey:
                     light = Vector128.ConditionalSelect(active, Vector128.Multiply(light, honeyVec), light);
                     break;
@@ -555,8 +555,8 @@ public static class HotLoopPoolingPatch
         work.HoneyDecay = Vector128.Create(honey.X, honey.Y, honey.Z, 0f);
         work.Random = _getLightRandom(self);
 
-        FastParallel.For(0, width, BlurColumnsAction, work);
-        FastParallel.For(0, height, BlurRowsAction, work);
+        ParallelAndLockPatch.For(0, width, BlurColumnsAction, work);
+        ParallelAndLockPatch.For(0, height, BlurRowsAction, work);
     }
 
     private static bool TryInstallUiTextureAvailableCache(List<IDisposable> created, DetourConfig hookOrder)

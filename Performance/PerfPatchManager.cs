@@ -101,6 +101,7 @@ public static class PerfPatchManager
             }
 
             SyncGcTuning(config);
+            ParallelAndLockPatch.SyncAssetRepositoryHooks(config);
             Console.WriteLine($"[MobilePerfSuite] Ready: config={configPath}; {config.ToSummary()}.");
             return 0;
         }
@@ -135,6 +136,8 @@ public static class PerfPatchManager
             GcTuningPatch.Shutdown();
         }
 
+        ParallelAndLockPatch.ShutdownAssetRepositoryHooks();
+
         foreach (IDisposable hook in toDispose)
         {
             hook.Dispose();
@@ -144,6 +147,27 @@ public static class PerfPatchManager
     private static void OnModContentLoad(LoadOrig orig, CancellationToken token)
     {
         ClearModHooks();
+
+        if (!Main.dedServ)
+        {
+            IAndroidBridge? preBridge = null;
+            string? preOverridePath = null;
+            bool preEnabled;
+            lock (SyncLock)
+            {
+                preEnabled = _suiteEnabled;
+                preBridge = _bridge;
+                preOverridePath = _configPathOverride;
+            }
+
+            if (preEnabled)
+            {
+                string preConfigPath = preOverridePath ?? PerfConfig.ResolveConfigPath(preBridge, Main.SavePath);
+                PerfConfig preConfig = PerfConfig.LoadOrCreate(preConfigPath);
+                ParallelAndLockPatch.SyncAssetRepositoryHooks(preConfig);
+            }
+        }
+
         orig(token);
 
         if (Main.dedServ)
@@ -233,6 +257,11 @@ public static class PerfPatchManager
         }
 
         foreach (IDisposable hook in SpriteBatchFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in ParallelAndLockPatch.Install(config))
         {
             RegisterModHook(hook);
         }
