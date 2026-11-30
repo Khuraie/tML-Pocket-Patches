@@ -55,7 +55,7 @@ public sealed class PatchSession : IDisposable
         hooks.Add(new RuntimeMethodHook(reset, (args, next) =>
         {
             var parameters = (PresentationParameters)args[1];
-            FullscreenPresentPatch.ResetPrefix(parameters);
+            FullscreenPresentPatch.ResetPrefix(parameters, bridge);
             return next();
         }));
         // FNA's Game.EndDraw calls the parameterless overload directly; it does
@@ -63,7 +63,7 @@ public sealed class PatchSession : IDisposable
         var present = typeof(GraphicsDevice).GetMethod("Present", flags, null, Type.EmptyTypes, null)!;
         hooks.Add(new Hook(present, (PresentHook)((original, device) =>
         {
-            if (FullscreenPresentPatch.PresentPrefix(device, out bool presented))
+            if (FullscreenPresentPatch.PresentPrefix(device, bridge, out bool presented))
             {
                 original(device);
                 presented = true;

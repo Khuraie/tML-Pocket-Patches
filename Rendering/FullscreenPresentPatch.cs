@@ -1,6 +1,7 @@
 using System;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
+using MobileLauncher.Bootstrap.Platform;
 using Terraria;
 
 namespace MobileLauncher.Patches.Rendering;
@@ -33,22 +34,42 @@ internal static class FullscreenPresentPatch
         return changed;
     }
 
-    public static void ResetPrefix(PresentationParameters presentationParameters)
+    private static bool TryGetTargetSurfaceSize(IAndroidBridge bridge, out int width, out int height, out bool isEgl)
+    {
+        if (EglSurfaceSize.TryGetCurrentSurfaceSize(out width, out height))
+        {
+            isEgl = true;
+            return true;
+        }
+
+        // SDL_GPU Vulkan has no EGL surface; fall back to Android display bounds
+        // so SDL window dimensions stay synchronized across scaled backbuffers.
+        if (bridge.TryGetDisplaySize(out width, out height) && width > 0 && height > 0)
+        {
+            isEgl = false;
+            return true;
+        }
+
+        isEgl = false;
+        return false;
+    }
+
+    public static void ResetPrefix(PresentationParameters presentationParameters, IAndroidBridge bridge)
     {
         if (SDL2.SDL.SDL_GetCurrentVideoDriver() == "Android" &&
-            EglSurfaceSize.TryGetCurrentSurfaceSize(out int width, out int height))
+            TryGetTargetSurfaceSize(bridge, out int width, out int height, out _))
         {
             SynchronizeDrawableSize(presentationParameters.DeviceWindowHandle, width, height);
         }
     }
 
-    public static bool PresentPrefix(GraphicsDevice device, out bool presented)
+    public static bool PresentPrefix(GraphicsDevice device, IAndroidBridge bridge, out bool presented)
     {
         presented = false;
         try
         {
             if (SDL2.SDL.SDL_GetCurrentVideoDriver() != "Android" ||
-                !EglSurfaceSize.TryGetCurrentSurfaceSize(out int width, out int height))
+                !TryGetTargetSurfaceSize(bridge, out int width, out int height, out bool isEgl))
             {
                 return true;
             }
@@ -83,7 +104,7 @@ internal static class FullscreenPresentPatch
                     _presentLogCount++;
                     var scissor = device.ScissorRectangle;
                     Console.WriteLine(
-                        $"[TModLoaderFullscreenPatch] Present surface={width}x{height}, " +
+                        $"[TModLoaderFullscreenPatch] Present ({(isEgl ? "EGL" : "SDL_GPU")}) surface={width}x{height}, " +
                         $"backbuffer={parameters.BackBufferWidth}x{parameters.BackBufferHeight}, " +
                         $"viewport={viewport.X},{viewport.Y} {viewport.Width}x{viewport.Height}, " +
                         $"scissor={scissor.Width}x{scissor.Height}, " +
@@ -92,6 +113,12 @@ internal static class FullscreenPresentPatch
                         $"screenTarget={FormatSize(sizes.ScreenTarget)}, tileTarget={FormatSize(sizes.TileTarget)}."
                     );
                 }
+            }
+
+            if (!isEgl)
+            {
+                // SDLGPU_SwapBuffers blits fauxBackbufferColorTexture to the acquired Vulkan swapchain size.
+                return true;
             }
 
             device.Present(null, new Rectangle(0, 0, width, height), parameters.DeviceWindowHandle);
