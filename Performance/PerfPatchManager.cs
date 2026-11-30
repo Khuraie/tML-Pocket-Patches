@@ -212,9 +212,15 @@ public static class PerfPatchManager
 
     private static void InstallModLifecyclePatches(PerfConfig config)
     {
-        // P2.2 (ParticleBudgetPatch, LightingBudgetPatch) and P2.3 (HotLoopPoolingPatch, TileDrawBatchPatch)
-        // register guarded hooks here using IlConflictGuard.TryInstallILHook(...).
-        _ = config;
+        foreach (IDisposable hook in ParticleBudgetPatch.Install(config, () => AdpfPatch.CurrentThermalPressure))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in LightingBudgetPatch.Install(config, () => AdpfPatch.CurrentThermalPressure))
+        {
+            RegisterModHook(hook);
+        }
     }
 
     internal static void RegisterModHook(IDisposable hook)
@@ -246,7 +252,7 @@ public static class PerfPatchManager
         }
     }
 
-    private static MethodInfo Method(Type type, string name, params Type[] args) =>
+    internal static MethodInfo Method(Type type, string name, params Type[] args) =>
         type.GetMethod(
             name,
             BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,

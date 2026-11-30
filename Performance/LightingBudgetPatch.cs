@@ -1,0 +1,219 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using Microsoft.Xna.Framework;
+using MobileLauncher.Bootstrap.Platform;
+using MonoMod.RuntimeDetour;
+using Terraria;
+using Terraria.Graphics.Light;
+
+namespace MobileLauncher.Patches.Performance;
+
+/// <summary>
+/// Throttles per-frame <c>Main.DoLightTiles</c> refreshes according to
+/// <see cref="PerfConfig.LightingUpdateBudget"/> while always preserving immediate
+/// lighting updates on teleports, camera jumps, mode changes, and <c>Main.renderNow</c>.
+/// </summary>
+public static class LightingBudgetPatch
+{
+    private delegate void DoUpdateInWorldOrig(Main main, Stopwatch sw);
+    private delegate void DoUpdateInWorldHook(DoUpdateInWorldOrig orig, Main main, Stopwatch sw);
+    private delegate void DoLightTilesOrig(Main main);
+    private delegate void DoLightTilesHook(DoLightTilesOrig orig, Main main);
+
+    private static int _configuredLightingBudget;
+    private static bool _thermalAutoStepDown;
+    private static Func<AndroidThermalPressure>? _getThermalPressure;
+    private static AndroidThermalPressure _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
+
+    private static long _simTickCounter;
+    private static long _lastLightSimTick;
+    private static int _skippedCalls;
+    private static bool _hasLastLightState;
+    private static Vector2 _lastLightScreenPos;
+    private static LightMode _lastLightMode;
+
+    internal static IReadOnlyList<IDisposable> Install(PerfConfig config, Func<AndroidThermalPressure> getThermalPressure)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(getThermalPressure);
+
+        var created = new List<IDisposable>();
+        if (config.LightingUpdateBudget <= 0 && !config.ThermalAutoStepDown)
+        {
+            ResetState();
+            return created;
+        }
+
+        _configuredLightingBudget = config.LightingUpdateBudget;
+        _thermalAutoStepDown = config.ThermalAutoStepDown;
+        _getThermalPressure = getThermalPressure;
+        _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
+        _simTickCounter = 0;
+        _lastLightSimTick = 0;
+        _skippedCalls = 0;
+        _hasLastLightState = false;
+        _lastLightScreenPos = Vector2.Zero;
+        _lastLightMode = default;
+
+        try
+        {
+            var hookOrder = new DetourConfig("app.com.tmlpocket.perf.lighting", priority: 900);
+            created.Add(new Hook(
+                PerfPatchManager.Method(typeof(Main), "DoUpdateInWorld", typeof(Stopwatch)),
+                (DoUpdateInWorldHook)OnDoUpdateInWorld,
+                hookOrder));
+            created.Add(new Hook(
+                PerfPatchManager.Method(typeof(Main), "DoLightTiles"),
+                (DoLightTilesHook)OnDoLightTiles,
+                hookOrder));
+            created.Add(new StateResetDisposable());
+
+            Console.WriteLine(
+                $"[MobilePerfLighting] Active: lightingBudget={config.LightingUpdateBudget}, " +
+                $"thermalStep={(config.ThermalAutoStepDown ? "on" : "off")}.");
+            return created;
+        }
+        catch
+        {
+            for (int i = created.Count - 1; i >= 0; i--)
+            {
+                created[i].Dispose();
+            }
+
+            ResetState();
+            throw;
+        }
+    }
+
+    internal static int ComputeEffectiveLightingBudget(
+        int configuredBudget,
+        bool thermalAutoStepDown,
+        AndroidThermalPressure pressure)
+    {
+        int effective = configuredBudget > 0
+            ? Math.Clamp(configuredBudget, PerfConfig.MinLightingCadence, PerfConfig.MaxLightingCadence)
+            : 0;
+
+        if (!thermalAutoStepDown || pressure < AndroidThermalPressure.Throttling)
+        {
+            return effective;
+        }
+
+        return effective <= 0
+            ? PerfConfig.MinLightingCadence
+            : Math.Min(PerfConfig.MaxLightingCadence, effective + 1);
+    }
+
+    internal static bool ShouldRunLightingPass(
+        int effectiveBudget,
+        long currentSimTick,
+        long lastLightSimTick,
+        int skippedCalls,
+        bool hasLastState,
+        bool renderNow,
+        bool cameraJumped,
+        bool modeChanged)
+    {
+        if (effectiveBudget <= 0 || !hasLastState || renderNow || cameraJumped || modeChanged)
+        {
+            return true;
+        }
+
+        if (effectiveBudget == 1)
+        {
+            return currentSimTick != lastLightSimTick;
+        }
+
+        long simDelta = currentSimTick - lastLightSimTick;
+        if (simDelta >= effectiveBudget)
+        {
+            return true;
+        }
+
+        return skippedCalls >= effectiveBudget * 2;
+    }
+
+    internal static bool HasCameraJumped(Vector2 currentScreenPos, Vector2 lastScreenPos, int offScreenRange)
+    {
+        float threshold = Math.Max(128f, offScreenRange * 0.75f);
+        return Vector2.DistanceSquared(currentScreenPos, lastScreenPos) > threshold * threshold;
+    }
+
+    private static void OnDoUpdateInWorld(DoUpdateInWorldOrig orig, Main main, Stopwatch sw)
+    {
+        if (!Main.dedServ)
+        {
+            _simTickCounter++;
+        }
+
+        orig(main, sw);
+    }
+
+    private static void OnDoLightTiles(DoLightTilesOrig orig, Main main)
+    {
+        if (Main.dedServ || Main.gameMenu || Main.gamePaused || Main.drawSkip)
+        {
+            orig(main);
+            RecordLightPass();
+            return;
+        }
+
+        AndroidThermalPressure pressure = _getThermalPressure?.Invoke() ?? AndroidThermalPressure.Normal;
+        if (_thermalAutoStepDown && pressure != _lastLoggedThermalPressure)
+        {
+            _lastLoggedThermalPressure = pressure;
+            int loggedBudget = ComputeEffectiveLightingBudget(_configuredLightingBudget, true, pressure);
+            Console.WriteLine($"[MobilePerfLighting] Thermal pressure={pressure}; effectiveLightingBudget={loggedBudget}.");
+        }
+
+        int effectiveBudget = ComputeEffectiveLightingBudget(_configuredLightingBudget, _thermalAutoStepDown, pressure);
+        bool cameraJumped = _hasLastLightState && HasCameraJumped(Main.screenPosition, _lastLightScreenPos, Main.offScreenRange);
+        bool modeChanged = _hasLastLightState && Lighting.Mode != _lastLightMode;
+
+        if (ShouldRunLightingPass(
+                effectiveBudget,
+                _simTickCounter,
+                _lastLightSimTick,
+                _skippedCalls,
+                _hasLastLightState,
+                Main.renderNow,
+                cameraJumped,
+                modeChanged))
+        {
+            orig(main);
+            RecordLightPass();
+            return;
+        }
+
+        _skippedCalls++;
+    }
+
+    private static void RecordLightPass()
+    {
+        _lastLightSimTick = _simTickCounter;
+        _lastLightScreenPos = Main.screenPosition;
+        _lastLightMode = Lighting.Mode;
+        _hasLastLightState = true;
+        _skippedCalls = 0;
+    }
+
+    private static void ResetState()
+    {
+        _configuredLightingBudget = 0;
+        _thermalAutoStepDown = false;
+        _getThermalPressure = null;
+        _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
+        _simTickCounter = 0;
+        _lastLightSimTick = 0;
+        _skippedCalls = 0;
+        _hasLastLightState = false;
+        _lastLightScreenPos = Vector2.Zero;
+        _lastLightMode = default;
+    }
+
+    private sealed class StateResetDisposable : IDisposable
+    {
+        public void Dispose() => ResetState();
+    }
+}

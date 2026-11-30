@@ -1,0 +1,504 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+using MobileLauncher.Bootstrap.Platform;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+using MonoMod.Cil;
+using MonoMod.RuntimeDetour;
+using Terraria;
+using Terraria.DataStructures;
+using Terraria.Graphics.Renderers;
+
+namespace MobileLauncher.Patches.Performance;
+
+/// <summary>
+/// Provides opt-in off-screen culling for visual dust, gore, and world particles,
+/// plus a configurable soft dust budget with optional ADPF thermal step-down.
+/// </summary>
+public static class ParticleBudgetPatch
+{
+    internal const float DefaultDustCullMargin = 480f;
+    internal const float SpecialDustCullMargin = 1080f;
+    internal const float GoreSpawnMargin = 480f;
+    internal const float GoreDrawMargin = 320f;
+    internal const float GoreUpdateMargin = 320f;
+    internal const float GoreDeactivateMargin = 640f;
+    internal const int ThermalWarmDustBudget = 4500;
+    internal const int ThermalThrottlingDustBudget = 3000;
+
+    private delegate void DoUpdateInWorldOrig(Main main, Stopwatch sw);
+    private delegate void DoUpdateInWorldHook(DoUpdateInWorldOrig orig, Main main, Stopwatch sw);
+    private delegate int NewDustOrig(Vector2 position, int width, int height, int type, float speedX, float speedY, int alpha, Color newColor, float scale);
+    private delegate int NewDustHook(NewDustOrig orig, Vector2 position, int width, int height, int type, float speedX, float speedY, int alpha, Color newColor, float scale);
+    private delegate void UpdateDustOrig();
+    private delegate void UpdateDustHook(UpdateDustOrig orig);
+    private delegate void ParticleDrawOrig(ParticleRenderer self, SpriteBatch spriteBatch);
+    private delegate void ParticleDrawHook(ParticleDrawOrig orig, ParticleRenderer self, SpriteBatch spriteBatch);
+    private delegate int NewGoreOrig(IEntitySource source, Vector2 position, Vector2 velocity, int type, float scale);
+    private delegate int NewGoreHook(NewGoreOrig orig, IEntitySource source, Vector2 position, Vector2 velocity, int type, float scale);
+    private delegate void GoreUpdateOrig(Gore self);
+    private delegate void GoreUpdateHook(GoreUpdateOrig orig, Gore self);
+
+    private static int _configuredDustBudget;
+    private static bool _thermalAutoStepDown;
+    private static Func<AndroidThermalPressure>? _getThermalPressure;
+    private static AndroidThermalPressure _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
+
+    internal static IReadOnlyList<IDisposable> Install(PerfConfig config, Func<AndroidThermalPressure> getThermalPressure)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(getThermalPressure);
+
+        var created = new List<IDisposable>();
+        bool needDustBudget = config.MaxActiveDustBudget > 0 || config.ThermalAutoStepDown;
+        bool needDustCull = config.OffscreenDustCulling;
+        bool needGoreCull = config.OffscreenGoreCulling;
+
+        if (!needDustBudget && !needDustCull && !needGoreCull)
+        {
+            ResetState();
+            return created;
+        }
+
+        _configuredDustBudget = config.MaxActiveDustBudget;
+        _thermalAutoStepDown = config.ThermalAutoStepDown;
+        _getThermalPressure = getThermalPressure;
+        _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
+
+        try
+        {
+            var hookOrder = new DetourConfig("app.com.tmlpocket.perf.particles", priority: 900);
+
+            if (needDustBudget)
+            {
+                created.Add(new Hook(
+                    PerfPatchManager.Method(typeof(Main), "DoUpdateInWorld", typeof(Stopwatch)),
+                    (DoUpdateInWorldHook)OnDoUpdateInWorld,
+                    hookOrder));
+            }
+
+            if (needDustCull)
+            {
+                created.Add(new Hook(
+                    PerfPatchManager.Method(
+                        typeof(Dust),
+                        nameof(Dust.NewDust),
+                        typeof(Vector2), typeof(int), typeof(int), typeof(int),
+                        typeof(float), typeof(float), typeof(int), typeof(Color), typeof(float)),
+                    (NewDustHook)OnNewDust,
+                    hookOrder));
+
+                created.Add(new Hook(
+                    PerfPatchManager.Method(typeof(Dust), nameof(Dust.UpdateDust)),
+                    (UpdateDustHook)OnUpdateDust,
+                    hookOrder));
+
+                created.Add(new Hook(
+                    PerfPatchManager.Method(typeof(ParticleRenderer), nameof(ParticleRenderer.Draw), typeof(SpriteBatch)),
+                    (ParticleDrawHook)OnParticleRendererDraw,
+                    hookOrder));
+            }
+
+            if (needGoreCull)
+            {
+                created.Add(new Hook(
+                    PerfPatchManager.Method(
+                        typeof(Gore),
+                        nameof(Gore.NewGore),
+                        typeof(IEntitySource), typeof(Vector2), typeof(Vector2), typeof(int), typeof(float)),
+                    (NewGoreHook)OnNewGore,
+                    hookOrder));
+
+                created.Add(new Hook(
+                    PerfPatchManager.Method(typeof(Gore), nameof(Gore.Update)),
+                    (GoreUpdateHook)OnGoreUpdate,
+                    hookOrder));
+
+                GuardedHookResult drawGoreResult = IlConflictGuard.TryInstallILHook(
+                    "ParticleBudget.DrawGore",
+                    PerfPatchManager.Method(typeof(Main), "DrawGore"),
+                    TryApplyDrawGoreCull,
+                    config: hookOrder);
+                if (drawGoreResult.Hook is not null)
+                {
+                    created.Add(drawGoreResult.Hook);
+                }
+
+                GuardedHookResult drawGoreBehindResult = IlConflictGuard.TryInstallILHook(
+                    "ParticleBudget.DrawGoreBehind",
+                    PerfPatchManager.Method(typeof(Main), "DrawGoreBehind"),
+                    TryApplyDrawGoreCull,
+                    config: hookOrder);
+                if (drawGoreBehindResult.Hook is not null)
+                {
+                    created.Add(drawGoreBehindResult.Hook);
+                }
+            }
+
+            created.Add(new StateResetDisposable());
+            Console.WriteLine(
+                $"[MobilePerfParticle] Active: dustCull={(needDustCull ? "on" : "off")}, " +
+                $"goreCull={(needGoreCull ? "on" : "off")}, dustBudget={config.MaxActiveDustBudget}, " +
+                $"thermalStep={(config.ThermalAutoStepDown ? "on" : "off")}.");
+            return created;
+        }
+        catch
+        {
+            for (int i = created.Count - 1; i >= 0; i--)
+            {
+                created[i].Dispose();
+            }
+
+            ResetState();
+            throw;
+        }
+    }
+
+    internal static int ComputeEffectiveDustBudget(
+        int configuredBudget,
+        bool thermalAutoStepDown,
+        AndroidThermalPressure pressure)
+    {
+        int effective = configuredBudget > 0
+            ? Math.Clamp(configuredBudget, PerfConfig.MinDustBudget, PerfConfig.MaxDustBudget)
+            : 0;
+
+        if (!thermalAutoStepDown)
+        {
+            return effective;
+        }
+
+        if (pressure == AndroidThermalPressure.Warm)
+        {
+            return effective > 0
+                ? Math.Max(PerfConfig.MinDustBudget, (effective * 3) / 4)
+                : ThermalWarmDustBudget;
+        }
+
+        if (pressure >= AndroidThermalPressure.Throttling)
+        {
+            return effective > 0
+                ? Math.Max(PerfConfig.MinDustBudget, effective / 2)
+                : ThermalThrottlingDustBudget;
+        }
+
+        return effective;
+    }
+
+    internal static float GetDustCullMargin(int dustType) =>
+        (dustType >= 130 && dustType <= 134) ||
+        (dustType >= 219 && dustType <= 223) ||
+        dustType == 226 ||
+        dustType == 278
+            ? SpecialDustCullMargin
+            : DefaultDustCullMargin;
+
+    internal static bool TryGetViewport(out float left, out float top, out float width, out float height)
+    {
+        if (Main.screenWidth <= 0 || Main.screenHeight <= 0)
+        {
+            left = 0f;
+            top = 0f;
+            width = 0f;
+            height = 0f;
+            return false;
+        }
+
+        if (Main.Camera is not null && Main.GameViewMatrix is not null)
+        {
+            Vector2 scaledSize = Main.Camera.ScaledSize;
+            if (scaledSize.X > 0f && scaledSize.Y > 0f)
+            {
+                Vector2 scaledPos = Main.Camera.ScaledPosition;
+                left = scaledPos.X;
+                top = scaledPos.Y;
+                width = scaledSize.X;
+                height = scaledSize.Y;
+                return true;
+            }
+        }
+
+        left = Main.screenPosition.X;
+        top = Main.screenPosition.Y;
+        width = Main.screenWidth;
+        height = Main.screenHeight;
+        return true;
+    }
+
+    internal static bool IsPointWithinPaddedBounds(
+        Vector2 position,
+        float left,
+        float top,
+        float width,
+        float height,
+        float margin) =>
+        position.X >= left - margin &&
+        position.X <= left + width + margin &&
+        position.Y >= top - margin &&
+        position.Y <= top + height + margin;
+
+    internal static bool IsRectWithinPaddedBounds(
+        float x,
+        float y,
+        int rectWidth,
+        int rectHeight,
+        float left,
+        float top,
+        float width,
+        float height,
+        float margin)
+    {
+        float maxX = x + Math.Max(0, rectWidth);
+        float maxY = y + Math.Max(0, rectHeight);
+        return maxX >= left - margin &&
+            x <= left + width + margin &&
+            maxY >= top - margin &&
+            y <= top + height + margin;
+    }
+
+    private static void OnDoUpdateInWorld(DoUpdateInWorldOrig orig, Main main, Stopwatch sw)
+    {
+        if (!Main.dedServ)
+        {
+            AndroidThermalPressure pressure = _getThermalPressure?.Invoke() ?? AndroidThermalPressure.Normal;
+            int effective = ComputeEffectiveDustBudget(_configuredDustBudget, _thermalAutoStepDown, pressure);
+            if (effective > 0 && Main.maxDustToDraw > effective)
+            {
+                Main.maxDustToDraw = effective;
+            }
+
+            if (_thermalAutoStepDown && pressure != _lastLoggedThermalPressure)
+            {
+                _lastLoggedThermalPressure = pressure;
+                Console.WriteLine($"[MobilePerfParticle] Thermal pressure={pressure}; effectiveDustBudget={effective}.");
+            }
+        }
+
+        orig(main, sw);
+    }
+
+    private static int OnNewDust(
+        NewDustOrig orig,
+        Vector2 position,
+        int width,
+        int height,
+        int type,
+        float speedX,
+        float speedY,
+        int alpha,
+        Color newColor,
+        float scale)
+    {
+        if (!Main.gameMenu &&
+            !Main.gamePaused &&
+            !WorldGen.gen &&
+            Main.netMode != 2 &&
+            TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+        {
+            float margin = GetDustCullMargin(type);
+            if (!IsRectWithinPaddedBounds(position.X, position.Y, width, height, vLeft, vTop, vWidth, vHeight, margin))
+            {
+                return Main.maxDust;
+            }
+        }
+
+        return orig(position, width, height, type, speedX, speedY, alpha, newColor, scale);
+    }
+
+    private static void OnUpdateDust(UpdateDustOrig orig)
+    {
+        if (!Main.gameMenu &&
+            !Main.gamePaused &&
+            Main.netMode != 2 &&
+            Main.dust is not null &&
+            TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+        {
+            int limit = Math.Min(Main.maxDustToDraw, Main.dust.Length);
+            for (int i = 0; i < limit; i++)
+            {
+                Dust? d = Main.dust[i];
+                if (d is null || !d.active)
+                {
+                    continue;
+                }
+
+                float margin = GetDustCullMargin(d.type);
+                if (!IsPointWithinPaddedBounds(d.position, vLeft, vTop, vWidth, vHeight, margin))
+                {
+                    d.active = false;
+                }
+            }
+        }
+
+        orig();
+    }
+
+    private static void OnParticleRendererDraw(ParticleDrawOrig orig, ParticleRenderer self, SpriteBatch spriteBatch)
+    {
+        if ((!ReferenceEquals(self, Main.ParticleSystem_World_BehindPlayers) &&
+             !ReferenceEquals(self, Main.ParticleSystem_World_OverPlayers)) ||
+            Main.gameMenu ||
+            !TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+        {
+            orig(self, spriteBatch);
+            return;
+        }
+
+        List<IParticle> particles = self.Particles;
+        for (int i = 0; i < particles.Count; i++)
+        {
+            IParticle particle = particles[i];
+            if (particle.ShouldBeRemovedFromRenderer)
+            {
+                continue;
+            }
+
+            if (particle is ABasicParticle basic &&
+                !IsPointWithinPaddedBounds(basic.LocalPosition, vLeft, vTop, vWidth, vHeight, DefaultDustCullMargin))
+            {
+                continue;
+            }
+
+            particle.Draw(ref self.Settings, spriteBatch);
+        }
+    }
+
+    private static int OnNewGore(
+        NewGoreOrig orig,
+        IEntitySource source,
+        Vector2 position,
+        Vector2 velocity,
+        int type,
+        float scale)
+    {
+        if (type > 0 &&
+            !Main.gameMenu &&
+            !Main.gamePaused &&
+            !WorldGen.gen &&
+            Main.netMode != 2 &&
+            TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight) &&
+            !IsPointWithinPaddedBounds(position, vLeft, vTop, vWidth, vHeight, GoreSpawnMargin))
+        {
+            return Main.maxGore;
+        }
+
+        return orig(source, position, velocity, type, scale);
+    }
+
+    private static void OnGoreUpdate(GoreUpdateOrig orig, Gore self)
+    {
+        if (self.active &&
+            !Main.gameMenu &&
+            !Main.gamePaused &&
+            Main.netMode != 2 &&
+            TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+        {
+            if (!IsPointWithinPaddedBounds(self.position, vLeft, vTop, vWidth, vHeight, GoreDeactivateMargin))
+            {
+                self.active = false;
+                return;
+            }
+
+            if (!IsPointWithinPaddedBounds(self.position, vLeft, vTop, vWidth, vHeight, GoreUpdateMargin))
+            {
+                self.timeLeft -= 2;
+                if (self.timeLeft <= 0)
+                {
+                    self.active = false;
+                }
+
+                return;
+            }
+        }
+
+        orig(self);
+    }
+
+    internal static bool TryApplyDrawGoreCull(ILContext il)
+    {
+        int indexLocal = -1;
+        ILLabel? continueLabel = null;
+
+        bool matched = IlConflictGuard.HasExpectedPattern(
+            il,
+            i => i.MatchLdsfld(typeof(Main), nameof(Main.gore)),
+            i => i.MatchLdloc(out indexLocal),
+            i => i.OpCode == OpCodes.Ldelem_Ref,
+            i => i.MatchLdfld(typeof(Gore), nameof(Gore.active)),
+            i => i.MatchBrfalse(out continueLabel),
+            i => i.MatchLdsfld(typeof(Main), nameof(Main.gore)),
+            i => i.MatchLdloc(indexLocal),
+            i => i.OpCode == OpCodes.Ldelem_Ref,
+            i => i.MatchLdfld(typeof(Gore), nameof(Gore.type)),
+            i => i.MatchLdcI4(0),
+            i => i.MatchBle(out _));
+
+        if (!matched || indexLocal < 0 || continueLabel is null)
+        {
+            return false;
+        }
+
+        var cursor = new ILCursor(il);
+        if (!cursor.TryGotoNext(
+                MoveType.After,
+                i => i.MatchLdfld(typeof(Gore), nameof(Gore.type)),
+                i => i.MatchLdcI4(0),
+                i => i.MatchBle(out _)))
+        {
+            return false;
+        }
+
+        cursor.MoveAfterLabels();
+        cursor.Emit(OpCodes.Ldloc, indexLocal);
+        cursor.Emit(OpCodes.Call, il.Import(PerfPatchManager.Method(typeof(ParticleBudgetPatch), nameof(ShouldDrawGore), typeof(int))));
+        cursor.Emit(OpCodes.Brfalse, continueLabel);
+        return true;
+    }
+
+    private static bool ShouldDrawGore(int index)
+    {
+        Gore[]? gores = Main.gore;
+        if (gores is null || (uint)index >= (uint)gores.Length)
+        {
+            return true;
+        }
+
+        Gore? gore = gores[index];
+        if (gore is null || !gore.active)
+        {
+            return false;
+        }
+
+        if (!TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+        {
+            return true;
+        }
+
+        return IsRectWithinPaddedBounds(
+            gore.position.X,
+            gore.position.Y,
+            128,
+            128,
+            vLeft,
+            vTop,
+            vWidth,
+            vHeight,
+            GoreDrawMargin);
+    }
+
+    private static void ResetState()
+    {
+        _configuredDustBudget = 0;
+        _thermalAutoStepDown = false;
+        _getThermalPressure = null;
+        _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
+    }
+
+    private sealed class StateResetDisposable : IDisposable
+    {
+        public void Dispose() => ResetState();
+    }
+}
