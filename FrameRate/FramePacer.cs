@@ -13,6 +13,17 @@ internal sealed class FramePacer
 
     internal void Reset() => deadline = 0;
 
+    internal bool WaitForNextFrame(bool nativeFramePacingActive)
+    {
+        if (nativeFramePacingActive)
+        {
+            deadline = 0;
+            return false;
+        }
+        WaitForNextFrame();
+        return true;
+    }
+
     internal void WaitForNextFrame()
     {
         long now = Stopwatch.GetTimestamp();

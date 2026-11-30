@@ -29,6 +29,8 @@ public sealed class PatchSession : IDisposable
             // The frame timing lifecycle must wrap hosting's lifecycle during reloads.
             if (Hosting.Patcher.Initialize(IntPtr.Zero, 0) != 0)
                 bridge.ShowToast("联机托管补丁安装失败，已回退为普通客户端");
+            bridge.SetTargetFrameRate(60);
+            FrameRate.Patcher.AttachBridge(bridge);
             if (enabled.Contains("mobile-framerate") && FrameRate.Patcher.Initialize(IntPtr.Zero, 0) != 0)
                 bridge.ShowToast("高帧率补丁安装失败，已回退为原生帧率");
             bool enableGcTuning = enabled.Contains("mobile-perf-gc") || IsTruthyEnv("TML_PERF_GC_TUNING");
