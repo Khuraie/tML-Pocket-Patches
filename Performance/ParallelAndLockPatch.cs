@@ -331,13 +331,9 @@ public static class ParallelAndLockPatch
                 factoryOrder,
                 ref installed);
 
-            TryAddAssetFactoryHook(
-                "AssetLookupCache.ModLoaderPrepareAssets",
-                PerfPatchManager.Method(typeof(ModLoader), "PrepareAssets"),
-                factoryOrder,
-                ref installed);
-
-            Console.WriteLine($"[MobilePerfAssetCache] Factory hooks ready (installed={installed}/3).");
+            // Do not ILHook ModLoader.PrepareAssets: it calls Assembly.GetExecutingAssembly(), which
+            // resolves to the anonymous DynamicMethod assembly inside MonoMod and breaks embedded UI assets.
+            Console.WriteLine($"[MobilePerfAssetCache] Factory hooks ready (installed={installed}/2).");
         }
     }
 
