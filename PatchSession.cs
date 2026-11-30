@@ -31,7 +31,10 @@ public sealed class PatchSession : IDisposable
                 bridge.ShowToast("联机托管补丁安装失败，已回退为普通客户端");
             if (enabled.Contains("mobile-framerate") && FrameRate.Patcher.Initialize(IntPtr.Zero, 0) != 0)
                 bridge.ShowToast("高帧率补丁安装失败，已回退为原生帧率");
-            Console.WriteLine($"[MobilePatches] Ready; required=touch,fullscreen,console,resources,hosting; optional={string.Join(',', enabled)}.");
+            bool enableGcTuning = enabled.Contains("mobile-perf-gc") || IsTruthyEnv("TML_PERF_GC_TUNING");
+            if (enableGcTuning && Performance.GcTuningPatch.Initialize() != 0)
+                Console.WriteLine("[MobilePatches] GC tuning patch initialization failed; continuing with default GC behavior.");
+            Console.WriteLine($"[MobilePatches] Ready; required=touch,fullscreen,console,resources,hosting; optional={string.Join(',', enabled)}; gcTuning={(enableGcTuning ? "on" : "off")}.");
             return session;
         }
         catch
@@ -76,9 +79,17 @@ public sealed class PatchSession : IDisposable
     public void Dispose()
     {
         FrameStatistics.Unpublish();
+        Performance.GcTuningPatch.Shutdown();
         FrameRate.Patcher.Shutdown();
         Hosting.Patcher.Shutdown();
         for (int index = hooks.Count - 1; index >= 0; index--) hooks[index].Dispose();
         hooks.Clear();
+    }
+
+    private static bool IsTruthyEnv(string name)
+    {
+        string? value = Environment.GetEnvironmentVariable(name);
+        return string.Equals(value, "1", StringComparison.Ordinal) ||
+            string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
     }
 }
