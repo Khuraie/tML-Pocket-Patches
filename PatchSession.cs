@@ -36,9 +36,12 @@ public sealed class PatchSession : IDisposable
             bool enableGcTuning = enabled.Contains("mobile-perf-gc") || IsTruthyEnv("TML_PERF_GC_TUNING");
             if (enableGcTuning && Performance.GcTuningPatch.Initialize() != 0)
                 Console.WriteLine("[MobilePatches] GC tuning patch initialization failed; continuing with default GC behavior.");
+            bool enablePerfSuite = enabled.Contains("mobile-perf") || IsTruthyEnv("TML_PERF_SUITE");
+            if (Performance.PerfPatchManager.Initialize(bridge, enablePerfSuite) != 0)
+                Console.WriteLine("[MobilePatches] Performance patch suite initialization failed; continuing with defaults.");
             if (Performance.AdpfPatch.Initialize(bridge) != 0)
                 Console.WriteLine("[MobilePatches] ADPF bridge patch initialization failed; continuing without ADPF hooks.");
-            Console.WriteLine($"[MobilePatches] Ready; required=touch,fullscreen,console,resources,hosting; optional={string.Join(',', enabled)}; gcTuning={(enableGcTuning ? "on" : "off")}.");
+            Console.WriteLine($"[MobilePatches] Ready; required=touch,fullscreen,console,resources,hosting; optional={string.Join(',', enabled)}; gcTuning={(enableGcTuning ? "on" : "off")}; perfSuite={(enablePerfSuite ? "on" : "off")}.");
             return session;
         }
         catch
@@ -85,6 +88,7 @@ public sealed class PatchSession : IDisposable
     {
         FrameStatistics.Unpublish();
         Performance.AdpfPatch.Shutdown();
+        Performance.PerfPatchManager.Shutdown();
         Performance.GcTuningPatch.Shutdown();
         FrameRate.Patcher.Shutdown();
         Hosting.Patcher.Shutdown();

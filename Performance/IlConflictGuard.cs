@@ -1,0 +1,228 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using Mono.Cecil.Cil;
+using MonoMod.Cil;
+using MonoMod.RuntimeDetour;
+
+namespace MobileLauncher.Patches.Performance;
+
+public sealed record IlInspectionResult(
+    bool HasExternalILHooks,
+    bool HasExternalDetours,
+    IReadOnlyList<string> ExternalILHookSources,
+    IReadOnlyList<string> ExternalDetourSources);
+
+public sealed record GuardedHookResult(
+    bool InstalledILHook,
+    bool InstalledFallback,
+    IDisposable? Hook,
+    string Reason);
+
+/// <summary>
+/// Inspects MonoMod detour chains and IL bytecode before installing performance IL hooks.
+/// If a Workshop mod already mutated the target method unexpectedly, skips the IL patch
+/// and delegates to a safe <c>On_</c> fallback or vanilla behavior.
+/// </summary>
+public static class IlConflictGuard
+{
+    private sealed class GuardAbortException : Exception
+    {
+        public GuardAbortException(string message)
+            : base(message)
+        {
+        }
+    }
+
+    private static readonly Assembly PatchesAssembly = typeof(IlConflictGuard).Assembly;
+
+    public static IlInspectionResult Inspect(MethodBase target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+
+        var externalILHooks = new List<string>();
+        var externalDetours = new List<string>();
+
+        try
+        {
+            MethodDetourInfo info = DetourManager.GetDetourInfo(target);
+            using (info.WithLock())
+            {
+                foreach (ILHookInfo ilHook in info.ILHooks)
+                {
+                    if (!ilHook.IsApplied)
+                    {
+                        continue;
+                    }
+
+                    MethodInfo? manipulator = ilHook.ManipulatorMethod;
+                    if (!IsInternalAssembly(manipulator?.DeclaringType?.Assembly))
+                    {
+                        externalILHooks.Add(FormatMethod(manipulator));
+                    }
+                }
+
+                foreach (DetourInfo detour in info.Detours)
+                {
+                    if (!detour.IsApplied)
+                    {
+                        continue;
+                    }
+
+                    MethodBase? entry = detour.Entry;
+                    if (!IsInternalAssembly(entry?.DeclaringType?.Assembly))
+                    {
+                        externalDetours.Add(FormatMethod(entry));
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfGuard] Unable to inspect detour chain for {FormatMethod(target)}: {ex.Message}");
+        }
+
+        return new IlInspectionResult(
+            externalILHooks.Count > 0,
+            externalDetours.Count > 0,
+            externalILHooks,
+            externalDetours);
+    }
+
+    public static GuardedHookResult TryInstallILHook(
+        string patchName,
+        MethodBase? target,
+        Func<ILContext, bool> tryApply,
+        Func<IDisposable?>? fallback = null,
+        bool skipIfExternalILHook = true,
+        DetourConfig? config = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(patchName);
+        ArgumentNullException.ThrowIfNull(tryApply);
+
+        if (target is null)
+        {
+            Console.WriteLine($"[MobilePerfGuard] Skipping ILHook '{patchName}': target method was not found.");
+            return TryInstallFallback(patchName, "target-missing", fallback);
+        }
+
+        IlInspectionResult inspection = Inspect(target);
+        if (skipIfExternalILHook && inspection.HasExternalILHooks)
+        {
+            Console.WriteLine(
+                $"[MobilePerfGuard] Skipping ILHook '{patchName}' on {FormatMethod(target)}: " +
+                $"external ILHook(s) active [{string.Join(", ", inspection.ExternalILHookSources)}].");
+            return TryInstallFallback(patchName, "external-ilhook", fallback);
+        }
+
+        if (inspection.HasExternalDetours)
+        {
+            Console.WriteLine(
+                $"[MobilePerfGuard] External On_/Detour(s) present on {FormatMethod(target)} " +
+                $"[{string.Join(", ", inspection.ExternalDetourSources)}]; verifying IL layout for '{patchName}'.");
+        }
+
+        ILHook? created = null;
+        try
+        {
+            void Manipulator(ILContext il)
+            {
+                if (!tryApply(il))
+                {
+                    throw new GuardAbortException($"IL layout did not match expected pattern for '{patchName}'.");
+                }
+            }
+
+            created = config is not null
+                ? new ILHook(target, Manipulator, config)
+                : new ILHook(target, Manipulator);
+
+            return new GuardedHookResult(true, false, created, "installed");
+        }
+        catch (Exception ex)
+        {
+            created?.Dispose();
+            string reason = ex is GuardAbortException
+                ? "unexpected-il-layout"
+                : $"ilhook-exception:{ex.GetType().Name}";
+            Console.WriteLine(
+                $"[MobilePerfGuard] Skipping ILHook '{patchName}' on {FormatMethod(target)}: {ex.Message}");
+            return TryInstallFallback(patchName, reason, fallback);
+        }
+    }
+
+    public static bool HasExpectedPattern(ILContext il, params Func<Instruction, bool>[] sequentialPredicates)
+    {
+        ArgumentNullException.ThrowIfNull(il);
+        if (sequentialPredicates is null || sequentialPredicates.Length == 0)
+        {
+            return true;
+        }
+
+        var cursor = new ILCursor(il);
+        foreach (Func<Instruction, bool> predicate in sequentialPredicates)
+        {
+            if (!cursor.TryGotoNext(MoveType.After, predicate))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static GuardedHookResult TryInstallFallback(string patchName, string reason, Func<IDisposable?>? fallback)
+    {
+        if (fallback is null)
+        {
+            Console.WriteLine($"[MobilePerfGuard] '{patchName}' degraded cleanly to vanilla ({reason}).");
+            return new GuardedHookResult(false, false, null, reason);
+        }
+
+        try
+        {
+            IDisposable? fallbackHook = fallback();
+            if (fallbackHook is not null)
+            {
+                Console.WriteLine($"[MobilePerfGuard] '{patchName}' fell back to safe hook ({reason}).");
+                return new GuardedHookResult(false, true, fallbackHook, $"{reason}:fallback");
+            }
+
+            Console.WriteLine($"[MobilePerfGuard] '{patchName}' fallback returned null; using vanilla ({reason}).");
+            return new GuardedHookResult(false, false, null, reason);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfGuard] Fallback hook for '{patchName}' failed ({reason}); using vanilla: {ex.Message}");
+            return new GuardedHookResult(false, false, null, $"{reason}:fallback-failed");
+        }
+    }
+
+    private static bool IsInternalAssembly(Assembly? assembly)
+    {
+        if (assembly is null)
+        {
+            return false;
+        }
+
+        if (assembly == PatchesAssembly)
+        {
+            return true;
+        }
+
+        string? name = assembly.GetName().Name;
+        return name is not null && name.StartsWith("MobileLauncher.", StringComparison.Ordinal);
+    }
+
+    private static string FormatMethod(MethodBase? method)
+    {
+        if (method is null)
+        {
+            return "<unknown>";
+        }
+
+        string asm = method.DeclaringType?.Assembly.GetName().Name ?? "<unknown-asm>";
+        string owner = method.DeclaringType?.FullName ?? "<global>";
+        return $"{asm}:{owner}.{method.Name}";
+    }
+}

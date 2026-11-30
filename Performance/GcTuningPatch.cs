@@ -33,6 +33,17 @@ internal static class GcTuningPatch
     private static bool _latencyModeSupported = true;
     private static long _lastCollectTickMs;
 
+    internal static bool IsInitialized
+    {
+        get
+        {
+            lock (SyncLock)
+            {
+                return Hooks.Count > 0;
+            }
+        }
+    }
+
     public static int Initialize()
     {
         lock (SyncLock)
