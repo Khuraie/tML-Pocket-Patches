@@ -8,7 +8,9 @@ namespace MobileLauncher.Patches.Performance;
 
 /// <summary>
 /// Per-feature configuration persisted at <c>userdata/PerfConfig.json</c>.
-/// All optimizations default to safe-off/vanilla values unless explicitly enabled.
+/// Individual features default to safe-off when <see cref="CreateDefault"/> is used;
+/// enabling the <c>mobile-perf</c> launcher patch activates <see cref="CreateRecommendedPreset"/>
+/// on first run without overwriting any user-edited <c>PerfConfig.json</c>.
 /// </summary>
 public sealed class PerfConfig
 {
@@ -17,6 +19,9 @@ public sealed class PerfConfig
     public const int MaxDustBudget = 6000;
     public const int MinLightingCadence = 1;
     public const int MaxLightingCadence = 4;
+    public const int RecommendedDustBudget = 2000;
+    public const int RecommendedLightingCadence = 1;
+    public const string RecommendedPresetName = "recommended";
 
     private static readonly JsonSerializerOptions WriteOptions = new()
     {
@@ -53,6 +58,29 @@ public sealed class PerfConfig
 
     public static PerfConfig CreateDefault() => new();
 
+    /// <summary>
+    /// Returns the verified daily-driver optimization preset activated when <c>mobile-perf</c>
+    /// is enabled without an existing <c>userdata/PerfConfig.json</c>. Every toggle remains
+    /// individually editable in <c>PerfConfig.json</c>.
+    /// </summary>
+    public static PerfConfig CreateRecommendedPreset() => new()
+    {
+        GcSustainedLowLatency = true,
+        OffscreenDustCulling = true,
+        OffscreenGoreCulling = true,
+        MaxActiveDustBudget = RecommendedDustBudget,
+        LightingUpdateBudget = RecommendedLightingCadence,
+        TileBatching = true,
+        SpriteBatchFastPath = true,
+        HotLoopPooling = true,
+        SimdLightBlur = true,
+        BigLittleParallelTuning = true,
+        AssetLookupCache = true,
+        OffscreenVisualDrawCulling = true,
+        ThermalAutoStepDown = true,
+        RustKernelsEnabled = false,
+    };
+
     public static string ResolveUserDataDirectory(IAndroidBridge? bridge, string? savePathOverride = null)
     {
         if (!string.IsNullOrWhiteSpace(savePathOverride))
@@ -87,21 +115,26 @@ public sealed class PerfConfig
     public static string ResolveConfigPath(IAndroidBridge? bridge, string? savePathOverride = null) =>
         Path.Combine(ResolveUserDataDirectory(bridge, savePathOverride), FileName);
 
-    public static PerfConfig LoadOrCreate(string configPath)
+    public static PerfConfig LoadOrCreate(string configPath) =>
+        LoadOrCreate(configPath, useRecommendedPreset: false);
+
+    public static PerfConfig LoadOrCreate(string configPath, bool useRecommendedPreset)
     {
         if (string.IsNullOrWhiteSpace(configPath))
         {
-            Console.WriteLine("[MobilePerfConfig] Empty config path; using safe defaults.");
-            return CreateDefault();
+            Console.WriteLine(useRecommendedPreset
+                ? "[MobilePerfConfig] Empty config path; using recommended preset."
+                : "[MobilePerfConfig] Empty config path; using safe defaults.");
+            return useRecommendedPreset ? CreateRecommendedPreset() : CreateDefault();
         }
 
         try
         {
             if (!File.Exists(configPath))
             {
-                PerfConfig defaults = CreateDefault();
-                TryWriteDefaultFile(configPath, defaults);
-                return defaults;
+                PerfConfig initial = useRecommendedPreset ? CreateRecommendedPreset() : CreateDefault();
+                TryWriteDefaultFile(configPath, initial, useRecommendedPreset);
+                return initial;
             }
 
             string rawJson = File.ReadAllText(configPath);
@@ -131,22 +164,24 @@ public sealed class PerfConfig
                 fields[property.Name] = property.Value;
             }
 
+            PerfConfig baseline = ResolvePresetBaseline(fields);
+
             return new PerfConfig
             {
-                GcSustainedLowLatency = ReadBool(fields, nameof(GcSustainedLowLatency), false),
-                OffscreenDustCulling = ReadBool(fields, nameof(OffscreenDustCulling), false),
-                OffscreenGoreCulling = ReadBool(fields, nameof(OffscreenGoreCulling), false),
-                MaxActiveDustBudget = ReadBudgetInt(fields, nameof(MaxActiveDustBudget), 0, MinDustBudget, MaxDustBudget),
-                LightingUpdateBudget = ReadBudgetInt(fields, nameof(LightingUpdateBudget), 0, MinLightingCadence, MaxLightingCadence),
-                TileBatching = ReadBool(fields, nameof(TileBatching), false),
-                SpriteBatchFastPath = ReadBool(fields, nameof(SpriteBatchFastPath), false),
-                HotLoopPooling = ReadBool(fields, nameof(HotLoopPooling), false),
-                SimdLightBlur = ReadBool(fields, nameof(SimdLightBlur), false),
-                BigLittleParallelTuning = ReadBool(fields, nameof(BigLittleParallelTuning), false),
-                AssetLookupCache = ReadBool(fields, nameof(AssetLookupCache), false),
-                OffscreenVisualDrawCulling = ReadBool(fields, nameof(OffscreenVisualDrawCulling), false),
-                ThermalAutoStepDown = ReadBool(fields, nameof(ThermalAutoStepDown), false),
-                RustKernelsEnabled = ReadBool(fields, nameof(RustKernelsEnabled), false),
+                GcSustainedLowLatency = ReadBool(fields, nameof(GcSustainedLowLatency), baseline.GcSustainedLowLatency),
+                OffscreenDustCulling = ReadBool(fields, nameof(OffscreenDustCulling), baseline.OffscreenDustCulling),
+                OffscreenGoreCulling = ReadBool(fields, nameof(OffscreenGoreCulling), baseline.OffscreenGoreCulling),
+                MaxActiveDustBudget = ReadBudgetInt(fields, nameof(MaxActiveDustBudget), baseline.MaxActiveDustBudget, MinDustBudget, MaxDustBudget),
+                LightingUpdateBudget = ReadBudgetInt(fields, nameof(LightingUpdateBudget), baseline.LightingUpdateBudget, MinLightingCadence, MaxLightingCadence),
+                TileBatching = ReadBool(fields, nameof(TileBatching), baseline.TileBatching),
+                SpriteBatchFastPath = ReadBool(fields, nameof(SpriteBatchFastPath), baseline.SpriteBatchFastPath),
+                HotLoopPooling = ReadBool(fields, nameof(HotLoopPooling), baseline.HotLoopPooling),
+                SimdLightBlur = ReadBool(fields, nameof(SimdLightBlur), baseline.SimdLightBlur),
+                BigLittleParallelTuning = ReadBool(fields, nameof(BigLittleParallelTuning), baseline.BigLittleParallelTuning),
+                AssetLookupCache = ReadBool(fields, nameof(AssetLookupCache), baseline.AssetLookupCache),
+                OffscreenVisualDrawCulling = ReadBool(fields, nameof(OffscreenVisualDrawCulling), baseline.OffscreenVisualDrawCulling),
+                ThermalAutoStepDown = ReadBool(fields, nameof(ThermalAutoStepDown), baseline.ThermalAutoStepDown),
+                RustKernelsEnabled = ReadBool(fields, nameof(RustKernelsEnabled), baseline.RustKernelsEnabled),
             };
         }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or NotSupportedException)
@@ -233,7 +268,39 @@ public sealed class PerfConfig
         return clamped;
     }
 
-    private static void TryWriteDefaultFile(string configPath, PerfConfig defaults)
+    private static PerfConfig ResolvePresetBaseline(Dictionary<string, JsonElement> fields)
+    {
+        if (!fields.TryGetValue("Preset", out JsonElement presetElement))
+        {
+            return CreateDefault();
+        }
+
+        if (presetElement.ValueKind != JsonValueKind.String)
+        {
+            Console.WriteLine($"[MobilePerfConfig] Invalid Preset ({presetElement.ValueKind}); using safe-off baseline for omitted fields.");
+            return CreateDefault();
+        }
+
+        string preset = (presetElement.GetString() ?? string.Empty).Trim();
+        if (string.Equals(preset, RecommendedPresetName, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(preset, "mobile-perf", StringComparison.OrdinalIgnoreCase))
+        {
+            return CreateRecommendedPreset();
+        }
+
+        if (preset.Length == 0 ||
+            string.Equals(preset, "off", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(preset, "default", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(preset, "custom", StringComparison.OrdinalIgnoreCase))
+        {
+            return CreateDefault();
+        }
+
+        Console.WriteLine($"[MobilePerfConfig] Unknown preset '{preset}'; using safe-off baseline for omitted fields.");
+        return CreateDefault();
+    }
+
+    private static void TryWriteDefaultFile(string configPath, PerfConfig initial, bool isRecommendedPreset)
     {
         try
         {
@@ -243,11 +310,13 @@ public sealed class PerfConfig
                 Directory.CreateDirectory(directory);
             }
 
-            string json = JsonSerializer.Serialize(defaults, WriteOptions) + "\n";
+            string json = JsonSerializer.Serialize(initial, WriteOptions) + "\n";
             string tempPath = configPath + ".tmp";
             File.WriteAllText(tempPath, json);
             File.Move(tempPath, configPath, overwrite: true);
-            Console.WriteLine($"[MobilePerfConfig] Created default config at '{configPath}'.");
+            Console.WriteLine(isRecommendedPreset
+                ? $"[MobilePerfConfig] Created recommended preset config at '{configPath}'."
+                : $"[MobilePerfConfig] Created default config at '{configPath}'.");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {

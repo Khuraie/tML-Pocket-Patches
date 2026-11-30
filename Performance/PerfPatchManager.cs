@@ -66,7 +66,6 @@ public static class PerfPatchManager
         }
 
         string configPath = configPathOverride ?? PerfConfig.ResolveConfigPath(bridge);
-        PerfConfig config = PerfConfig.LoadOrCreate(configPath);
 
         if (!suiteEnabled)
         {
@@ -75,12 +74,14 @@ public static class PerfPatchManager
                 _bridge = bridge;
                 _configPathOverride = configPathOverride;
                 _suiteEnabled = false;
-                _currentConfig = config;
+                _currentConfig = PerfConfig.CreateDefault();
             }
 
             Console.WriteLine($"[MobilePerfSuite] Disabled (enable 'mobile-perf' or TML_PERF_SUITE=1); config={configPath}.");
             return 0;
         }
+
+        PerfConfig config = PerfConfig.LoadOrCreate(configPath, useRecommendedPreset: true);
 
         try
         {
@@ -163,7 +164,7 @@ public static class PerfPatchManager
             if (preEnabled)
             {
                 string preConfigPath = preOverridePath ?? PerfConfig.ResolveConfigPath(preBridge, Main.SavePath);
-                PerfConfig preConfig = PerfConfig.LoadOrCreate(preConfigPath);
+                PerfConfig preConfig = PerfConfig.LoadOrCreate(preConfigPath, useRecommendedPreset: true);
                 ParallelAndLockPatch.SyncAssetRepositoryHooks(preConfig);
             }
         }
@@ -189,7 +190,7 @@ public static class PerfPatchManager
         }
 
         string configPath = overridePath ?? PerfConfig.ResolveConfigPath(bridge, Main.SavePath);
-        PerfConfig config = PerfConfig.LoadOrCreate(configPath);
+        PerfConfig config = PerfConfig.LoadOrCreate(configPath, useRecommendedPreset: true);
         lock (SyncLock)
         {
             _currentConfig = config;
