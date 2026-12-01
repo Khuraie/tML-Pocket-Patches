@@ -2,6 +2,10 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
+using Microsoft.Xna.Framework.Graphics;
+using Mono.Cecil.Cil;
+using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.ModLoader;
@@ -27,6 +31,10 @@ internal static class ModCompatPerfPatch
     private delegate bool GlobalNpcPreAiHook(GlobalNpcPreAiOrig orig, GlobalNPC self, NPC npc);
     private delegate void TileCoordOrig(int tileX, int tileY);
     private delegate void TileCoordHook(TileCoordOrig orig, int tileX, int tileY);
+    private delegate void LuminanceDrawPrimsOrig(RenderTarget2D renderTarget, ICollection pixelPrimitives, ICollection manualDrawActions);
+    private delegate void LuminanceDrawPrimsHook(LuminanceDrawPrimsOrig orig, RenderTarget2D renderTarget, ICollection pixelPrimitives, ICollection manualDrawActions);
+    private delegate void LuminanceDrawTargetScaledOrig(object managedTarget);
+    private delegate void LuminanceDrawTargetScaledHook(LuminanceDrawTargetScaledOrig orig, object managedTarget);
     private delegate void CreateIceWrapperOrig(
         ModTile self,
         On_WorldGen.orig_UpdateWorld_OvergroundTile origTile,
@@ -56,6 +64,10 @@ internal static class ModCompatPerfPatch
     private static Func<bool>? _iceCanCoverWater;
     private static Func<bool>? _iceCanFreezeAllWater;
 
+    private static readonly HashSet<RenderTarget2D> LuminanceActiveTargets = new();
+    private static Func<object, RenderTarget2D?>? _luminanceManagedTargetGetter;
+    private static int _calamityActivePixelLayers;
+
     public static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
@@ -73,6 +85,8 @@ internal static class ModCompatPerfPatch
         TryInstallNoxusRiftEclipseIceFastPath(hooks, order);
         TryInstallCalamityHuntLobotomizeFastPath(hooks, order);
         TryInstallCalamityTileBlendLockFreeCheck(hooks, order);
+        TryInstallLuminancePixelationSkip(hooks, order);
+        TryInstallCalamityPixelationSkip(hooks, order);
 
         if (hooks.Count > 0)
         {
@@ -93,6 +107,9 @@ internal static class ModCompatPerfPatch
         _isRiftEclipseOngoing = null;
         _iceCanCoverWater = null;
         _iceCanFreezeAllWater = null;
+        LuminanceActiveTargets.Clear();
+        _luminanceManagedTargetGetter = null;
+        _calamityActivePixelLayers = 0;
     }
 
     private static void TryInstallNoxusPlayerPostProcFastPath(List<IDisposable> hooks, DetourConfig order)
@@ -387,6 +404,211 @@ internal static class ModCompatPerfPatch
 
         orig(tileX, tileY);
     }
+
+    private static void TryInstallLuminancePixelationSkip(List<IDisposable> hooks, DetourConfig order)
+    {
+        try
+        {
+            if (!ModLoader.TryGetMod("Luminance", out Mod? luminance) || luminance?.Code is null)
+            {
+                return;
+            }
+
+            Type? pixType = luminance.Code.GetType("Luminance.Core.Graphics.PrimitivePixelationSystem");
+            Type? mrtType = luminance.Code.GetType("Luminance.Core.Graphics.ManagedRenderTarget");
+            if (pixType is null || mrtType is null)
+            {
+                return;
+            }
+
+            MethodInfo? drawPrims = pixType.GetMethod("DrawPrimsToRenderTarget", AnyMember);
+            MethodInfo? drawScaled = pixType.GetMethod("DrawTargetScaled", AnyMember, null, new[] { mrtType }, null);
+            FieldInfo? targetField = mrtType.GetField("target", AnyMember);
+            if (drawPrims is null || drawScaled is null || targetField is null || targetField.FieldType != typeof(RenderTarget2D))
+            {
+                return;
+            }
+
+            ParameterInfo[] drawParams = drawPrims.GetParameters();
+            if (drawParams.Length != 3 ||
+                drawParams[0].ParameterType != typeof(RenderTarget2D) ||
+                !typeof(ICollection).IsAssignableFrom(drawParams[1].ParameterType) ||
+                !typeof(ICollection).IsAssignableFrom(drawParams[2].ParameterType))
+            {
+                return;
+            }
+
+            var getterMethod = new DynamicMethod(
+                "ReadLuminanceManagedRenderTarget",
+                typeof(RenderTarget2D),
+                new[] { typeof(object) },
+                mrtType,
+                skipVisibility: true);
+            ILGenerator il = getterMethod.GetILGenerator();
+            il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+            il.Emit(System.Reflection.Emit.OpCodes.Castclass, mrtType);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldfld, targetField);
+            il.Emit(System.Reflection.Emit.OpCodes.Ret);
+            _luminanceManagedTargetGetter = (Func<object, RenderTarget2D?>)getterMethod.CreateDelegate(typeof(Func<object, RenderTarget2D?>));
+
+            Hook drawHook = new(drawPrims, (LuminanceDrawPrimsHook)OnLuminanceDrawPrimsToRenderTarget, order);
+            try
+            {
+                Hook blitHook = new(drawScaled, (LuminanceDrawTargetScaledHook)OnLuminanceDrawTargetScaled, order);
+                hooks.Add(drawHook);
+                hooks.Add(blitHook);
+                Console.WriteLine("[MobilePerfSuite] ModCompatPerf: Luminance.PrimitivePixelationSystem empty RT skip enabled (4 layers).");
+            }
+            catch
+            {
+                drawHook.Dispose();
+                throw;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfSuite] ModCompatPerf: skipped Luminance.PrimitivePixelationSystem ({ex.Message}).");
+        }
+    }
+
+    private static void OnLuminanceDrawPrimsToRenderTarget(
+        LuminanceDrawPrimsOrig orig,
+        RenderTarget2D renderTarget,
+        ICollection pixelPrimitives,
+        ICollection manualDrawActions)
+    {
+        if ((pixelPrimitives is null || pixelPrimitives.Count == 0) &&
+            (manualDrawActions is null || manualDrawActions.Count == 0))
+        {
+            if (renderTarget is not null)
+            {
+                LuminanceActiveTargets.Remove(renderTarget);
+            }
+
+            return;
+        }
+
+        if (renderTarget is not null)
+        {
+            LuminanceActiveTargets.Add(renderTarget);
+        }
+
+        orig(renderTarget, pixelPrimitives, manualDrawActions);
+    }
+
+    private static void OnLuminanceDrawTargetScaled(LuminanceDrawTargetScaledOrig orig, object managedTarget)
+    {
+        Func<object, RenderTarget2D?>? getter = _luminanceManagedTargetGetter;
+        if (managedTarget is null || getter is null)
+        {
+            return;
+        }
+
+        RenderTarget2D? rt = getter(managedTarget);
+        if (rt is null || !LuminanceActiveTargets.Contains(rt))
+        {
+            return;
+        }
+
+        orig(managedTarget);
+    }
+
+    private static void TryInstallCalamityPixelationSkip(List<IDisposable> hooks, DetourConfig order)
+    {
+        try
+        {
+            if (!ModLoader.TryGetMod("CalamityMod", out Mod? calamity) || calamity?.Code is null)
+            {
+                return;
+            }
+
+            Type? pixType = calamity.Code.GetType("CalamityMod.Graphics.Primitives.PrimitivePixelationSystem");
+            if (pixType is null)
+            {
+                return;
+            }
+
+            MethodInfo? drawPrims = pixType.GetMethod("DrawPrimsToRenderTarget", AnyMember);
+            MethodInfo? drawScaled = pixType.GetMethod("DrawTargetScaled", AnyMember);
+            if (drawPrims is null || drawScaled is null)
+            {
+                return;
+            }
+
+            ParameterInfo[] drawParams = drawPrims.GetParameters();
+            ParameterInfo[] blitParams = drawScaled.GetParameters();
+            if (drawParams.Length != 3 ||
+                drawParams[0].ParameterType != typeof(RenderTarget2D) ||
+                !drawParams[1].ParameterType.IsEnum ||
+                !typeof(ICollection).IsAssignableFrom(drawParams[2].ParameterType) ||
+                blitParams.Length != 1 ||
+                blitParams[0].ParameterType != drawParams[1].ParameterType)
+            {
+                return;
+            }
+
+            MethodInfo shouldDrawMethod = typeof(ModCompatPerfPatch).GetMethod(
+                nameof(ShouldDrawCalamityPixelLayer),
+                BindingFlags.Static | BindingFlags.NonPublic)!;
+            MethodInfo shouldBlitMethod = typeof(ModCompatPerfPatch).GetMethod(
+                nameof(ShouldBlitCalamityPixelLayer),
+                BindingFlags.Static | BindingFlags.NonPublic)!;
+
+            ILHook drawIl = new(drawPrims, ctx =>
+            {
+                var cursor = new ILCursor(ctx);
+                ILLabel continueLabel = cursor.DefineLabel();
+                cursor.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_1);
+                cursor.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_2);
+                cursor.Emit(Mono.Cecil.Cil.OpCodes.Call, shouldDrawMethod);
+                cursor.Emit(Mono.Cecil.Cil.OpCodes.Brtrue_S, continueLabel);
+                cursor.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+                cursor.MarkLabel(continueLabel);
+            }, order);
+
+            try
+            {
+                ILHook blitIl = new(drawScaled, ctx =>
+                {
+                    var cursor = new ILCursor(ctx);
+                    ILLabel continueLabel = cursor.DefineLabel();
+                    cursor.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_0);
+                    cursor.Emit(Mono.Cecil.Cil.OpCodes.Call, shouldBlitMethod);
+                    cursor.Emit(Mono.Cecil.Cil.OpCodes.Brtrue_S, continueLabel);
+                    cursor.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+                    cursor.MarkLabel(continueLabel);
+                }, order);
+
+                hooks.Add(drawIl);
+                hooks.Add(blitIl);
+                Console.WriteLine("[MobilePerfSuite] ModCompatPerf: CalamityMod.PrimitivePixelationSystem empty RT skip enabled (9 layers).");
+            }
+            catch
+            {
+                drawIl.Dispose();
+                throw;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfSuite] ModCompatPerf: skipped CalamityMod.PrimitivePixelationSystem ({ex.Message}).");
+        }
+    }
+
+    private static bool ShouldDrawCalamityPixelLayer(int layerMask, ICollection? pixelPrimitives)
+    {
+        if (pixelPrimitives is null || pixelPrimitives.Count == 0)
+        {
+            _calamityActivePixelLayers &= ~layerMask;
+            return false;
+        }
+
+        _calamityActivePixelLayers |= layerMask;
+        return true;
+    }
+
+    private static bool ShouldBlitCalamityPixelLayer(int drawLayerMask) =>
+        (_calamityActivePixelLayers & drawLayerMask) != 0;
 
     private sealed class CallbackDisposable : IDisposable
     {
