@@ -18,7 +18,7 @@ namespace MobileLauncher.Patches.Performance;
 /// dependencies; each hook activates only when the target mod and exact method exist,
 /// preserves 100% vanilla/mod behavior, and unloads cleanly on <see cref="ModLoader.Unload"/>.
 /// </summary>
-internal static class ModCompatPerfPatch
+internal static partial class ModCompatPerfPatch
 {
     private const BindingFlags AnyMember =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
@@ -87,6 +87,8 @@ internal static class ModCompatPerfPatch
         TryInstallCalamityTileBlendLockFreeCheck(hooks, order);
         TryInstallLuminancePixelationSkip(hooks, order);
         TryInstallCalamityPixelationSkip(hooks, order);
+        InstallRenderTargetFastPaths(hooks, order);
+        InstallSystemFastPaths(hooks, order);
 
         if (hooks.Count > 0)
         {
@@ -110,6 +112,8 @@ internal static class ModCompatPerfPatch
         LuminanceActiveTargets.Clear();
         _luminanceManagedTargetGetter = null;
         _calamityActivePixelLayers = 0;
+        ResetRenderTargetState();
+        ResetSystemState();
     }
 
     private static void TryInstallNoxusPlayerPostProcFastPath(List<IDisposable> hooks, DetourConfig order)
@@ -609,6 +613,116 @@ internal static class ModCompatPerfPatch
 
     private static bool ShouldBlitCalamityPixelLayer(int drawLayerMask) =>
         (_calamityActivePixelLayers & drawLayerMask) != 0;
+
+    private static Func<object, RenderTarget2D?>? EnsureLuminanceManagedTargetGetter(Mod? luminance = null)
+    {
+        if (_luminanceManagedTargetGetter is not null)
+        {
+            return _luminanceManagedTargetGetter;
+        }
+
+        if (luminance is null && !ModLoader.TryGetMod("Luminance", out luminance))
+        {
+            return null;
+        }
+
+        Type? mrtType = luminance?.Code?.GetType("Luminance.Core.Graphics.ManagedRenderTarget");
+        FieldInfo? targetField = mrtType?.GetField("target", AnyMember);
+        if (mrtType is null || targetField is null || targetField.FieldType != typeof(RenderTarget2D))
+        {
+            return null;
+        }
+
+        _luminanceManagedTargetGetter = CreateInstanceFieldGetter<RenderTarget2D?>(mrtType, targetField);
+        return _luminanceManagedTargetGetter;
+    }
+
+    private static Func<T>? CreateStaticFieldGetter<T>(FieldInfo? field)
+    {
+        if (field is null || !field.IsStatic || !typeof(T).IsAssignableFrom(field.FieldType))
+        {
+            return null;
+        }
+
+        var dm = new DynamicMethod(
+            $"ModCompat_GetStaticField_{field.DeclaringType?.Name}_{field.Name}",
+            typeof(T),
+            Type.EmptyTypes,
+            field.DeclaringType ?? typeof(ModCompatPerfPatch),
+            skipVisibility: true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldsfld, field);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        return (Func<T>)dm.CreateDelegate(typeof(Func<T>));
+    }
+
+    private static Func<T>? CreateStaticPropertyGetter<T>(PropertyInfo? prop)
+    {
+        MethodInfo? getter = prop?.GetMethod;
+        if (getter is null || !getter.IsStatic || !typeof(T).IsAssignableFrom(getter.ReturnType))
+        {
+            return null;
+        }
+
+        if (getter.ReturnType == typeof(T))
+        {
+            return (Func<T>)Delegate.CreateDelegate(typeof(Func<T>), getter);
+        }
+
+        var dm = new DynamicMethod(
+            $"ModCompat_GetStaticProp_{prop!.DeclaringType?.Name}_{prop.Name}",
+            typeof(T),
+            Type.EmptyTypes,
+            prop.DeclaringType ?? typeof(ModCompatPerfPatch),
+            skipVisibility: true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(System.Reflection.Emit.OpCodes.Call, getter);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        return (Func<T>)dm.CreateDelegate(typeof(Func<T>));
+    }
+
+    private static Func<object, T>? CreateInstanceFieldGetter<T>(Type owner, FieldInfo? field)
+    {
+        if (field is null || field.IsStatic || !typeof(T).IsAssignableFrom(field.FieldType))
+        {
+            return null;
+        }
+
+        var dm = new DynamicMethod(
+            $"ModCompat_GetField_{owner.Name}_{field.Name}",
+            typeof(T),
+            new[] { typeof(object) },
+            owner,
+            skipVisibility: true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Castclass, owner);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldfld, field);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        return (Func<object, T>)dm.CreateDelegate(typeof(Func<object, T>));
+    }
+
+    private static Func<object, T>? CreateInstancePropertyGetter<T>(Type owner, PropertyInfo? prop)
+    {
+        MethodInfo? getter = prop?.GetMethod;
+        if (getter is null || getter.IsStatic || !typeof(T).IsAssignableFrom(getter.ReturnType))
+        {
+            return null;
+        }
+
+        var dm = new DynamicMethod(
+            $"ModCompat_GetProp_{owner.Name}_{prop!.Name}",
+            typeof(T),
+            new[] { typeof(object) },
+            owner,
+            skipVisibility: true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Castclass, owner);
+        il.Emit(System.Reflection.Emit.OpCodes.Callvirt, getter);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        return (Func<object, T>)dm.CreateDelegate(typeof(Func<object, T>));
+    }
 
     private sealed class CallbackDisposable : IDisposable
     {

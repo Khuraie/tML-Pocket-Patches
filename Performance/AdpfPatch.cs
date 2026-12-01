@@ -19,6 +19,8 @@ namespace MobileLauncher.Patches.Performance;
 /// </summary>
 public static class AdpfPatch
 {
+    private const int ReportCadenceFrames = 4;
+    private const long SpikeThresholdNanos = 14_000_000L;
     private const string ThermalPressureKey = "MobileLauncher.ThermalPressure";
 
     private delegate void DoUpdateOrig(Main main, ref GameTime gameTime);
@@ -36,6 +38,8 @@ public static class AdpfPatch
     private static bool _frameTimingEnabled;
     private static long _frameWorkStartTimestamp;
     private static int _loadingDepth;
+    private static int _framesSinceReport;
+    private static long _windowMaxNanos;
 
     public static AndroidThermalPressure CurrentThermalPressure =>
         _bridge?.GetThermalPressure() ?? AndroidThermalPressure.Normal;
@@ -74,6 +78,8 @@ public static class AdpfPatch
             {
                 _bridge = bridge;
                 _frameTimingEnabled = frameTimingEnabled;
+                _framesSinceReport = 0;
+                _windowMaxNanos = 0;
                 _frameWorkStartTimestamp = 0;
                 _loadingDepth = 0;
                 Hooks.AddRange(createdHooks);
@@ -100,6 +106,8 @@ public static class AdpfPatch
             bridge = _bridge;
             _bridge = null;
             _frameTimingEnabled = false;
+            _framesSinceReport = 0;
+            _windowMaxNanos = 0;
             _frameWorkStartTimestamp = 0;
             _loadingDepth = 0;
             toDispose = Hooks.AsEnumerable().Reverse().ToList();
@@ -135,9 +143,23 @@ public static class AdpfPatch
         }
 
         long actualNanos = (long)((double)elapsedTicks * 1_000_000_000.0 / Stopwatch.Frequency);
+        if (actualNanos > _windowMaxNanos)
+        {
+            _windowMaxNanos = actualNanos;
+        }
+
+        // Report every 4th frame (window max) or immediately on a frame spike (>=85% of budget, capped at 14 ms).
         int targetFps = FrameRate.Patcher.ActiveTargetFps;
         long targetNanos = (1_000_000_000L + targetFps / 2) / targetFps;
-        bridge.ReportFrameWorkDuration(targetNanos, actualNanos);
+        long spikeThresholdNanos = Math.Min(SpikeThresholdNanos, targetNanos * 85 / 100);
+        if (++_framesSinceReport < ReportCadenceFrames && actualNanos < spikeThresholdNanos)
+        {
+            return;
+        }
+
+        bridge.ReportFrameWorkDuration(targetNanos, _windowMaxNanos);
+        _framesSinceReport = 0;
+        _windowMaxNanos = 0;
     }
 
     private static MethodInfo Method(Type type, string name, params Type[] args) =>
