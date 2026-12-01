@@ -54,6 +54,8 @@ public sealed class PerfConfig
 
     public bool ThermalAutoStepDown { get; init; }
 
+    public bool ModCompatPerf { get; init; }
+
     public bool RustKernelsEnabled { get; init; }
 
     public static PerfConfig CreateDefault() => new();
@@ -78,6 +80,7 @@ public sealed class PerfConfig
         AssetLookupCache = true,
         OffscreenVisualDrawCulling = true,
         ThermalAutoStepDown = true,
+        ModCompatPerf = true,
         RustKernelsEnabled = false,
     };
 
@@ -181,6 +184,10 @@ public sealed class PerfConfig
                 AssetLookupCache = ReadBool(fields, nameof(AssetLookupCache), baseline.AssetLookupCache),
                 OffscreenVisualDrawCulling = ReadBool(fields, nameof(OffscreenVisualDrawCulling), baseline.OffscreenVisualDrawCulling),
                 ThermalAutoStepDown = ReadBool(fields, nameof(ThermalAutoStepDown), baseline.ThermalAutoStepDown),
+                ModCompatPerf = ReadBool(
+                    fields,
+                    nameof(ModCompatPerf),
+                    baseline.ModCompatPerf || (useRecommendedPreset && ReadBool(fields, nameof(HotLoopPooling), false))),
                 RustKernelsEnabled = ReadBool(fields, nameof(RustKernelsEnabled), baseline.RustKernelsEnabled),
             };
         }
@@ -205,6 +212,7 @@ public sealed class PerfConfig
         $"assetCache={OnOff(AssetLookupCache)}, " +
         $"visualDrawCull={OnOff(OffscreenVisualDrawCulling)}, " +
         $"thermalStep={OnOff(ThermalAutoStepDown)}, " +
+        $"modCompat={OnOff(ModCompatPerf)}, " +
         $"rustKernels={OnOff(RustKernelsEnabled)}";
 
     private static string OnOff(bool value) => value ? "on" : "off";
