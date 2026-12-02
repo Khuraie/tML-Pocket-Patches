@@ -59,6 +59,10 @@ internal static partial class ModCompatPerfPatch
     private static int _calPlayerIndex = -1;
     private static Func<object, bool>? _calPlayerGetTrippy;
 
+    // V8.1a: NoxusBoss.Core.Data.DataManager.Read<T> typed cache (upstream caches Dictionary<string, object>,
+    // so `value is Dictionary<string, T>` is always false and rebuilds+resizes a fresh Dictionary every call).
+    private static readonly List<Action> DataManagerCacheResetters = new();
+
     private static void InstallV7FastPaths(List<IDisposable> hooks, DetourConfig order)
     {
         TryInstallNoxusParadiseStaticIdleSkip(hooks, order);
@@ -66,6 +70,8 @@ internal static partial class ModCompatPerfPatch
         TryInstallNoxusAvatarRiftSuckIdleSkip(hooks, order);
         TryInstallCalamityUpdateLifeRegenZeroBuffFastSkip(hooks, order);
         TryInstallCalamityParticleDrawFastPath(hooks, order);
+        TryInstallNoxusDataManagerReadCache(hooks, order);
+        TryInstallLuminanceParticleManagerFastPath(hooks, order);
     }
 
     private static void ResetV7State()
@@ -105,6 +111,12 @@ internal static partial class ModCompatPerfPatch
         _calPlayerType = null;
         _calPlayerIndex = -1;
         _calPlayerGetTrippy = null;
+
+        for (int i = 0; i < DataManagerCacheResetters.Count; i++)
+        {
+            DataManagerCacheResetters[i]();
+        }
+        DataManagerCacheResetters.Clear();
     }
 
     private static bool HasActiveNpcOfType(int npcType)
@@ -940,5 +952,400 @@ internal static partial class ModCompatPerfPatch
         il.Emit(System.Reflection.Emit.OpCodes.Callvirt, method);
         il.Emit(System.Reflection.Emit.OpCodes.Ret);
         return (Action<object, Effect>)dm.CreateDelegate(typeof(Action<object, Effect>));
+    }
+
+    // ---- V8.1a: NoxusBoss boss GetAIFloat/GetAIInt cache ----------------------------------
+    // Upstream DataManager.Read<DifficultyValue<float>> checks `value is Dictionary<string, T>`
+    // against Dictionary<string, object> (always false), rebuilding and resizing a fresh Dictionary
+    // on every call (~2000ms CPU + 49ms spikes during Avatar of Emptiness / Nameless Deity / Mars).
+    // MonoMod rejects generic hooks on DataManager.Read<T>, so we hook the non-generic static
+    // GetAIFloat/GetAIInt wrappers directly and key invalidation on the 4-bit difficulty mask.
+
+    private delegate float BossGetAiFloatOrig(string name);
+    private delegate float BossGetAiFloatHook(BossGetAiFloatOrig orig, string name);
+    private delegate int BossGetAiIntOrig(string name);
+    private delegate int BossGetAiIntHook(BossGetAiIntOrig orig, string name);
+
+    private static void TryInstallNoxusDataManagerReadCache(List<IDisposable> hooks, DetourConfig order)
+    {
+        if (!ModLoader.TryGetMod("NoxusBoss", out Mod noxus) || noxus.Code is null)
+        {
+            return;
+        }
+
+        try
+        {
+            Type? dataManagerType = noxus.Code.GetType("NoxusBoss.Core.Data.DataManager", throwOnError: false);
+            FieldInfo? cacheField = dataManagerType?.GetField("cache", AnyMember);
+            var rawCache = cacheField is not null && cacheField.IsStatic ? cacheField.GetValue(null) as IDictionary : null;
+            if (rawCache is null)
+            {
+                return;
+            }
+
+            Type? calVarsType = noxus.Code.GetType("NoxusBoss.Core.CrossCompatibility.Inbound.CommonCalamityVariables", throwOnError: false);
+            Func<bool>? getRevengeance = CreateStaticBoolPropGetter(calVarsType?.GetProperty("RevengeanceModeActive", AnyMember));
+            Func<bool>? getDeath = CreateStaticBoolPropGetter(calVarsType?.GetProperty("DeathModeActive", AnyMember));
+
+            (string TypeName, string FileName)[] targets =
+            {
+                ("NoxusBoss.Content.NPCs.Bosses.Avatar.SecondPhaseForm.AvatarOfEmptiness", "AvatarOfEmptinessAIValues.json"),
+                ("NoxusBoss.Content.NPCs.Bosses.NamelessDeity.NamelessDeityBoss", "NamelessDeityAIValues.json"),
+                ("NoxusBoss.Content.NPCs.Bosses.Draedon.MarsBody", "MarsAIValues.json"),
+            };
+
+            int hookedBosses = 0;
+            foreach ((string typeName, string fileName) in targets)
+            {
+                Type? bossType = noxus.Code.GetType(typeName, throwOnError: false);
+                if (bossType is null)
+                {
+                    continue;
+                }
+
+                MethodInfo? getFloat = bossType.GetMethod("GetAIFloat", AnyMember, null, new[] { typeof(string) }, null);
+                MethodInfo? getInt = bossType.GetMethod("GetAIInt", AnyMember, null, new[] { typeof(string) }, null);
+                if (getFloat is null || !getFloat.IsStatic || getFloat.ReturnType != typeof(float))
+                {
+                    continue;
+                }
+
+                var floatCache = new Dictionary<string, float>(StringComparer.Ordinal);
+                var intCache = new Dictionary<string, int>(StringComparer.Ordinal);
+                int cachedDifficultyMask = -1;
+                string capturedFile = fileName;
+
+                DataManagerCacheResetters.Add(() =>
+                {
+                    floatCache.Clear();
+                    intCache.Clear();
+                    cachedDifficultyMask = -1;
+                });
+
+                int ComputeDifficultyMask()
+                {
+                    int mask = 0;
+                    if (Main.expertMode) mask |= 1;
+                    if (getRevengeance is not null && getRevengeance()) mask |= 2;
+                    if (getDeath is not null && getDeath()) mask |= 4;
+                    if (Main.zenithWorld) mask |= 8;
+                    return mask;
+                }
+
+                hooks.Add(new Hook(getFloat, (BossGetAiFloatHook)((orig, name) =>
+                {
+                    int mask = ComputeDifficultyMask();
+                    if (mask != cachedDifficultyMask)
+                    {
+                        floatCache.Clear();
+                        intCache.Clear();
+                        cachedDifficultyMask = mask;
+                    }
+
+                    if (name is not null && floatCache.TryGetValue(name, out float cached))
+                    {
+                        return cached;
+                    }
+
+                    float value = orig(name!);
+                    // Only cache when upstream stored into static DataManager.cache (LocalDataManager live-reload off).
+                    if (name is not null && rawCache.Contains(capturedFile))
+                    {
+                        floatCache[name] = value;
+                    }
+
+                    return value;
+                }), order));
+
+                if (getInt is not null && getInt.IsStatic && getInt.ReturnType == typeof(int))
+                {
+                    hooks.Add(new Hook(getInt, (BossGetAiIntHook)((orig, name) =>
+                    {
+                        int mask = ComputeDifficultyMask();
+                        if (mask != cachedDifficultyMask)
+                        {
+                            floatCache.Clear();
+                            intCache.Clear();
+                            cachedDifficultyMask = mask;
+                        }
+
+                        if (name is not null && intCache.TryGetValue(name, out int cached))
+                        {
+                            return cached;
+                        }
+
+                        int value = orig(name!);
+                        if (name is not null && rawCache.Contains(capturedFile))
+                        {
+                            intCache[name] = value;
+                        }
+
+                        return value;
+                    }), order));
+                }
+
+                hookedBosses++;
+            }
+
+            if (hookedBosses > 0)
+            {
+                Console.WriteLine($"[MobilePerfSuite] ModCompatPerf: NoxusBoss GetAIFloat/GetAIInt cache enabled ({hookedBosses}/3 bosses).");
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfSuite] ModCompatPerf: NoxusBoss GetAIFloat/GetAIInt cache skipped: {ex.Message}");
+        }
+    }
+
+    private static Func<bool>? CreateStaticBoolPropGetter(PropertyInfo? prop)
+    {
+        MethodInfo? getter = prop?.GetMethod;
+        if (getter is null || !getter.IsStatic || getter.ReturnType != typeof(bool))
+        {
+            return null;
+        }
+
+        return (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), getter);
+    }
+
+    // ---- V8.1b: Luminance.Core.Graphics.ParticleManager.PostUpdateDusts O(N) removal ------
+
+    private static void TryInstallLuminanceParticleManagerFastPath(List<IDisposable> hooks, DetourConfig order)
+    {
+        if (!ModLoader.TryGetMod("Luminance", out Mod luminance) || luminance.Code is null)
+        {
+            return;
+        }
+
+        try
+        {
+            Type? pmType = luminance.Code.GetType("Luminance.Core.Graphics.ParticleManager", throwOnError: false);
+            Type? particleType = luminance.Code.GetType("Luminance.Core.Graphics.Particle", throwOnError: false);
+            if (pmType is null || particleType is null)
+            {
+                return;
+            }
+
+            FieldInfo? activeField = pmType.GetField("ActiveParticles", AnyMember);
+            FieldInfo? drawDictField = pmType.GetField("DrawCollectionsByBlendState", AnyMember);
+            MethodInfo? removeFromDrawList = pmType.GetMethod("RemoveFromDrawList", AnyMember, null, new[] { particleType }, null);
+            MethodInfo? postUpdateDusts = pmType.GetMethod("PostUpdateDusts", AnyMember, null, Type.EmptyTypes, null);
+            MethodInfo? updateMethod = particleType.GetMethod("Update", AnyMember, null, Type.EmptyTypes, null);
+            FieldInfo? posField = particleType.GetField("Position", AnyMember);
+            FieldInfo? velField = particleType.GetField("Velocity", AnyMember);
+            FieldInfo? timeField = particleType.GetField("Time", AnyMember);
+            FieldInfo? lifetimeField = particleType.GetField("Lifetime", AnyMember);
+            PropertyInfo? manuallyDrawnProp = particleType.GetProperty("ManuallyDrawn", AnyMember);
+
+            if (activeField is null || !activeField.IsStatic ||
+                drawDictField is null || !drawDictField.IsStatic ||
+                removeFromDrawList is null || !removeFromDrawList.IsStatic ||
+                postUpdateDusts is null || postUpdateDusts.IsStatic ||
+                updateMethod is null ||
+                posField is null || posField.FieldType != typeof(Vector2) ||
+                velField is null || velField.FieldType != typeof(Vector2) ||
+                timeField is null || timeField.FieldType != typeof(int) ||
+                lifetimeField is null || lifetimeField.FieldType != typeof(int) ||
+                manuallyDrawnProp?.GetMethod is null)
+            {
+                return;
+            }
+
+            object? activeObj = activeField.GetValue(null);
+            object? drawDictObj = drawDictField.GetValue(null);
+            if (activeObj is null || drawDictObj is null)
+            {
+                return;
+            }
+
+            MethodInfo? installer = typeof(ModCompatPerfPatch).GetMethod(
+                nameof(InstallLuminanceParticleManagerTyped),
+                BindingFlags.Static | BindingFlags.NonPublic);
+            if (installer is null)
+            {
+                return;
+            }
+
+            installer.MakeGenericMethod(particleType).Invoke(null, new object[]
+            {
+                postUpdateDusts,
+                activeObj,
+                drawDictObj,
+                removeFromDrawList,
+                updateMethod,
+                posField,
+                velField,
+                timeField,
+                lifetimeField,
+                manuallyDrawnProp.GetMethod,
+                hooks,
+                order,
+            });
+            Console.WriteLine("[MobilePerfSuite] ModCompatPerf: Luminance.ParticleManager.PostUpdateDusts O(N) removal enabled.");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfSuite] ModCompatPerf: Luminance.ParticleManager fast path skipped: {ex.Message}");
+        }
+    }
+
+    private static void InstallLuminanceParticleManagerTyped<TParticle>(
+        MethodInfo postUpdateDusts,
+        object activeObj,
+        object drawDictObj,
+        MethodInfo removeFromDrawListMethod,
+        MethodInfo updateMethod,
+        FieldInfo posField,
+        FieldInfo velField,
+        FieldInfo timeField,
+        FieldInfo lifetimeField,
+        MethodInfo getManuallyDrawnMethod,
+        List<IDisposable> hooks,
+        DetourConfig order)
+        where TParticle : class
+    {
+        var activeParticles = (List<TParticle>)activeObj;
+        var drawCollections = (Dictionary<BlendState, List<TParticle>>)drawDictObj;
+
+        // Emit strongly-typed step: p.Update(); p.Position += p.Velocity; p.Time++; return p.Time >= p.Lifetime;
+        var stepDm = new DynamicMethod(
+            "ModCompat_LuminanceParticleStep",
+            typeof(void),
+            new[] { typeof(TParticle) },
+            typeof(TParticle),
+            skipVisibility: true);
+        ILGenerator il = stepDm.GetILGenerator();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Callvirt, updateMethod);
+        // p.Position.X += p.Velocity.X; p.Position.Y += p.Velocity.Y;
+        FieldInfo vecX = typeof(Vector2).GetField(nameof(Vector2.X))!;
+        FieldInfo vecY = typeof(Vector2).GetField(nameof(Vector2.Y))!;
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldflda, posField);
+        il.Emit(System.Reflection.Emit.OpCodes.Dup);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldfld, vecX);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldflda, velField);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldfld, vecX);
+        il.Emit(System.Reflection.Emit.OpCodes.Add);
+        il.Emit(System.Reflection.Emit.OpCodes.Stfld, vecX);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldflda, posField);
+        il.Emit(System.Reflection.Emit.OpCodes.Dup);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldfld, vecY);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldflda, velField);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldfld, vecY);
+        il.Emit(System.Reflection.Emit.OpCodes.Add);
+        il.Emit(System.Reflection.Emit.OpCodes.Stfld, vecY);
+        // p.Time++
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Dup);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldfld, timeField);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldc_I4_1);
+        il.Emit(System.Reflection.Emit.OpCodes.Add);
+        il.Emit(System.Reflection.Emit.OpCodes.Stfld, timeField);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        var stepParticle = (Action<TParticle>)stepDm.CreateDelegate(typeof(Action<TParticle>));
+
+        // Emit: return p.Time >= p.Lifetime;
+        var expiredDm = new DynamicMethod(
+            "ModCompat_LuminanceParticleExpired",
+            typeof(bool),
+            new[] { typeof(TParticle) },
+            typeof(TParticle),
+            skipVisibility: true);
+        ILGenerator eil = expiredDm.GetILGenerator();
+        eil.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        eil.Emit(System.Reflection.Emit.OpCodes.Ldfld, timeField);
+        eil.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        eil.Emit(System.Reflection.Emit.OpCodes.Ldfld, lifetimeField);
+        eil.Emit(System.Reflection.Emit.OpCodes.Clt);
+        eil.Emit(System.Reflection.Emit.OpCodes.Ldc_I4_0);
+        eil.Emit(System.Reflection.Emit.OpCodes.Ceq);
+        eil.Emit(System.Reflection.Emit.OpCodes.Ret);
+        var isExpired = (Func<TParticle, bool>)expiredDm.CreateDelegate(typeof(Func<TParticle, bool>));
+
+        var getManuallyDrawn = (Func<TParticle, bool>)Delegate.CreateDelegate(typeof(Func<TParticle, bool>), getManuallyDrawnMethod);
+        var removeFromDrawList = (Action<TParticle>)Delegate.CreateDelegate(typeof(Action<TParticle>), removeFromDrawListMethod);
+
+        hooks.Add(new Hook(postUpdateDusts, (InstanceVoidHook)((orig, self) =>
+        {
+            int count = activeParticles.Count;
+            if (count == 0)
+            {
+                return;
+            }
+
+            // Snapshot count matches vanilla FastParallel.For(0, count, ...) semantics even if Update() spawns particles.
+            for (int i = 0; i < count; i++)
+            {
+                stepParticle(activeParticles[i]);
+            }
+
+            int total = activeParticles.Count;
+            int write = 0;
+            bool anyNonManualExpired = false;
+            for (int i = 0; i < total; i++)
+            {
+                TParticle p = activeParticles[i];
+                if (isExpired(p))
+                {
+                    if (getManuallyDrawn(p))
+                    {
+                        removeFromDrawList(p);
+                    }
+                    else
+                    {
+                        anyNonManualExpired = true;
+                    }
+                }
+                else
+                {
+                    if (write != i)
+                    {
+                        activeParticles[write] = p;
+                    }
+                    write++;
+                }
+            }
+
+            if (write < total)
+            {
+                activeParticles.RemoveRange(write, total - write);
+            }
+
+            if (anyNonManualExpired)
+            {
+                foreach (List<TParticle> drawList in drawCollections.Values)
+                {
+                    int dCount = drawList.Count;
+                    if (dCount == 0)
+                    {
+                        continue;
+                    }
+
+                    int dWrite = 0;
+                    for (int i = 0; i < dCount; i++)
+                    {
+                        TParticle p = drawList[i];
+                        if (!isExpired(p))
+                        {
+                            if (dWrite != i)
+                            {
+                                drawList[dWrite] = p;
+                            }
+                            dWrite++;
+                        }
+                    }
+
+                    if (dWrite < dCount)
+                    {
+                        drawList.RemoveRange(dWrite, dCount - dWrite);
+                    }
+                }
+            }
+        }), order));
     }
 }

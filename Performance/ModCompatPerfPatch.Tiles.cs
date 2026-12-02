@@ -29,8 +29,8 @@ internal static partial class ModCompatPerfPatch
     private static On_Framing.hook_GetTileSafely_int_int? _noxusGetTileSafely;
     private static On_WorldGen.hook_SolidOrSlopedTile_Tile? _noxusSolidOrSlopedTile;
     private static On_MapHelper.hook_CreateMapTile? _noxusCreateMapTile;
-    private static bool _noxusTileHooksAttached;
-    private static bool _noxusTileUnloading;
+    private static volatile bool _noxusTileHooksAttached;
+    private static volatile bool _noxusTileUnloading;
 
     // Wave 1.2b: SceneMetrics.ScanAndExportToMain -> TileLoader.NearbyEffects fast filter
     private static bool[] _tileNeedsNearbyEffects = Array.Empty<bool>();
@@ -201,11 +201,14 @@ internal static partial class ModCompatPerfPatch
     {
         if (value)
         {
-            lock (TileDisableLock)
+            if (!_noxusTileHooksAttached && !_noxusTileUnloading)
             {
-                if (!_noxusTileUnloading && !_noxusTileHooksAttached)
+                lock (TileDisableLock)
                 {
-                    AttachNoxusHotTileHooksLocked();
+                    if (!_noxusTileUnloading && !_noxusTileHooksAttached)
+                    {
+                        AttachNoxusHotTileHooksLocked();
+                    }
                 }
             }
 
@@ -215,11 +218,14 @@ internal static partial class ModCompatPerfPatch
 
         orig(false);
 
-        lock (TileDisableLock)
+        if (_noxusTileHooksAttached && !_noxusTileUnloading)
         {
-            if (!_noxusTileUnloading && _noxusTileHooksAttached)
+            lock (TileDisableLock)
             {
-                DetachNoxusHotTileHooksLocked();
+                if (!_noxusTileUnloading && _noxusTileHooksAttached)
+                {
+                    DetachNoxusHotTileHooksLocked();
+                }
             }
         }
     }

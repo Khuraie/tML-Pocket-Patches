@@ -19,7 +19,8 @@ namespace MobileLauncher.Patches.Performance;
 /// </summary>
 public static class AdpfPatch
 {
-    private const int ReportCadenceFrames = 4;
+    private const int ReportCadenceFrames = 8;
+    private const int MinSpikeReportGapFrames = 4;
     private const long SpikeThresholdNanos = 14_000_000L;
     private const string ThermalPressureKey = "MobileLauncher.ThermalPressure";
 
@@ -148,11 +149,13 @@ public static class AdpfPatch
             _windowMaxNanos = actualNanos;
         }
 
-        // Report every 4th frame (window max) or immediately on a frame spike (>=85% of budget, capped at 14 ms).
+        // Report every 8th frame (window max), or early after at least 4 frames on a spike (>=85% budget),
+        // capping synchronous Android Binder IPC frequency during heavy boss fights.
         int targetFps = FrameRate.Patcher.ActiveTargetFps;
         long targetNanos = (1_000_000_000L + targetFps / 2) / targetFps;
         long spikeThresholdNanos = Math.Min(SpikeThresholdNanos, targetNanos * 85 / 100);
-        if (++_framesSinceReport < ReportCadenceFrames && actualNanos < spikeThresholdNanos)
+        int frames = ++_framesSinceReport;
+        if (frames < MinSpikeReportGapFrames || (frames < ReportCadenceFrames && actualNanos < spikeThresholdNanos))
         {
             return;
         }

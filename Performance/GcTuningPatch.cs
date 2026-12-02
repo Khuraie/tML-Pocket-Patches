@@ -29,7 +29,7 @@ internal static class GcTuningPatch
 
     private static readonly List<IDisposable> Hooks = new();
     private static readonly object SyncLock = new();
-    private static bool _inActiveGameplay;
+    private static volatile bool _inActiveGameplay;
     private static bool _latencyModeSupported = true;
     private static long _lastCollectTickMs;
 
@@ -143,6 +143,11 @@ internal static class GcTuningPatch
         }
 
         bool activeGameplay = !Main.gameMenu && !Main.gamePaused;
+        if (activeGameplay == _inActiveGameplay)
+        {
+            return;
+        }
+
         bool shouldCollect = false;
         bool forceCollect = false;
         string? collectReason = null;
