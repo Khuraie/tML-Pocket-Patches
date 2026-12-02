@@ -15,7 +15,7 @@ namespace MobileLauncher.Patches.Performance;
 /// hundreds of times per tick) and an idle-track skip for
 /// <c>LegacyAudioSystem.UpdateCommonTrackTowardStopping</c> (vanilla polls every modded track).
 /// </summary>
-internal static class EngineFastPathPatch
+internal static partial class EngineFastPathPatch
 {
     private delegate int FindFirstNpcOrig(int type);
 
@@ -81,12 +81,27 @@ internal static class EngineFastPathPatch
         var order = new DetourConfig("app.com.tmlpocket.perf.enginefast", priority: 900);
         bool npcLookup = TryInstallGroup("npcLookupCache", created, group => InstallNpcLookup(group, order), ResetNpcState);
         bool audioSkip = TryInstallGroup("audioIdleTrackSkip", created, group => InstallAudioIdleSkip(group, order), ResetAudioState);
+        InstallV4Wave2FastPaths(created, order, out bool mapHeadOk, out bool waterSkipOk);
+        InstallV4Wave3FastPaths(created, order, out bool locksOk, out bool pylonOk, out bool chromaOk, out bool adjOk, out bool sceneOk);
+        bool cloudSwapOk = TryInstallGroup("cloudSwapNoClone", created, group => InstallCloudSwapFastPath(group, order), static () => { });
+        InstallV6StabilityFastPaths(created, order, out bool worldBossOk, out bool liquidDryOk);
 
         if (created.Count > 0)
         {
             created.Add(new StateResetDisposable());
             Console.WriteLine(
-                $"[MobilePerfEngineFast] Active: npcLookupCache={(npcLookup ? "on" : "off")}, audioIdleTrackSkip={(audioSkip ? "on" : "off")}.");
+                $"[MobilePerfEngineFast] Active: npcLookupCache={(npcLookup ? "on" : "off")}, " +
+                $"audioIdleTrackSkip={(audioSkip ? "on" : "off")}, " +
+                $"mapHeadCache={(mapHeadOk ? "on" : "off")}, " +
+                $"waterShaderIdleSkip={(waterSkipOk ? "on" : "off")}, " +
+                $"emptyLockGuards={(locksOk ? "on" : "off")}, " +
+                $"pylonRangeO1={(pylonOk ? "on" : "off")}, " +
+                $"chromaDisable={(chromaOk ? "on" : "off")}, " +
+                $"adjTilesThrottle={(adjOk ? "on" : "off")}, " +
+                $"sceneEffectCadence={(sceneOk ? "on" : "off")}, " +
+                $"cloudSwap={(cloudSwapOk ? "on" : "off")}, " +
+                $"worldBossThrottle={(worldBossOk ? "on" : "off")}, " +
+                $"liquidDrySkip={(liquidDryOk ? "on" : "off")}.");
         }
 
         return created;
@@ -404,6 +419,7 @@ internal static class EngineFastPathPatch
     {
         ResetNpcState();
         ResetAudioState();
+        ResetV4State();
     }
 
     private sealed class StateResetDisposable : IDisposable

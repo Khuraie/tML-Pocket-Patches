@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using Microsoft.Xna.Framework;
@@ -14,10 +15,14 @@ using ReLogic.Content;
 using ReLogic.Content.Sources;
 using ReLogic.Threading;
 using Terraria;
+using Terraria.Graphics.Light;
 using Terraria.Graphics.Renderers;
 using Terraria.ID;
 using Terraria.Initializers;
 using Terraria.ModLoader;
+using Terraria.Utilities;
+using OpCodes = Mono.Cecil.Cil.OpCodes;
+using EmitOpCodes = System.Reflection.Emit.OpCodes;
 
 namespace MobileLauncher.Patches.Performance;
 
@@ -43,7 +48,7 @@ namespace MobileLauncher.Patches.Performance;
 /// </summary>
 public static class ParallelAndLockPatch
 {
-    internal const int MinItemsPerWorker = 48;
+    internal const int MinItemsPerWorker = 256;
     internal const int MaxBigLittleWorkers = 3;
     internal const int DefaultVanillaProjFluff = 480;
     internal const int OffscreenVisualDrawMargin = 400;
@@ -53,8 +58,28 @@ public static class ParallelAndLockPatch
 
     private delegate void FastParallelForOrig(int fromInclusive, int toExclusive, ParallelForAction callback, object? context);
     private delegate void FastParallelForHook(FastParallelForOrig orig, int fromInclusive, int toExclusive, ParallelForAction callback, object? context);
+    private delegate void TileLightExportOrig(TileLightScanner self, Rectangle area, LightMap outputMap, TileLightScannerOptions options);
+    private delegate void TileLightExportHook(TileLightExportOrig orig, TileLightScanner self, Rectangle area, LightMap outputMap, TileLightScannerOptions options);
+    private delegate LightMaskMode GetTileMaskDelegate(TileLightScanner self, Tile tile);
+    private delegate void ApplySurfaceLightDelegate(TileLightScanner self, Tile tile, int x, int y, ref Vector3 lightColor);
+    private delegate void ApplyHellLightDelegate(TileLightScanner self, Tile tile, int x, int y, ref Vector3 lightColor);
+    private delegate void ApplyWallLightDelegate(TileLightScanner self, Tile tile, int x, int y, ref FastRandom localRandom, ref Vector3 lightColor);
+    private delegate void ApplyTileLightDelegate(TileLightScanner self, Tile tile, int x, int y, ref FastRandom localRandom, ref Vector3 lightColor);
+    private delegate void ApplyLiquidLightDelegate(TileLightScanner self, Tile tile, ref Vector3 lightColor);
     private delegate void ParticleDrawOrig(ParticleRenderer self, SpriteBatch spriteBatch);
     private delegate void ParticleDrawHook(ParticleDrawOrig orig, ParticleRenderer self, SpriteBatch spriteBatch);
+
+    private sealed class TileLightExportContext
+    {
+        public TileLightScanner? Scanner;
+        public Rectangle Area;
+        public Vector3[]? Colors;
+        public LightMaskMode[]? Masks;
+        public int Height;
+        public FastRandom SeedRandom;
+        public int WorldSurface;
+        public int UnderworldLayer;
+    }
 
     private static readonly object RepoRegistryLock = new();
     private static readonly List<WeakReference<CachedAssetRepository>> LiveRepositories = new();
@@ -63,6 +88,19 @@ public static class ParallelAndLockPatch
     private static volatile bool _parallelTuningActive;
     private static volatile bool _assetCacheActive;
     private static ParallelBatch? _pooledBatch;
+
+    private static Action<TileLightScanner, bool>? _setDrawInvisibleWalls;
+    private static Func<TileLightScanner, FastRandom>? _getTileLightRandom;
+    private static Func<LightMap, Vector3[]?>? _getLightMapColors;
+    private static Func<LightMap, LightMaskMode[]?>? _getLightMapMasks;
+    private static GetTileMaskDelegate? _getTileMask;
+    private static ApplySurfaceLightDelegate? _applySurfaceLight;
+    private static ApplyHellLightDelegate? _applyHellLight;
+    private static ApplyWallLightDelegate? _applyWallLight;
+    private static ApplyTileLightDelegate? _applyTileLight;
+    private static ApplyLiquidLightDelegate? _applyLiquidLight;
+    private static readonly TileLightExportContext ReusableTileLightContext = new();
+    private static readonly ParallelForAction ExportTileLightSliceDelegate = ExportTileLightSlice;
 
     /// <summary>
     /// Drop-in <see cref="AssetRepository"/> subclass with a lock-free read-through cache
@@ -417,6 +455,7 @@ public static class ParallelAndLockPatch
                         typeof(int), typeof(int), typeof(ParallelForAction), typeof(object)),
                     (FastParallelForHook)OnFastParallelFor,
                     hookOrder));
+                TryInstallTileLightExportFastPath(created);
             }
             else
             {
@@ -494,7 +533,7 @@ public static class ParallelAndLockPatch
             created.Add(new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfParallelLock] Active: parallelTune={(needParallel ? "on" : "off")} " +
-                $"(maxWorkers={ComputeTunedWorkerCount(203, Environment.ProcessorCount, false)}), " +
+                $"(maxWorkers={ComputeTunedWorkerCount(1024, Environment.ProcessorCount, false)}, minItems={MinItemsPerWorker}), " +
                 $"assetCache={(needAssetCache ? "on" : "off")}, " +
                 $"visualDrawCull={(needVisualCull ? $"on(hooks={visualHooks},margin={OffscreenVisualDrawMargin}px)" : "off")}.");
             return created;
@@ -1010,7 +1049,253 @@ public static class ParallelAndLockPatch
     private static void ResetModLifecycleState()
     {
         _parallelTuningActive = false;
+        ReusableTileLightContext.Scanner = null;
+        ReusableTileLightContext.Colors = null;
+        ReusableTileLightContext.Masks = null;
+        _setDrawInvisibleWalls = null;
+        _getTileLightRandom = null;
+        _getLightMapColors = null;
+        _getLightMapMasks = null;
+        _getTileMask = null;
+        _applySurfaceLight = null;
+        _applyHellLight = null;
+        _applyWallLight = null;
+        _applyTileLight = null;
+        _applyLiquidLight = null;
         InvalidateAllAssetCaches(keepEnabled: false);
+    }
+
+    private static void TryInstallTileLightExportFastPath(List<IDisposable> created)
+    {
+        try
+        {
+            MethodInfo exportTo = PerfPatchManager.Method(
+                typeof(TileLightScanner),
+                nameof(TileLightScanner.ExportTo),
+                typeof(Rectangle),
+                typeof(LightMap),
+                typeof(TileLightScannerOptions));
+
+            IlInspectionResult inspection = IlConflictGuard.Inspect(exportTo);
+            if (inspection.HasExternalILHooks)
+            {
+                Console.WriteLine("[MobilePerfParallelLock] Skipped TileLightScanner.ExportTo fast path (external ILHook present).");
+                return;
+            }
+
+            foreach (string detourSource in inspection.ExternalDetourSources)
+            {
+                if (!detourSource.Contains("NoxusBoss.", StringComparison.Ordinal) &&
+                    !detourSource.Contains("HighFPSSupport.", StringComparison.Ordinal))
+                {
+                    Console.WriteLine($"[MobilePerfParallelLock] Skipped TileLightScanner.ExportTo fast path (unknown detour '{detourSource}').");
+                    return;
+                }
+            }
+
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            FieldInfo? drawInvField = typeof(TileLightScanner).GetField("_drawInvisibleWalls", flags);
+            FieldInfo? randomField = typeof(TileLightScanner).GetField("_random", flags);
+            FieldInfo? colorsField = typeof(LightMap).GetField("_colors", flags);
+            FieldInfo? maskField = typeof(LightMap).GetField("_mask", flags);
+            MethodInfo? getTileMask = typeof(TileLightScanner).GetMethod("GetTileMask", flags, null, new[] { typeof(Tile) }, null);
+            MethodInfo? applySurface = typeof(TileLightScanner).GetMethod("ApplySurfaceLight", flags, null, new[] { typeof(Tile), typeof(int), typeof(int), typeof(Vector3).MakeByRefType() }, null);
+            MethodInfo? applyHell = typeof(TileLightScanner).GetMethod("ApplyHellLight", flags, null, new[] { typeof(Tile), typeof(int), typeof(int), typeof(Vector3).MakeByRefType() }, null);
+            MethodInfo? applyWall = typeof(TileLightScanner).GetMethod("ApplyWallLight", flags, null, new[] { typeof(Tile), typeof(int), typeof(int), typeof(FastRandom).MakeByRefType(), typeof(Vector3).MakeByRefType() }, null);
+            MethodInfo? applyTile = typeof(TileLightScanner).GetMethod("ApplyTileLight", flags, null, new[] { typeof(Tile), typeof(int), typeof(int), typeof(FastRandom).MakeByRefType(), typeof(Vector3).MakeByRefType() }, null);
+            MethodInfo? applyLiquid = typeof(TileLightScanner).GetMethod("ApplyLiquidLight", flags, null, new[] { typeof(Tile), typeof(Vector3).MakeByRefType() }, null);
+
+            if (drawInvField is null || randomField is null || colorsField is null || maskField is null ||
+                getTileMask is null || applySurface is null || applyHell is null ||
+                applyWall is null || applyTile is null || applyLiquid is null)
+            {
+                return;
+            }
+
+            _setDrawInvisibleWalls = EmitFieldSetter<TileLightScanner, bool>(drawInvField);
+            _getTileLightRandom = EmitFieldGetter<TileLightScanner, FastRandom>(randomField);
+            _getLightMapColors = EmitFieldGetter<LightMap, Vector3[]?>(colorsField);
+            _getLightMapMasks = EmitFieldGetter<LightMap, LightMaskMode[]?>(maskField);
+            _getTileMask = (GetTileMaskDelegate)Delegate.CreateDelegate(typeof(GetTileMaskDelegate), getTileMask);
+            _applySurfaceLight = (ApplySurfaceLightDelegate)Delegate.CreateDelegate(typeof(ApplySurfaceLightDelegate), applySurface);
+            _applyHellLight = (ApplyHellLightDelegate)Delegate.CreateDelegate(typeof(ApplyHellLightDelegate), applyHell);
+            _applyWallLight = (ApplyWallLightDelegate)Delegate.CreateDelegate(typeof(ApplyWallLightDelegate), applyWall);
+            _applyTileLight = (ApplyTileLightDelegate)Delegate.CreateDelegate(typeof(ApplyTileLightDelegate), applyTile);
+            _applyLiquidLight = (ApplyLiquidLightDelegate)Delegate.CreateDelegate(typeof(ApplyLiquidLightDelegate), applyLiquid);
+
+            // Low priority so NoxusBoss.TileDisablingSystem (priority 0) stays outermost and preserves FullbrightLightMap.
+            var lowOrder = new DetourConfig("app.com.tmlpocket.perf.tilelightexport", priority: -500);
+            created.Add(new Hook(exportTo, (TileLightExportHook)OnTileLightScannerExportTo, lowOrder));
+            Console.WriteLine("[MobilePerfParallelLock] TileLightScanner.ExportTo tuned fast path enabled.");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfParallelLock] Skipped TileLightScanner.ExportTo fast path ({ex.Message}).");
+        }
+    }
+
+    private static Func<TOwner, TField> EmitFieldGetter<TOwner, TField>(FieldInfo field)
+    {
+        var dm = new DynamicMethod(
+            $"ParallelPatch_Get_{typeof(TOwner).Name}_{field.Name}",
+            typeof(TField),
+            new[] { typeof(TOwner) },
+            typeof(TOwner),
+            skipVisibility: true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(EmitOpCodes.Ldarg_0);
+        il.Emit(EmitOpCodes.Ldfld, field);
+        il.Emit(EmitOpCodes.Ret);
+        return (Func<TOwner, TField>)dm.CreateDelegate(typeof(Func<TOwner, TField>));
+    }
+
+    private static Action<TOwner, TField> EmitFieldSetter<TOwner, TField>(FieldInfo field)
+    {
+        var dm = new DynamicMethod(
+            $"ParallelPatch_Set_{typeof(TOwner).Name}_{field.Name}",
+            typeof(void),
+            new[] { typeof(TOwner), typeof(TField) },
+            typeof(TOwner),
+            skipVisibility: true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(EmitOpCodes.Ldarg_0);
+        il.Emit(EmitOpCodes.Ldarg_1);
+        il.Emit(EmitOpCodes.Stfld, field);
+        il.Emit(EmitOpCodes.Ret);
+        return (Action<TOwner, TField>)dm.CreateDelegate(typeof(Action<TOwner, TField>));
+    }
+
+    private static void OnTileLightScannerExportTo(
+        TileLightExportOrig orig,
+        TileLightScanner self,
+        Rectangle area,
+        LightMap outputMap,
+        TileLightScannerOptions options)
+    {
+        if (!_parallelTuningActive ||
+            !Lighting.UsingNewLighting ||
+            self is null ||
+            outputMap is null ||
+            area.Width <= 0 ||
+            area.Height < 0 ||
+            _setDrawInvisibleWalls is null ||
+            _getTileLightRandom is null ||
+            _getLightMapColors is null ||
+            _getLightMapMasks is null)
+        {
+            orig(self, area, outputMap, options);
+            return;
+        }
+
+        Vector3[]? colors = _getLightMapColors(outputMap);
+        LightMaskMode[]? masks = _getLightMapMasks(outputMap);
+        int height = outputMap.Height;
+        int maxIdx = (area.Right - 1 - area.X) * height + (area.Bottom - area.Y);
+        if (colors is null || masks is null || height <= 0 || maxIdx < 0 || maxIdx >= colors.Length || maxIdx >= masks.Length)
+        {
+            orig(self, area, outputMap, options);
+            return;
+        }
+
+        _setDrawInvisibleWalls(self, options.DrawInvisibleWalls);
+
+        TileLightExportContext ctx = ReusableTileLightContext;
+        ctx.Scanner = self;
+        ctx.Area = area;
+        ctx.Colors = colors;
+        ctx.Masks = masks;
+        ctx.Height = height;
+        ctx.SeedRandom = _getTileLightRandom(self);
+        ctx.WorldSurface = (int)Main.worldSurface;
+        ctx.UnderworldLayer = Main.UnderworldLayer;
+
+        try
+        {
+            ExecuteTunedParallelFor(area.Left, area.Right, ExportTileLightSliceDelegate, ctx);
+        }
+        finally
+        {
+            ctx.Scanner = null;
+            ctx.Colors = null;
+            ctx.Masks = null;
+        }
+    }
+
+    private static void ExportTileLightSlice(int start, int end, object context)
+    {
+        var ctx = (TileLightExportContext)context;
+        TileLightScanner scanner = ctx.Scanner!;
+        Rectangle area = ctx.Area;
+        Vector3[] colors = ctx.Colors!;
+        LightMaskMode[] masks = ctx.Masks!;
+        int height = ctx.Height;
+        FastRandom seedRandom = ctx.SeedRandom;
+        int worldSurface = ctx.WorldSurface;
+        int underworldLayer = ctx.UnderworldLayer;
+
+        GetTileMaskDelegate getTileMask = _getTileMask!;
+        ApplySurfaceLightDelegate applySurface = _applySurfaceLight!;
+        ApplyHellLightDelegate applyHell = _applyHellLight!;
+        ApplyWallLightDelegate applyWall = _applyWallLight!;
+        ApplyTileLightDelegate applyTile = _applyTileLight!;
+        ApplyLiquidLightDelegate applyLiquid = _applyLiquidLight!;
+
+        int maxTilesXMinus1 = Main.maxTilesX - 1;
+        int maxTilesYMinus1 = Main.maxTilesY - 1;
+        int areaTop = area.Top;
+        int areaBottom = area.Bottom;
+        int areaX = area.X;
+        int areaY = area.Y;
+
+        for (int i = start; i < end; i++)
+        {
+            int colBase = (i - areaX) * height;
+            bool xInBounds = i >= 1 && i < maxTilesXMinus1;
+
+            for (int j = areaTop; j <= areaBottom; j++)
+            {
+                int idx = colBase + (j - areaY);
+                if (!xInBounds || j < 1 || j >= maxTilesYMinus1)
+                {
+                    masks[idx] = LightMaskMode.None;
+                    colors[idx] = Vector3.Zero;
+                    continue;
+                }
+
+                Tile tile = Main.tile[i, j];
+                if (tile == null ||
+                    Main.tile[i + 1, j] == null ||
+                    Main.tile[i - 1, j] == null ||
+                    Main.tile[i, j - 1] == null ||
+                    Main.tile[i, j + 1] == null)
+                {
+                    masks[idx] = LightMaskMode.None;
+                    colors[idx] = Vector3.Zero;
+                    continue;
+                }
+
+                masks[idx] = getTileMask(scanner, tile);
+                Vector3 outputColor = Vector3.Zero;
+                FastRandom localRandom = seedRandom.WithModifier(i, j);
+                if (j <= worldSurface)
+                {
+                    applySurface(scanner, tile, i, j, ref outputColor);
+                }
+                else if (j > underworldLayer)
+                {
+                    applyHell(scanner, tile, i, j, ref outputColor);
+                }
+
+                applyWall(scanner, tile, i, j, ref localRandom, ref outputColor);
+                if (tile.HasTile)
+                {
+                    applyTile(scanner, tile, i, j, ref localRandom, ref outputColor);
+                }
+
+                applyLiquid(scanner, tile, ref outputColor);
+                colors[idx] = outputColor;
+            }
+        }
     }
 
     private sealed class StateResetDisposable : IDisposable

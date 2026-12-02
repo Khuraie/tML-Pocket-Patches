@@ -1,0 +1,1105 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Reflection.Emit;
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+using MonoMod.Cil;
+using MonoMod.RuntimeDetour;
+using CecilOpCodes = Mono.Cecil.Cil.OpCodes;
+using ReLogic.Peripherals.RGB;
+using Terraria;
+using Terraria.DataStructures;
+using Terraria.GameContent;
+using Terraria.GameContent.Liquid;
+using Terraria.GameContent.Shaders;
+using Terraria.GameContent.UI;
+using Terraria.Graphics;
+using Terraria.Graphics.Renderers;
+using Terraria.ID;
+using Terraria.ModLoader;
+using Terraria.ObjectData;
+
+namespace MobileLauncher.Patches.Performance;
+
+internal static partial class EngineFastPathPatch
+{
+    private const BindingFlags AnyMember =
+        BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+    private delegate void MapHeadDrawOrig(
+        MapHeadRenderer self,
+        Camera camera,
+        Player drawPlayer,
+        Vector2 position,
+        float alpha,
+        float scale,
+        Color borderColor);
+
+    private delegate void MapHeadDrawHook(
+        MapHeadDrawOrig orig,
+        MapHeadRenderer self,
+        Camera camera,
+        Player drawPlayer,
+        Vector2 position,
+        float alpha,
+        float scale,
+        Color borderColor);
+
+    private delegate void MapHeadResetOrig(MapHeadRenderer self);
+    private delegate void MapHeadResetHook(MapHeadResetOrig orig, MapHeadRenderer self);
+
+    private delegate void WaterPreDrawOrig(WaterShaderData self, GameTime gameTime);
+    private delegate void WaterPreDrawHook(WaterPreDrawOrig orig, WaterShaderData self, GameTime gameTime);
+    private delegate void RevengeCheckOrig(CoinLossRevengeSystem self);
+    private delegate void RevengeCheckHook(RevengeCheckOrig orig, CoinLossRevengeSystem self);
+    private delegate void EmoteUpdateAllOrig();
+    private delegate void EmoteUpdateAllHook(EmoteUpdateAllOrig orig);
+    private delegate void EmoteDrawAllOrig(SpriteBatch sb);
+    private delegate void EmoteDrawAllHook(EmoteDrawAllOrig orig, SpriteBatch sb);
+    private delegate void AnimateItemIconsOrig();
+    private delegate void AnimateItemIconsHook(AnimateItemIconsOrig orig);
+    private delegate bool IsPlayerNearPylonOrig(Player player);
+    private delegate bool IsPlayerNearPylonHook(IsPlayerNearPylonOrig orig, Player player);
+    private delegate void ChromaUpdateOrig(ChromaEngine self, float totalTime);
+    private delegate void ChromaUpdateHook(ChromaUpdateOrig orig, ChromaEngine self, float totalTime);
+    private delegate void PlayerAdjTilesOrig(Player self);
+    private delegate void PlayerAdjTilesHook(PlayerAdjTilesOrig orig, Player self);
+    private delegate void SceneEffectUpdateOrig(SceneEffectLoader self, Player player);
+    private delegate void SceneEffectUpdateHook(SceneEffectUpdateOrig orig, SceneEffectLoader self, Player player);
+    private delegate void TrySpawnTownNpcOrig(int x, int y);
+    private delegate void TrySpawnTownNpcHook(TrySpawnTownNpcOrig orig, int x, int y);
+    private delegate double GetWorldUpdateRateOrig();
+    private delegate double GetWorldUpdateRateHook(GetWorldUpdateRateOrig orig);
+    private delegate void LiquidPrepareOrig(LiquidRenderer self, Rectangle drawArea);
+    private delegate void LiquidPrepareHook(LiquidPrepareOrig orig, LiquidRenderer self, Rectangle drawArea);
+    private delegate void LiquidDrawNormalOrig(LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, int waterStyle, float globalAlpha, bool isBackgroundDraw);
+    private delegate void LiquidDrawNormalHook(LiquidDrawNormalOrig orig, LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, int waterStyle, float globalAlpha, bool isBackgroundDraw);
+    private delegate void LiquidDrawShimmerOrig(LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, bool isBackgroundDraw);
+    private delegate void LiquidDrawShimmerHook(LiquidDrawShimmerOrig orig, LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, bool isBackgroundDraw);
+    private delegate void LiquidSetWaveMaskOrig(LiquidRenderer self, ref Texture2D texture);
+    private delegate void LiquidSetWaveMaskHook(LiquidSetWaveMaskOrig orig, LiquidRenderer self, ref Texture2D texture);
+
+    private readonly struct MapHeadCacheKey : IEquatable<MapHeadCacheKey>
+    {
+        public readonly int Head;
+        public readonly int Hair;
+        public readonly uint HairColor;
+        public readonly uint SkinColor;
+        public readonly uint EyeColor;
+        public readonly int CHead;
+        public readonly int HairDye;
+        public readonly int Direction;
+        public readonly int SkinVariant;
+        public readonly bool Invis;
+        public readonly float Stealth;
+        public readonly uint BorderColor;
+        public readonly int Face;
+        public readonly int FaceHead;
+        public readonly int CFace;
+        public readonly int CFaceHead;
+        public readonly bool Male;
+        public readonly bool Dead;
+        public readonly bool Ghost;
+        public readonly bool ShouldNotDraw;
+        public readonly int ImmuneAlpha;
+
+        public MapHeadCacheKey(Player p, Color borderColor)
+        {
+            Head = p.head;
+            Hair = p.hair;
+            HairColor = p.hairColor.PackedValue;
+            SkinColor = p.skinColor.PackedValue;
+            EyeColor = p.eyeColor.PackedValue;
+            CHead = p.cHead;
+            HairDye = p.hairDye;
+            Direction = p.direction;
+            SkinVariant = p.skinVariant;
+            Invis = p.invis;
+            Stealth = p.stealth;
+            BorderColor = borderColor.PackedValue;
+            Face = p.face;
+            FaceHead = p.faceHead;
+            CFace = p.cFace;
+            CFaceHead = p.cFaceHead;
+            Male = p.Male;
+            Dead = p.dead;
+            Ghost = p.ghost;
+            ShouldNotDraw = p.ShouldNotDraw;
+            ImmuneAlpha = p.immuneAlpha;
+        }
+
+        public bool Equals(MapHeadCacheKey other) =>
+            Head == other.Head &&
+            Hair == other.Hair &&
+            HairColor == other.HairColor &&
+            SkinColor == other.SkinColor &&
+            EyeColor == other.EyeColor &&
+            CHead == other.CHead &&
+            HairDye == other.HairDye &&
+            Direction == other.Direction &&
+            SkinVariant == other.SkinVariant &&
+            Invis == other.Invis &&
+            Stealth == other.Stealth &&
+            BorderColor == other.BorderColor &&
+            Face == other.Face &&
+            FaceHead == other.FaceHead &&
+            CFace == other.CFace &&
+            CFaceHead == other.CFaceHead &&
+            Male == other.Male &&
+            Dead == other.Dead &&
+            Ghost == other.Ghost &&
+            ShouldNotDraw == other.ShouldNotDraw &&
+            ImmuneAlpha == other.ImmuneAlpha;
+
+        public override bool Equals(object? obj) => obj is MapHeadCacheKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var hc = new HashCode();
+            hc.Add(Head);
+            hc.Add(Hair);
+            hc.Add(HairColor);
+            hc.Add(SkinColor);
+            hc.Add(EyeColor);
+            hc.Add(CHead);
+            hc.Add(BorderColor);
+            hc.Add(Face);
+            hc.Add(FaceHead);
+            hc.Add(ImmuneAlpha);
+            return hc.ToHashCode();
+        }
+    }
+
+    // Wave 2.4: MapHeadRenderer dirty-key cache
+    private static Func<MapHeadRenderer, PlayerHeadDrawRenderTargetContent[]?>? _getMapHeadRenders;
+    private static Func<MapHeadRenderer, List<DrawData>?>? _getMapHeadDrawData;
+    private static Action<MapHeadRenderer, Player>? _renderMapHeadDrawData;
+    private static readonly MapHeadCacheKey[] MapHeadKeys = new MapHeadCacheKey[255];
+    private static readonly bool[] MapHeadKeyValid = new bool[255];
+    private static readonly uint[] MapHeadLastRefreshTick = new uint[255];
+    private static WeakReference<MapHeadRenderer>? _lastMapHeadRenderer;
+
+    // Wave 2.8b: WaterShaderData.PreDraw idle skip
+    private static Func<WaterShaderData, bool>? _waterGetUsingRts;
+    private static Func<WaterShaderData, RenderTarget2D?>? _waterGetDistortionTarget;
+    private static Func<WaterShaderData, RenderTarget2D?>? _waterGetDistortionTargetSwap;
+    private static Func<WaterShaderData, int>? _waterGetRippleCount;
+    private static Func<WaterShaderData, bool>? _waterGetDirty;
+    private static Action<WaterShaderData, bool>? _waterSetDirty;
+    private static Func<WaterShaderData, bool>? _waterGetClearNext;
+    private static Action<WaterShaderData, bool>? _waterSetClearNext;
+    private static Action<WaterShaderData, int>? _waterSetQueuedSteps;
+    private static Func<WaterShaderData, Action<TileBatch>?>? _waterGetOnWaveDraw;
+
+    // Wave 3.9: Empty-guard Monitor.Enter_Slowpath locks
+    private static Func<CoinLossRevengeSystem, int>? _getRevengeMarkerCount;
+    private static Func<Dictionary<int, EmoteBubble>?>? _getEmoteById;
+    private static Action? _animateItemIconsInner;
+
+    // Wave 3.12: Player.AdjTiles() & SceneEffectLoader.UpdateSceneEffect() throttles
+    private static readonly int[] AdjLastTileX = new int[255];
+    private static readonly int[] AdjLastTileY = new int[255];
+    private static readonly bool[] AdjLastArtisan = new bool[255];
+    private static readonly uint[] AdjLastTick = new uint[255];
+    private static readonly bool[] AdjValid = new bool[255];
+
+    private static uint _sceneLastTick;
+    private static int _sceneLastCoarseX;
+    private static int _sceneLastCoarseY;
+    private static bool _sceneLastDead;
+    private static bool _sceneLastBossActive;
+    private static bool _sceneValid;
+
+    // V6.3: LiquidRenderer dry-viewport skip
+    private static Action<LiquidRenderer, Rectangle>? _liquidSetDrawArea;
+    private static Func<LiquidRenderer, Rectangle>? _liquidGetDrawArea;
+    private static Func<LiquidRenderer, Delegate?>? _liquidGetWaveFilters;
+    private static bool _liquidScanInitialized;
+    private static bool _liquidViewportHasAny = true;
+    private static bool _liquidWasActive = true;
+    private static bool _liquidDryFastActive;
+
+    private static void InstallV4Wave2FastPaths(List<IDisposable> created, DetourConfig order, out bool mapHeadOk, out bool waterSkipOk)
+    {
+        mapHeadOk = TryInstallGroup("mapHeadCache", created, g => InstallMapHeadCache(g, order), ResetMapHeadState);
+        waterSkipOk = TryInstallGroup("waterShaderIdleSkip", created, g => InstallWaterShaderIdleSkip(g, order), ResetWaterShaderState);
+    }
+
+    private static void InstallV4Wave3FastPaths(
+        List<IDisposable> created,
+        DetourConfig order,
+        out bool locksOk,
+        out bool pylonOk,
+        out bool chromaOk,
+        out bool adjOk,
+        out bool sceneOk)
+    {
+        locksOk = TryInstallGroup("emptyLockGuards", created, g => InstallEmptyLockGuards(g, order), ResetEmptyLockState);
+        pylonOk = TryInstallGroup("pylonRangeO1", created, g => InstallPylonRangeFastPath(g, order), static () => { });
+        chromaOk = TryInstallGroup("chromaDisable", created, g => InstallChromaDisable(g, order), static () => { });
+        adjOk = TryInstallGroup("adjTilesThrottle", created, g => InstallAdjTilesThrottle(g, order), ResetAdjTilesState);
+        sceneOk = TryInstallGroup("sceneEffectCadence", created, g => InstallSceneEffectCadence(g, order), ResetSceneEffectState);
+    }
+
+    private static void ResetV4State()
+    {
+        ResetMapHeadState();
+        ResetWaterShaderState();
+        ResetEmptyLockState();
+        ResetAdjTilesState();
+        ResetSceneEffectState();
+        ResetLiquidDryState();
+    }
+
+    // ---- Field/accessor IL emitters ----------------------------------------------------------
+
+    private static Func<TOwner, TField> EmitFieldGetter<TOwner, TField>(FieldInfo field)
+    {
+        var dm = new DynamicMethod(
+            $"EngineFast_Get_{typeof(TOwner).Name}_{field.Name}",
+            typeof(TField),
+            new[] { typeof(TOwner) },
+            typeof(TOwner),
+            skipVisibility: true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldfld, field);
+        il.Emit(OpCodes.Ret);
+        return (Func<TOwner, TField>)dm.CreateDelegate(typeof(Func<TOwner, TField>));
+    }
+
+    private static Action<TOwner, TField> EmitFieldSetter<TOwner, TField>(FieldInfo field)
+    {
+        var dm = new DynamicMethod(
+            $"EngineFast_Set_{typeof(TOwner).Name}_{field.Name}",
+            typeof(void),
+            new[] { typeof(TOwner), typeof(TField) },
+            typeof(TOwner),
+            skipVisibility: true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldarg_1);
+        il.Emit(OpCodes.Stfld, field);
+        il.Emit(OpCodes.Ret);
+        return (Action<TOwner, TField>)dm.CreateDelegate(typeof(Action<TOwner, TField>));
+    }
+
+    // ---- Wave 2.4: MapHeadRenderer dirty-key cache ------------------------------------------
+
+    private static void InstallMapHeadCache(List<IDisposable> group, DetourConfig order)
+    {
+        FieldInfo? rendersField = typeof(MapHeadRenderer).GetField("_playerRenders", AnyMember);
+        FieldInfo? drawDataField = typeof(MapHeadRenderer).GetField("_drawData", AnyMember);
+        MethodInfo? renderDrawData = typeof(MapHeadRenderer).GetMethod("RenderDrawData", AnyMember, null, new[] { typeof(Player) }, null);
+        if (rendersField is null || drawDataField is null || renderDrawData is null)
+        {
+            throw new InvalidOperationException("MapHeadRenderer fields/methods not found");
+        }
+
+        _getMapHeadRenders = EmitFieldGetter<MapHeadRenderer, PlayerHeadDrawRenderTargetContent[]?>(rendersField);
+        _getMapHeadDrawData = EmitFieldGetter<MapHeadRenderer, List<DrawData>?>(drawDataField);
+        _renderMapHeadDrawData = (Action<MapHeadRenderer, Player>)Delegate.CreateDelegate(typeof(Action<MapHeadRenderer, Player>), renderDrawData);
+
+        group.Add(new Hook(
+            PerfPatchManager.Method(
+                typeof(MapHeadRenderer),
+                nameof(MapHeadRenderer.DrawPlayerHead),
+                typeof(Camera),
+                typeof(Player),
+                typeof(Vector2),
+                typeof(float),
+                typeof(float),
+                typeof(Color)),
+            (MapHeadDrawHook)OnMapHeadDrawPlayerHead,
+            order));
+
+        group.Add(new Hook(
+            PerfPatchManager.Method(typeof(MapHeadRenderer), nameof(MapHeadRenderer.Reset)),
+            (MapHeadResetHook)OnMapHeadReset,
+            order));
+    }
+
+    private static void OnMapHeadDrawPlayerHead(
+        MapHeadDrawOrig orig,
+        MapHeadRenderer self,
+        Camera camera,
+        Player drawPlayer,
+        Vector2 position,
+        float alpha,
+        float scale,
+        Color borderColor)
+    {
+        if (Main.gameMenu ||
+            self is null ||
+            drawPlayer is null ||
+            (uint)drawPlayer.whoAmI >= 255u ||
+            Main.player is null ||
+            !ReferenceEquals(Main.player[drawPlayer.whoAmI], drawPlayer) ||
+            _getMapHeadRenders is null ||
+            _getMapHeadDrawData is null ||
+            _renderMapHeadDrawData is null)
+        {
+            orig(self!, camera, drawPlayer!, position, alpha, scale, borderColor);
+            return;
+        }
+
+        if (_lastMapHeadRenderer is null || !_lastMapHeadRenderer.TryGetTarget(out MapHeadRenderer? last) || !ReferenceEquals(last, self))
+        {
+            Array.Clear(MapHeadKeyValid, 0, MapHeadKeyValid.Length);
+            _lastMapHeadRenderer = new WeakReference<MapHeadRenderer>(self);
+        }
+
+        int slot = drawPlayer.whoAmI;
+        var key = new MapHeadCacheKey(drawPlayer, borderColor);
+        PlayerHeadDrawRenderTargetContent[]? renders = _getMapHeadRenders(self);
+        List<DrawData>? drawData = _getMapHeadDrawData(self);
+
+        if (renders is not null &&
+            drawData is not null &&
+            (uint)slot < (uint)renders.Length)
+        {
+            PlayerHeadDrawRenderTargetContent? content = renders[slot];
+            if (content is not null &&
+                content.IsReady &&
+                MapHeadKeyValid[slot] &&
+                MapHeadKeys[slot].Equals(key) &&
+                unchecked(Main.GameUpdateCount - MapHeadLastRefreshTick[slot]) < 60u)
+            {
+                RenderTarget2D? target = content.GetTarget();
+                if (target is not null && !target.IsDisposed && !target.IsContentLost)
+                {
+                    drawData.Clear();
+                    drawData.Add(new DrawData(target, position, null, Color.White, 0f, target.Size() / 2f, scale, SpriteEffects.None));
+                    _renderMapHeadDrawData(self, drawPlayer);
+                    return;
+                }
+            }
+        }
+
+        orig(self, camera, drawPlayer, position, alpha, scale, borderColor);
+        MapHeadKeys[slot] = key;
+        MapHeadKeyValid[slot] = true;
+        MapHeadLastRefreshTick[slot] = Main.GameUpdateCount;
+    }
+
+    private static void OnMapHeadReset(MapHeadResetOrig orig, MapHeadRenderer self)
+    {
+        Array.Clear(MapHeadKeyValid, 0, MapHeadKeyValid.Length);
+        orig(self);
+    }
+
+    private static void ResetMapHeadState()
+    {
+        Array.Clear(MapHeadKeyValid, 0, MapHeadKeyValid.Length);
+        Array.Clear(MapHeadLastRefreshTick, 0, MapHeadLastRefreshTick.Length);
+        _lastMapHeadRenderer = null;
+        _getMapHeadRenders = null;
+        _getMapHeadDrawData = null;
+        _renderMapHeadDrawData = null;
+    }
+
+    // ---- Wave 2.8b: WaterShaderData.PreDraw idle skip ---------------------------------------
+
+    private static void InstallWaterShaderIdleSkip(List<IDisposable> group, DetourConfig order)
+    {
+        FieldInfo? usingRts = typeof(WaterShaderData).GetField("_usingRenderTargets", AnyMember);
+        FieldInfo? target = typeof(WaterShaderData).GetField("_distortionTarget", AnyMember);
+        FieldInfo? swap = typeof(WaterShaderData).GetField("_distortionTargetSwap", AnyMember);
+        FieldInfo? rippleCount = typeof(WaterShaderData).GetField("_rippleQueueCount", AnyMember);
+        FieldInfo? dirty = typeof(WaterShaderData).GetField("_isWaveBufferDirty", AnyMember);
+        FieldInfo? clearNext = typeof(WaterShaderData).GetField("_clearNextFrame", AnyMember);
+        FieldInfo? queuedSteps = typeof(WaterShaderData).GetField("_queuedSteps", AnyMember);
+        FieldInfo? onWaveDraw = typeof(WaterShaderData).GetField("OnWaveDraw", AnyMember);
+        MethodInfo? preDraw = typeof(WaterShaderData).GetMethod("PreDraw", AnyMember, null, new[] { typeof(GameTime) }, null);
+
+        if (usingRts is null || target is null || swap is null || rippleCount is null ||
+            dirty is null || clearNext is null || queuedSteps is null || onWaveDraw is null || preDraw is null)
+        {
+            throw new InvalidOperationException("WaterShaderData fields/methods not found");
+        }
+
+        _waterGetUsingRts = EmitFieldGetter<WaterShaderData, bool>(usingRts);
+        _waterGetDistortionTarget = EmitFieldGetter<WaterShaderData, RenderTarget2D?>(target);
+        _waterGetDistortionTargetSwap = EmitFieldGetter<WaterShaderData, RenderTarget2D?>(swap);
+        _waterGetRippleCount = EmitFieldGetter<WaterShaderData, int>(rippleCount);
+        _waterGetDirty = EmitFieldGetter<WaterShaderData, bool>(dirty);
+        _waterSetDirty = EmitFieldSetter<WaterShaderData, bool>(dirty);
+        _waterGetClearNext = EmitFieldGetter<WaterShaderData, bool>(clearNext);
+        _waterSetClearNext = EmitFieldSetter<WaterShaderData, bool>(clearNext);
+        _waterSetQueuedSteps = EmitFieldSetter<WaterShaderData, int>(queuedSteps);
+        _waterGetOnWaveDraw = EmitFieldGetter<WaterShaderData, Action<TileBatch>?>(onWaveDraw);
+
+        group.Add(new Hook(preDraw, (WaterPreDrawHook)OnWaterShaderPreDraw, order));
+    }
+
+    private static void OnWaterShaderPreDraw(WaterPreDrawOrig orig, WaterShaderData self, GameTime gameTime)
+    {
+        if (Main.gameMenu ||
+            Main.drawToScreen ||
+            !Main.IsGraphicsDeviceAvailable ||
+            self is null ||
+            Main.SceneMetrics is null ||
+            _waterGetUsingRts is null ||
+            !_waterGetUsingRts(self))
+        {
+            orig(self!, gameTime);
+            return;
+        }
+
+        RenderTarget2D? rt = _waterGetDistortionTarget!(self);
+        RenderTarget2D? rtSwap = _waterGetDistortionTargetSwap!(self);
+        if (rt is null || rt.IsDisposed || rt.IsContentLost ||
+            rtSwap is null || rtSwap.IsDisposed || rtSwap.IsContentLost)
+        {
+            orig(self, gameTime);
+            return;
+        }
+
+        bool hasAnyLiquid;
+        if (_liquidScanInitialized)
+        {
+            hasAnyLiquid = _liquidViewportHasAny;
+        }
+        else
+        {
+            SceneMetrics metrics = Main.SceneMetrics;
+            hasAnyLiquid =
+                metrics.GetLiquidCount(0) > 0 ||
+                metrics.GetLiquidCount(1) > 0 ||
+                metrics.GetLiquidCount(2) > 0 ||
+                metrics.GetLiquidCount(3) > 0;
+        }
+
+        Player? localPlayer = Main.LocalPlayer;
+        bool playerInLiquid = localPlayer is not null && (localPlayer.wet || localPlayer.wetCount > 0);
+
+        if (hasAnyLiquid ||
+            playerInLiquid ||
+            _waterGetRippleCount!(self) > 0 ||
+            _waterGetOnWaveDraw!(self) is not null)
+        {
+            orig(self, gameTime);
+            return;
+        }
+
+        if (_waterGetDirty!(self) || _waterGetClearNext!(self))
+        {
+            GraphicsDevice gd = Main.instance.GraphicsDevice;
+            gd.SetRenderTarget(rt);
+            gd.Clear(new Color(0.5f, 0.5f, 0f, 1f));
+            gd.SetRenderTarget(null);
+            _waterSetClearNext!(self, false);
+            _waterSetDirty!(self, false);
+        }
+
+        _waterSetQueuedSteps!(self, 0);
+    }
+
+    private static void ResetWaterShaderState()
+    {
+        _waterGetUsingRts = null;
+        _waterGetDistortionTarget = null;
+        _waterGetDistortionTargetSwap = null;
+        _waterGetRippleCount = null;
+        _waterGetDirty = null;
+        _waterSetDirty = null;
+        _waterGetClearNext = null;
+        _waterSetClearNext = null;
+        _waterSetQueuedSteps = null;
+        _waterGetOnWaveDraw = null;
+    }
+
+    // ---- Wave 3.9: Empty-guard Monitor.Enter_Slowpath locks ---------------------------------
+
+    private static void InstallEmptyLockGuards(List<IDisposable> group, DetourConfig order)
+    {
+        FieldInfo? markersField = typeof(CoinLossRevengeSystem).GetField("_markers", AnyMember);
+        MethodInfo? listCountGetter = markersField?.FieldType.GetMethod("get_Count", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+        FieldInfo? emoteByIdField = typeof(EmoteBubble).GetField("byID", AnyMember);
+        MethodInfo? animateInner = typeof(Main).GetMethod("DoUpdate_AnimateItemIcons_Inner", AnyMember, null, Type.EmptyTypes, null);
+
+        if (markersField is null || listCountGetter is null ||
+            emoteByIdField is null || !emoteByIdField.IsStatic ||
+            animateInner is null || !animateInner.IsStatic)
+        {
+            throw new InvalidOperationException("Lock-guard target fields/methods not found");
+        }
+
+        var dmMarkers = new DynamicMethod(
+            "EngineFast_GetRevengeMarkerCount",
+            typeof(int),
+            new[] { typeof(CoinLossRevengeSystem) },
+            typeof(CoinLossRevengeSystem),
+            skipVisibility: true);
+        ILGenerator ilMarkers = dmMarkers.GetILGenerator();
+        Label markersNull = ilMarkers.DefineLabel();
+        ilMarkers.Emit(OpCodes.Ldarg_0);
+        ilMarkers.Emit(OpCodes.Ldfld, markersField);
+        ilMarkers.Emit(OpCodes.Dup);
+        ilMarkers.Emit(OpCodes.Brfalse_S, markersNull);
+        ilMarkers.Emit(OpCodes.Callvirt, listCountGetter);
+        ilMarkers.Emit(OpCodes.Ret);
+        ilMarkers.MarkLabel(markersNull);
+        ilMarkers.Emit(OpCodes.Pop);
+        ilMarkers.Emit(OpCodes.Ldc_I4_0);
+        ilMarkers.Emit(OpCodes.Ret);
+        _getRevengeMarkerCount = (Func<CoinLossRevengeSystem, int>)dmMarkers.CreateDelegate(typeof(Func<CoinLossRevengeSystem, int>));
+
+        var dmEmote = new DynamicMethod(
+            "EngineFast_GetEmoteById",
+            typeof(Dictionary<int, EmoteBubble>),
+            Type.EmptyTypes,
+            typeof(EmoteBubble),
+            skipVisibility: true);
+        ILGenerator ilEmote = dmEmote.GetILGenerator();
+        ilEmote.Emit(OpCodes.Ldsfld, emoteByIdField);
+        ilEmote.Emit(OpCodes.Ret);
+        _getEmoteById = (Func<Dictionary<int, EmoteBubble>?>)dmEmote.CreateDelegate(typeof(Func<Dictionary<int, EmoteBubble>?>));
+
+        _animateItemIconsInner = (Action)Delegate.CreateDelegate(typeof(Action), animateInner);
+
+        group.Add(new Hook(
+            PerfPatchManager.Method(typeof(CoinLossRevengeSystem), nameof(CoinLossRevengeSystem.CheckRespawns)),
+            (RevengeCheckHook)OnCoinLossCheckRespawns,
+            order));
+        group.Add(new Hook(
+            PerfPatchManager.Method(typeof(EmoteBubble), nameof(EmoteBubble.UpdateAll)),
+            (EmoteUpdateAllHook)OnEmoteUpdateAll,
+            order));
+        group.Add(new Hook(
+            PerfPatchManager.Method(typeof(EmoteBubble), nameof(EmoteBubble.DrawAll), typeof(SpriteBatch)),
+            (EmoteDrawAllHook)OnEmoteDrawAll,
+            order));
+        group.Add(new Hook(
+            PerfPatchManager.Method(typeof(Main), nameof(Main.DoUpdate_AnimateItemIcons)),
+            (AnimateItemIconsHook)OnAnimateItemIcons,
+            order));
+    }
+
+    private static void OnCoinLossCheckRespawns(RevengeCheckOrig orig, CoinLossRevengeSystem self)
+    {
+        if (self is not null && _getRevengeMarkerCount is not null && _getRevengeMarkerCount(self) == 0)
+        {
+            return;
+        }
+
+        orig(self!);
+    }
+
+    private static void OnEmoteUpdateAll(EmoteUpdateAllOrig orig)
+    {
+        Dictionary<int, EmoteBubble>? byId = _getEmoteById?.Invoke();
+        if (byId is not null && byId.Count == 0)
+        {
+            return;
+        }
+
+        orig();
+    }
+
+    private static void OnEmoteDrawAll(EmoteDrawAllOrig orig, SpriteBatch sb)
+    {
+        Dictionary<int, EmoteBubble>? byId = _getEmoteById?.Invoke();
+        if (byId is not null && byId.Count == 0)
+        {
+            return;
+        }
+
+        orig(sb);
+    }
+
+    private static void OnAnimateItemIcons(AnimateItemIconsOrig orig)
+    {
+        if (Main.netMode == 0 && _animateItemIconsInner is not null)
+        {
+            _animateItemIconsInner();
+            return;
+        }
+
+        orig();
+    }
+
+    private static void ResetEmptyLockState()
+    {
+        _getRevengeMarkerCount = null;
+        _getEmoteById = null;
+        _animateItemIconsInner = null;
+    }
+
+    // ---- Wave 3.10: O(1) TeleportPylonsSystem.IsPlayerNearAPylon ------------------------------
+
+    private static void InstallPylonRangeFastPath(List<IDisposable> group, DetourConfig order)
+    {
+        group.Add(new Hook(
+            PerfPatchManager.Method(typeof(TeleportPylonsSystem), nameof(TeleportPylonsSystem.IsPlayerNearAPylon), typeof(Player)),
+            (IsPlayerNearPylonHook)OnIsPlayerNearAPylon,
+            order));
+    }
+
+    private static bool OnIsPlayerNearAPylon(IsPlayerNearPylonOrig orig, Player player)
+    {
+        IReadOnlyList<TeleportPylonInfo>? pylons = Main.PylonSystem?.Pylons;
+        if (player is null || pylons is null)
+        {
+            return orig(player!);
+        }
+
+        int count = pylons.Count;
+        if (count == 0)
+        {
+            return false;
+        }
+
+        Point tl = player.position.ToTileCoordinates();
+        Point br = player.BottomRight.ToTileCoordinates();
+        TileReachCheckSettings.Pylons.GetRanges(player, out int rx, out int ry);
+        int minX = Utils.Clamp(tl.X - rx + 1, 0, Main.maxTilesX - 1);
+        int maxX = Utils.Clamp(br.X + rx - 1, 0, Main.maxTilesX - 1);
+        int minY = Utils.Clamp(tl.Y - ry + 1, 0, Main.maxTilesY - 1);
+        int maxY = Utils.Clamp(br.Y + ry - 2, 0, Main.maxTilesY - 1);
+
+        for (int idx = 0; idx < count; idx++)
+        {
+            TeleportPylonInfo info = pylons[idx];
+            int px = info.PositionInTiles.X;
+            int py = info.PositionInTiles.Y;
+            if (!WorldGen.InWorld(px, py))
+            {
+                continue;
+            }
+
+            Tile originTile = Main.tile[px, py];
+            if (originTile == null || !originTile.HasTile)
+            {
+                continue;
+            }
+
+            TileObjectData? data = TileObjectData.GetTileData(originTile);
+            int w = data?.Width ?? 3;
+            int h = data?.Height ?? 4;
+
+            if (px + w - 1 < minX || px > maxX || py + h - 1 < minY || py > maxY)
+            {
+                continue;
+            }
+
+            int xStart = Math.Max(px, minX);
+            int xEnd = Math.Min(px + w - 1, maxX);
+            int yStart = Math.Max(py, minY);
+            int yEnd = Math.Min(py + h - 1, maxY);
+            ushort pylonTileType = originTile.TileType;
+
+            for (int x = xStart; x <= xEnd; x++)
+            {
+                for (int y = yStart; y <= yEnd; y++)
+                {
+                    Tile t = Main.tile[x, y];
+                    if (t != null && t.HasTile && t.TileType == pylonTileType)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // ---- Wave 3.11: Disable ChromaEngine.Update on Android ----------------------------------
+
+    private static void InstallChromaDisable(List<IDisposable> group, DetourConfig order)
+    {
+        if (!OperatingSystem.IsAndroid() &&
+            !string.Equals(Environment.GetEnvironmentVariable("TML_ANDROID"), "1", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        group.Add(new Hook(
+            PerfPatchManager.Method(typeof(ChromaEngine), nameof(ChromaEngine.Update), typeof(float)),
+            (ChromaUpdateHook)OnChromaUpdate,
+            order));
+    }
+
+    private static void OnChromaUpdate(ChromaUpdateOrig orig, ChromaEngine self, float totalTime)
+    {
+        // Android devices have no desktop RGB keyboard peripherals.
+    }
+
+    // ---- Wave 3.12a: Player.AdjTiles() throttle ---------------------------------------------
+
+    private static void InstallAdjTilesThrottle(List<IDisposable> group, DetourConfig order)
+    {
+        group.Add(new Hook(
+            PerfPatchManager.Method(typeof(Player), nameof(Player.AdjTiles)),
+            (PlayerAdjTilesHook)OnPlayerAdjTiles,
+            order));
+    }
+
+    private static void OnPlayerAdjTiles(PlayerAdjTilesOrig orig, Player self)
+    {
+        if (self is null || (uint)self.whoAmI >= 255u)
+        {
+            orig(self!);
+            return;
+        }
+
+        int id = self.whoAmI;
+        if (Main.playerInventory)
+        {
+            AdjValid[id] = false;
+            orig(self);
+            return;
+        }
+
+        int tx = (int)((self.position.X + (self.width / 2)) / 16f);
+        int ty = (int)((self.position.Y + self.height) / 16f);
+        bool bread = self.ateArtisanBread;
+        uint tick = Main.GameUpdateCount;
+
+        if (AdjValid[id] &&
+            AdjLastTileX[id] == tx &&
+            AdjLastTileY[id] == ty &&
+            AdjLastArtisan[id] == bread &&
+            unchecked(tick - AdjLastTick[id]) < 15u)
+        {
+            return;
+        }
+
+        orig(self);
+        AdjLastTileX[id] = tx;
+        AdjLastTileY[id] = ty;
+        AdjLastArtisan[id] = bread;
+        AdjLastTick[id] = tick;
+        AdjValid[id] = true;
+    }
+
+    private static void ResetAdjTilesState()
+    {
+        Array.Clear(AdjValid, 0, AdjValid.Length);
+        Array.Clear(AdjLastTick, 0, AdjLastTick.Length);
+    }
+
+    // ---- Wave 3.12b: SceneEffectLoader.UpdateSceneEffect() 4-tick cadence -------------------
+
+    private static void InstallSceneEffectCadence(List<IDisposable> group, DetourConfig order)
+    {
+        group.Add(new Hook(
+            PerfPatchManager.Method(typeof(SceneEffectLoader), nameof(SceneEffectLoader.UpdateSceneEffect), typeof(Player)),
+            (SceneEffectUpdateHook)OnSceneEffectUpdate,
+            order));
+    }
+
+    private static void OnSceneEffectUpdate(SceneEffectUpdateOrig orig, SceneEffectLoader self, Player player)
+    {
+        if (!Main.gameMenu &&
+            player is not null &&
+            player.whoAmI == Main.myPlayer &&
+            player.CurrentSceneEffect is not null)
+        {
+            int cx = (int)(player.Center.X / 64f);
+            int cy = (int)(player.Center.Y / 64f);
+            bool dead = player.dead;
+            bool boss = Main.CurrentFrameFlags.AnyActiveBossNPC;
+            uint tick = Main.GameUpdateCount;
+
+            if (_sceneValid &&
+                cx == _sceneLastCoarseX &&
+                cy == _sceneLastCoarseY &&
+                dead == _sceneLastDead &&
+                boss == _sceneLastBossActive &&
+                (tick & 3u) != 3u &&
+                unchecked(tick - _sceneLastTick) < 4u)
+            {
+                return;
+            }
+
+            _sceneLastCoarseX = cx;
+            _sceneLastCoarseY = cy;
+            _sceneLastDead = dead;
+            _sceneLastBossActive = boss;
+            _sceneLastTick = tick;
+            _sceneValid = true;
+        }
+
+        orig(self, player!);
+    }
+
+    private static void ResetSceneEffectState()
+    {
+        _sceneValid = false;
+        _sceneLastTick = 0;
+        _sceneLastCoarseX = 0;
+        _sceneLastCoarseY = 0;
+        _sceneLastDead = false;
+        _sceneLastBossActive = false;
+    }
+
+    // ---- V5: Terraria.Cloud.UpdateClouds zero-alloc reference swap ---------------------------
+
+    private static void InstallCloudSwapFastPath(List<IDisposable> group, DetourConfig order)
+    {
+        MethodInfo updateClouds = PerfPatchManager.Method(typeof(Cloud), nameof(Cloud.UpdateClouds));
+        GuardedHookResult result = IlConflictGuard.TryInstallILHook(
+            "EngineFast.CloudUpdateSwap",
+            updateClouds,
+            TryApplyCloudUpdateSwap,
+            config: order);
+        if (result.Hook is null)
+        {
+            throw new InvalidOperationException("Cloud.UpdateClouds IL pattern did not match");
+        }
+
+        group.Add(result.Hook);
+    }
+
+    private static bool TryApplyCloudUpdateSwap(ILContext il)
+    {
+        var cursor = new ILCursor(il);
+        int patched = 0;
+
+        // Vanilla bubble-sorts Main.cloud[] by calling Cloud.Clone() (MemberwiseClone) twice per swap.
+        // Removing callvirt Cloud::Clone() + castclass Cloud leaves the distinct Cloud reference on stack.
+        while (cursor.TryGotoNext(
+                   MoveType.Before,
+                   i => i.MatchCallvirt(typeof(Cloud), nameof(Cloud.Clone)),
+                   i => i.MatchCastclass<Cloud>()))
+        {
+            cursor.Next!.OpCode = CecilOpCodes.Nop;
+            cursor.Next.Operand = null;
+            cursor.Index++;
+            cursor.Next!.OpCode = CecilOpCodes.Nop;
+            cursor.Next.Operand = null;
+            cursor.Index++;
+            patched++;
+        }
+
+        return patched == 4;
+    }
+
+    // ---- V6: Stability & Spike Elimination (WorldGen boss throttle + LiquidRenderer dry skip) ----
+
+    private static void InstallV6StabilityFastPaths(
+        List<IDisposable> created,
+        DetourConfig order,
+        out bool worldBossOk,
+        out bool liquidDryOk)
+    {
+        worldBossOk = TryInstallGroup("worldBossThrottle", created, group => InstallWorldGenBossThrottle(group, order), static () => { });
+        liquidDryOk = TryInstallGroup("liquidDrySkip", created, group => InstallLiquidDrySkip(group, order), ResetLiquidDryState);
+    }
+
+    private static void InstallWorldGenBossThrottle(List<IDisposable> group, DetourConfig order)
+    {
+        MethodInfo? trySpawnTownNpc = typeof(WorldGen).GetMethod(
+            "TrySpawningTownNPC",
+            AnyMember,
+            null,
+            new[] { typeof(int), typeof(int) },
+            null);
+        MethodInfo? getWorldRate = typeof(WorldGen).GetMethod(
+            "GetWorldUpdateRate",
+            AnyMember,
+            null,
+            Type.EmptyTypes,
+            null);
+
+        if (trySpawnTownNpc is null && getWorldRate is null)
+        {
+            throw new InvalidOperationException("WorldGen boss throttle targets not found");
+        }
+
+        if (trySpawnTownNpc is not null && trySpawnTownNpc.IsStatic)
+        {
+            group.Add(new Hook(trySpawnTownNpc, (TrySpawnTownNpcHook)OnTrySpawningTownNpc, order));
+        }
+
+        if (getWorldRate is not null && getWorldRate.IsStatic && getWorldRate.ReturnType == typeof(double))
+        {
+            group.Add(new Hook(getWorldRate, (GetWorldUpdateRateHook)OnGetWorldUpdateRate, order));
+        }
+    }
+
+    private static void OnTrySpawningTownNpc(TrySpawnTownNpcOrig orig, int x, int y)
+    {
+        // Defer town NPC recursive CheckRoom flood-fills (up to 61ms single-frame stutter) until after active boss fights.
+        if (Main.netMode == 0 && Main.CurrentFrameFlags.AnyActiveBossNPC)
+        {
+            return;
+        }
+
+        orig(x, y);
+    }
+
+    private static double OnGetWorldUpdateRate(GetWorldUpdateRateOrig orig)
+    {
+        double rate = orig();
+        if (rate > 0.0 && Main.netMode == 0 && !Main.gameMenu && Main.CurrentFrameFlags.AnyActiveBossNPC)
+        {
+            return rate * 0.25;
+        }
+
+        return rate;
+    }
+
+    private static void InstallLiquidDrySkip(List<IDisposable> group, DetourConfig order)
+    {
+        Type lrType = typeof(LiquidRenderer);
+        MethodInfo? internalPrepare = lrType.GetMethod("InternalPrepareDraw", AnyMember, null, new[] { typeof(Rectangle) }, null);
+        MethodInfo? drawNormal = lrType.GetMethod(
+            nameof(LiquidRenderer.DrawNormalLiquids),
+            AnyMember,
+            null,
+            new[] { typeof(SpriteBatch), typeof(Vector2), typeof(int), typeof(float), typeof(bool) },
+            null);
+        MethodInfo? drawShimmer = lrType.GetMethod(
+            nameof(LiquidRenderer.DrawShimmer),
+            AnyMember,
+            null,
+            new[] { typeof(SpriteBatch), typeof(Vector2), typeof(bool) },
+            null);
+        MethodInfo? setWaveMask = lrType.GetMethod(
+            nameof(LiquidRenderer.SetWaveMaskData),
+            AnyMember,
+            null,
+            new[] { typeof(Texture2D).MakeByRefType() },
+            null);
+        FieldInfo? drawAreaField = lrType.GetField("_drawArea", AnyMember);
+        FieldInfo? waveFiltersField = lrType.GetField("WaveFilters", AnyMember);
+
+        if (internalPrepare is null || drawNormal is null || drawShimmer is null || setWaveMask is null ||
+            drawAreaField is null || drawAreaField.FieldType != typeof(Rectangle))
+        {
+            throw new InvalidOperationException("LiquidRenderer dry-skip targets not found");
+        }
+
+        _liquidSetDrawArea = EmitFieldSetter<LiquidRenderer, Rectangle>(drawAreaField);
+        _liquidGetDrawArea = EmitFieldGetter<LiquidRenderer, Rectangle>(drawAreaField);
+        _liquidGetWaveFilters = waveFiltersField is not null ? EmitFieldGetter<LiquidRenderer, Delegate?>(waveFiltersField) : null;
+        _liquidScanInitialized = false;
+        _liquidViewportHasAny = true;
+        _liquidWasActive = true;
+        _liquidDryFastActive = false;
+
+        group.Add(new Hook(internalPrepare, (LiquidPrepareHook)OnLiquidInternalPrepareDraw, order));
+        group.Add(new Hook(drawNormal, (LiquidDrawNormalHook)OnLiquidDrawNormal, order));
+        group.Add(new Hook(drawShimmer, (LiquidDrawShimmerHook)OnLiquidDrawShimmer, order));
+        group.Add(new Hook(setWaveMask, (LiquidSetWaveMaskHook)OnLiquidSetWaveMaskData, order));
+    }
+
+    private static void OnLiquidInternalPrepareDraw(LiquidPrepareOrig orig, LiquidRenderer self, Rectangle drawArea)
+    {
+        if (self is null || (_liquidGetWaveFilters is not null && _liquidGetWaveFilters(self) is not null))
+        {
+            _liquidScanInitialized = true;
+            _liquidViewportHasAny = true;
+            _liquidWasActive = true;
+            _liquidDryFastActive = false;
+            orig(self!, drawArea);
+            return;
+        }
+
+        bool hasLiquid = ViewportHasAnyLiquid(drawArea);
+        _liquidScanInitialized = true;
+        _liquidViewportHasAny = hasLiquid;
+
+        if (hasLiquid)
+        {
+            _liquidWasActive = true;
+            _liquidDryFastActive = false;
+            orig(self, drawArea);
+            return;
+        }
+
+        if (_liquidWasActive)
+        {
+            // Run one vanilla pass on wet->dry transition to zero _cache/_drawCache/_waveMask/LiquidEdgeRenderer.
+            _liquidWasActive = false;
+            _liquidDryFastActive = false;
+            orig(self, drawArea);
+            return;
+        }
+
+        _liquidSetDrawArea?.Invoke(self, drawArea);
+        _liquidDryFastActive = true;
+    }
+
+    private static bool ViewportHasAnyLiquid(Rectangle drawArea)
+    {
+        int x0 = Math.Max(0, drawArea.X - 2);
+        int y0 = Math.Max(0, drawArea.Y - 2);
+        int x1 = Math.Min(Main.maxTilesX, drawArea.X + drawArea.Width + 2);
+        int y1 = Math.Min(Main.maxTilesY, drawArea.Y + drawArea.Height + 2);
+
+        for (int x = x0; x < x1; x++)
+        {
+            for (int y = y0; y < y1; y++)
+            {
+                if (Main.tile[x, y].LiquidAmount != 0)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static void OnLiquidDrawNormal(
+        LiquidDrawNormalOrig orig,
+        LiquidRenderer self,
+        SpriteBatch spriteBatch,
+        Vector2 drawOffset,
+        int waterStyle,
+        float globalAlpha,
+        bool isBackgroundDraw)
+    {
+        if (_liquidDryFastActive)
+        {
+            return;
+        }
+
+        orig(self, spriteBatch, drawOffset, waterStyle, globalAlpha, isBackgroundDraw);
+    }
+
+    private static void OnLiquidDrawShimmer(
+        LiquidDrawShimmerOrig orig,
+        LiquidRenderer self,
+        SpriteBatch spriteBatch,
+        Vector2 drawOffset,
+        bool isBackgroundDraw)
+    {
+        if (_liquidDryFastActive)
+        {
+            return;
+        }
+
+        orig(self, spriteBatch, drawOffset, isBackgroundDraw);
+    }
+
+    private static void OnLiquidSetWaveMaskData(LiquidSetWaveMaskOrig orig, LiquidRenderer self, ref Texture2D texture)
+    {
+        if (_liquidDryFastActive && texture is not null && !texture.IsDisposed && _liquidGetDrawArea is not null)
+        {
+            Rectangle area = _liquidGetDrawArea(self);
+            if (texture.Width >= area.Height && texture.Height >= area.Width)
+            {
+                return;
+            }
+        }
+
+        orig(self, ref texture);
+    }
+
+    private static void ResetLiquidDryState()
+    {
+        _liquidSetDrawArea = null;
+        _liquidGetDrawArea = null;
+        _liquidGetWaveFilters = null;
+        _liquidScanInitialized = false;
+        _liquidViewportHasAny = true;
+        _liquidWasActive = true;
+        _liquidDryFastActive = false;
+    }
+}

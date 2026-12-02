@@ -276,6 +276,11 @@ public static class PerfPatchManager
         {
             RegisterModHook(hook);
         }
+
+        foreach (IDisposable hook in AsyncAudioDecodePatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
     }
 
     internal static void RegisterModHook(IDisposable hook)

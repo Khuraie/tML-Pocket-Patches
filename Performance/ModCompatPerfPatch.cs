@@ -63,6 +63,8 @@ internal static partial class ModCompatPerfPatch
     private static Func<bool>? _isRiftEclipseOngoing;
     private static Func<bool>? _iceCanCoverWater;
     private static Func<bool>? _iceCanFreezeAllWater;
+    private static On_WorldGen.hook_UpdateWorld_OvergroundTile? _riftIceOvergroundDelegate;
+    private static bool _riftIceHookAttached;
 
     private static readonly HashSet<RenderTarget2D> LuminanceActiveTargets = new();
     private static Func<object, RenderTarget2D?>? _luminanceManagedTargetGetter;
@@ -88,7 +90,10 @@ internal static partial class ModCompatPerfPatch
         TryInstallLuminancePixelationSkip(hooks, order);
         TryInstallCalamityPixelationSkip(hooks, order);
         InstallRenderTargetFastPaths(hooks, order);
+        InstallRenderTargetV4FastPaths(hooks, order);
         InstallSystemFastPaths(hooks, order);
+        InstallTileFastPaths(hooks, order);
+        InstallV5FastPaths(hooks, order);
 
         if (hooks.Count > 0)
         {
@@ -105,6 +110,19 @@ internal static partial class ModCompatPerfPatch
         _astrageldonNpcType = -1;
         _tileBlendIsEmpty = null;
         _tileBlendContainsKey = null;
+        if (_riftIceOvergroundDelegate is not null && !_riftIceHookAttached)
+        {
+            try
+            {
+                On_WorldGen.UpdateWorld_OvergroundTile += _riftIceOvergroundDelegate;
+            }
+            catch
+            {
+            }
+        }
+
+        _riftIceOvergroundDelegate = null;
+        _riftIceHookAttached = false;
         _riftEclipseIceType = -1;
         _isRiftEclipseOngoing = null;
         _iceCanCoverWater = null;
@@ -113,7 +131,10 @@ internal static partial class ModCompatPerfPatch
         _luminanceManagedTargetGetter = null;
         _calamityActivePixelLayers = 0;
         ResetRenderTargetState();
+        ResetRenderTargetV4State();
         ResetSystemState();
+        ResetTileState();
+        ResetV5State();
     }
 
     private static void TryInstallNoxusPlayerPostProcFastPath(List<IDisposable> hooks, DetourConfig order)
@@ -263,6 +284,32 @@ internal static partial class ModCompatPerfPatch
             _iceCanCoverWater = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), coverGetter);
             _iceCanFreezeAllWater = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), freezeAllGetter);
 
+            // GlobalTileEventHandlers.RandomUpdateEvent already melts existing RiftEclipseIce tiles;
+            // CreateIceWrapper on UpdateWorld_OvergroundTile is only needed to freeze water during Rift Eclipse.
+            // Dynamically suspending it eliminates ~20,700 MonoMod SyncProxy invocations/sec when inactive.
+            var overgroundDel = Delegate.CreateDelegate(
+                typeof(On_WorldGen.hook_UpdateWorld_OvergroundTile),
+                iceTile,
+                wrapper,
+                throwOnBindFailure: false) as On_WorldGen.hook_UpdateWorld_OvergroundTile;
+
+            MethodInfo? updateWorldInner = typeof(WorldGen).GetMethod("UpdateWorld_Inner", AnyMember, null, Type.EmptyTypes, null);
+            if (overgroundDel is not null && updateWorldInner is not null)
+            {
+                _riftIceOvergroundDelegate = overgroundDel;
+                _riftIceHookAttached = true;
+
+                if (!_iceCanCoverWater() && !_iceCanFreezeAllWater())
+                {
+                    On_WorldGen.UpdateWorld_OvergroundTile -= overgroundDel;
+                    _riftIceHookAttached = false;
+                }
+
+                hooks.Add(new Hook(updateWorldInner, (VoidHook)OnWorldGenUpdateWorldInnerForRiftIce, order));
+                Console.WriteLine($"[MobilePerfSuite] ModCompatPerf: NoxusBoss.RiftEclipseIce dynamic detour suspend enabled (tileType={_riftEclipseIceType}).");
+                return;
+            }
+
             hooks.Add(new Hook(wrapper, (CreateIceWrapperHook)OnNoxusCreateIceWrapper, order));
             Console.WriteLine($"[MobilePerfSuite] ModCompatPerf: NoxusBoss.RiftEclipseIce fast guard enabled (tileType={_riftEclipseIceType}).");
         }
@@ -270,6 +317,31 @@ internal static partial class ModCompatPerfPatch
         {
             Console.WriteLine($"[MobilePerfSuite] ModCompatPerf: skipped NoxusBoss.RiftEclipseIce ({ex.Message}).");
         }
+    }
+
+    private static void OnWorldGenUpdateWorldInnerForRiftIce(VoidOrig orig)
+    {
+        if (_riftIceOvergroundDelegate is not null &&
+            _iceCanCoverWater is not null &&
+            _iceCanFreezeAllWater is not null)
+        {
+            bool shouldAttach = _iceCanCoverWater() || _iceCanFreezeAllWater();
+            if (shouldAttach != _riftIceHookAttached)
+            {
+                if (shouldAttach)
+                {
+                    On_WorldGen.UpdateWorld_OvergroundTile += _riftIceOvergroundDelegate;
+                    _riftIceHookAttached = true;
+                }
+                else
+                {
+                    On_WorldGen.UpdateWorld_OvergroundTile -= _riftIceOvergroundDelegate;
+                    _riftIceHookAttached = false;
+                }
+            }
+        }
+
+        orig();
     }
 
     private static void OnNoxusCreateIceWrapper(

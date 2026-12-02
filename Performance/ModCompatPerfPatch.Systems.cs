@@ -51,6 +51,10 @@ internal static partial class ModCompatPerfPatch
     // C.12: CalamityMod.WorldMiscUpdateSystem.HandleTileGrowth
     private static Func<bool>? _calamityAreThereAnyDamnBosses;
 
+    // Wave 3.12c: CalamityGlobalNPC.UpdateLifeRegen zero-alloc water debuff check
+    private static Func<object?[]?>? _getCalamityDebuffDataset;
+    private static Func<object, float>? _getDebuffWaterScaling;
+
     private static void InstallSystemFastPaths(List<IDisposable> hooks, DetourConfig order)
     {
         TryInstallCalamityGlobalNpcResetEffectsGuard(hooks, order);
@@ -58,6 +62,7 @@ internal static partial class ModCompatPerfPatch
         TryInstallInfernumTileLightingFastPath(hooks, order);
         TryInstallInfernumTipsManagerFastPath(hooks, order);
         TryInstallCalamityGlobalNpcPreDrawAndPreAiFastPaths(hooks, order);
+        TryInstallCalamityUpdateLifeRegenFastPath(hooks, order);
         TryInstallCalamityWorldMiscTileGrowthThrottle(hooks, order);
     }
 
@@ -84,6 +89,8 @@ internal static partial class ModCompatPerfPatch
 
         ReusableCalamityDebuffList.Clear();
         _calamityAreThereAnyDamnBosses = null;
+        _getCalamityDebuffDataset = null;
+        _getDebuffWaterScaling = null;
     }
 
     // ---- C.2: CalamityMod.NPCs.CalamityGlobalNPC.ResetEffects -----------------------------
@@ -359,7 +366,7 @@ internal static partial class ModCompatPerfPatch
         NPC? boss = _getInfernumCurrentlyFoughtBoss();
         int whoAmI = boss?.whoAmI ?? -1;
         int type = boss?.type ?? -1;
-        if (whoAmI != _tipsLastBossWhoAmI || type != _tipsLastBossType || (whoAmI >= 0 && (Main.GameUpdateCount & 15) == 0))
+        if (whoAmI != _tipsLastBossWhoAmI || type != _tipsLastBossType || (whoAmI >= 0 && (Main.GameUpdateCount & 15) == 7))
         {
             _tipsLastBossWhoAmI = whoAmI;
             _tipsLastBossType = type;
@@ -587,11 +594,142 @@ internal static partial class ModCompatPerfPatch
     private static void OnCalamityHandleTileGrowth(VoidOrig orig)
     {
         bool bossActive = Main.CurrentFrameFlags.AnyActiveBossNPC || (_calamityAreThereAnyDamnBosses?.Invoke() == true);
-        if (bossActive && (Main.GameUpdateCount & 3) != 0)
+        if (bossActive && (Main.GameUpdateCount & 7) != 5)
         {
             return;
         }
 
         orig();
+    }
+
+    // ---- Wave 3.12c: CalamityGlobalNPC.UpdateLifeRegen zero-alloc Enumerable.Any ------------
+
+    private static void TryInstallCalamityUpdateLifeRegenFastPath(List<IDisposable> hooks, DetourConfig order)
+    {
+        try
+        {
+            if (!ModLoader.TryGetMod("CalamityMod", out Mod? calamity) || calamity?.Code is null)
+            {
+                return;
+            }
+
+            Type? globalNpcType = calamity.Code.GetType("CalamityMod.NPCs.CalamityGlobalNPC");
+            Type? buffSetsType = calamity.Code.GetType("CalamityMod.Systems.Collections.CalamityBuffSets");
+            Type? debuffDataType = calamity.Code.GetType("CalamityMod.DataStructures.DebuffData");
+            MethodInfo? updateLifeRegen = globalNpcType?.GetMethod(
+                "UpdateLifeRegen",
+                AnyMember,
+                null,
+                new[] { typeof(NPC), typeof(int).MakeByRefType() },
+                null);
+            FieldInfo? datasetField = buffSetsType?.GetField("DebuffDataset", AnyMember);
+            FieldInfo? waterScalingField = debuffDataType?.GetField("WaterDebuffScaling", AnyMember);
+
+            if (updateLifeRegen is null || datasetField is null || !datasetField.IsStatic ||
+                waterScalingField is null || waterScalingField.FieldType != typeof(float))
+            {
+                return;
+            }
+
+            Func<object?[]?>? getDataset = CreateStaticFieldGetter<object?[]?>(datasetField);
+            Func<object, float>? getWaterScaling = CreateInstanceFieldGetter<float>(debuffDataType!, waterScalingField);
+            if (getDataset is null || getWaterScaling is null)
+            {
+                return;
+            }
+
+            MethodInfo helperMethod = typeof(ModCompatPerfPatch).GetMethod(
+                nameof(HasCalamityWaterDebuff),
+                BindingFlags.Static | BindingFlags.NonPublic)!;
+
+            _getCalamityDebuffDataset = getDataset;
+            _getDebuffWaterScaling = getWaterScaling;
+
+            GuardedHookResult ilResult = IlConflictGuard.TryInstallILHook(
+                "ModCompat.CalamityUpdateLifeRegen",
+                updateLifeRegen,
+                ctx =>
+                {
+                    var cursor = new ILCursor(ctx);
+                    int replaced = 0;
+                    while (cursor.TryGotoNext(
+                               MoveType.Before,
+                               i => i.OpCode == OpCodes.Call &&
+                                    i.Operand is MethodReference mr &&
+                                    mr.DeclaringType.FullName == "System.Linq.Enumerable" &&
+                                    mr.Name == nameof(Enumerable.Any) &&
+                                    mr.Parameters.Count == 2))
+                    {
+                        cursor.Next!.Operand = ctx.Import(helperMethod);
+                        cursor.Index++;
+                        replaced++;
+                    }
+
+                    return replaced == 1;
+                },
+                config: order);
+
+            if (ilResult.Hook is null)
+            {
+                _getCalamityDebuffDataset = null;
+                _getDebuffWaterScaling = null;
+                return;
+            }
+
+            hooks.Add(ilResult.Hook);
+            Console.WriteLine("[MobilePerfSuite] ModCompatPerf: CalamityGlobalNPC.UpdateLifeRegen zero-alloc water-debuff check enabled.");
+        }
+        catch (Exception ex)
+        {
+            _getCalamityDebuffDataset = null;
+            _getDebuffWaterScaling = null;
+            Console.WriteLine($"[MobilePerfSuite] ModCompatPerf: skipped CalamityGlobalNPC.UpdateLifeRegen ({ex.Message}).");
+        }
+    }
+
+    private static bool HasCalamityWaterDebuff(int[]? buffTypes, Func<int, bool>? fallback)
+    {
+        if (buffTypes is null)
+        {
+            return false;
+        }
+
+        object?[]? dataset = _getCalamityDebuffDataset?.Invoke();
+        Func<object, float>? getScaling = _getDebuffWaterScaling;
+        if (dataset is null || getScaling is null)
+        {
+            if (fallback is null)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < buffTypes.Length; i++)
+            {
+                if (fallback(buffTypes[i]))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        int datasetLen = dataset.Length;
+        for (int i = 0; i < buffTypes.Length; i++)
+        {
+            int buffId = buffTypes[i];
+            if ((uint)buffId >= (uint)datasetLen)
+            {
+                continue;
+            }
+
+            object? entry = dataset[buffId];
+            if (entry is not null && getScaling(entry) > 0f)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
