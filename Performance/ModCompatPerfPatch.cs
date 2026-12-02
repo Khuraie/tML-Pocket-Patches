@@ -56,7 +56,6 @@ internal static partial class ModCompatPerfPatch
 
     private static int _astrageldonNpcType = -1;
 
-    private static Func<bool>? _tileBlendIsEmpty;
     private static Func<int, bool>? _tileBlendContainsKey;
 
     private static int _riftEclipseIceType = -1;
@@ -94,6 +93,7 @@ internal static partial class ModCompatPerfPatch
         InstallSystemFastPaths(hooks, order);
         InstallTileFastPaths(hooks, order);
         InstallV5FastPaths(hooks, order);
+        InstallV7FastPaths(hooks, order);
 
         if (hooks.Count > 0)
         {
@@ -108,7 +108,6 @@ internal static partial class ModCompatPerfPatch
         _noxusHasPendingEffects = false;
         _noxusFinalPlayerTargets = null;
         _astrageldonNpcType = -1;
-        _tileBlendIsEmpty = null;
         _tileBlendContainsKey = null;
         if (_riftIceOvergroundDelegate is not null && !_riftIceHookAttached)
         {
@@ -135,6 +134,7 @@ internal static partial class ModCompatPerfPatch
         ResetSystemState();
         ResetTileState();
         ResetV5State();
+        ResetV7State();
     }
 
     private static void TryInstallNoxusPlayerPostProcFastPath(List<IDisposable> hooks, DetourConfig order)
@@ -442,14 +442,14 @@ internal static partial class ModCompatPerfPatch
             }
 
             Type dictType = dictInstance.GetType();
-            MethodInfo? isEmptyGetter = dictType.GetMethod("get_IsEmpty", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
             MethodInfo? containsKey = dictType.GetMethod("ContainsKey", BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(int) }, null);
-            if (isEmptyGetter is null || containsKey is null)
+            if (containsKey is null)
             {
                 return;
             }
 
-            _tileBlendIsEmpty = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), dictInstance, isEmptyGetter);
+            // Avoid ConcurrentDictionary.IsEmpty: it calls AcquireAllLocks() on every check,
+            // causing heavy Monitor contention under tile updates. ContainsKey is lock-free.
             _tileBlendContainsKey = (Func<int, bool>)Delegate.CreateDelegate(typeof(Func<int, bool>), dictInstance, containsKey);
 
             hooks.Add(new Hook(removeMethod, (TileCoordHook)OnCalamityRemoveBlendingRefData, order));
@@ -468,14 +468,10 @@ internal static partial class ModCompatPerfPatch
             return;
         }
 
-        Func<bool>? isEmpty = _tileBlendIsEmpty;
         Func<int, bool>? containsKey = _tileBlendContainsKey;
-        if (isEmpty is not null && containsKey is not null)
+        if (containsKey is not null && !containsKey(tileX + Main.tile.Width * tileY))
         {
-            if (isEmpty() || !containsKey(tileX + Main.tile.Width * tileY))
-            {
-                return;
-            }
+            return;
         }
 
         orig(tileX, tileY);

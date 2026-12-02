@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -43,6 +44,30 @@ internal static partial class ModCompatPerfPatch
             Color = color;
             TextureCoordinates = new Vector3(uv, widthCorrection);
         }
+
+        public BatchedPrimitiveVertex(Vector2 position, Color color, Vector3 textureCoordinates)
+        {
+            Position = position;
+            Color = color;
+            TextureCoordinates = textureCoordinates;
+        }
+    }
+
+    private sealed class DogArmCache
+    {
+        public List<Vector2>? PointsRef;
+        public int PointsVersion;
+        public int PointCount;
+        public float Depth;
+        public float MaxWidth;
+        public int PointsToCreate;
+        public float SkyIntensity;
+        public Vector2 FirstPoint;
+        public Vector2 MidPoint;
+        public Vector2 LastPoint;
+        public BatchedPrimitiveVertex[] LocalVertices = Array.Empty<BatchedPrimitiveVertex>();
+        public int VertexCount;
+        public bool Valid;
     }
 
     private const float PrimitiveEpsilon = 1E-06f;
@@ -55,8 +80,12 @@ internal static partial class ModCompatPerfPatch
     private static Func<object, float>? _dogArmGetDepth;
     private static Func<object, float>? _dogArmGetMaxWidth;
     private static Func<object, int>? _dogArmGetTotalPoints;
+    private static Func<List<Vector2>, int>? _dogListGetVersion;
+    private static ConditionalWeakTable<object, DogArmCache> _dogArmGeometryCache = new();
     private static BatchedPrimitiveVertex[] _dogBatchVertices = new BatchedPrimitiveVertex[4096];
     private static short[] _dogBatchIndices = new short[12288];
+    private static int _dogUploadedIndexCount;
+    private static int _dogUploadedArmTopologyHash;
     private static readonly Vector2[] _dogScaledPts = new Vector2[DogMaxArmPoints];
     private static readonly int[] _dogNonZeroIdx = new int[DogMaxArmPoints];
     private static readonly Vector2[] _dogResampledPts = new Vector2[DogMaxArmPoints];
@@ -145,6 +174,10 @@ internal static partial class ModCompatPerfPatch
         _dogArmGetDepth = null;
         _dogArmGetMaxWidth = null;
         _dogArmGetTotalPoints = null;
+        _dogListGetVersion = null;
+        _dogArmGeometryCache = new ConditionalWeakTable<object, DogArmCache>();
+        _dogUploadedIndexCount = 0;
+        _dogUploadedArmTopologyHash = 0;
         DisposeGraphicsBuffer(ref _dogVertexBuffer, deferToMainThread: true);
         DisposeGraphicsBuffer(ref _dogIndexBuffer, deferToMainThread: true);
 
@@ -273,9 +306,10 @@ internal static partial class ModCompatPerfPatch
             _dogArmGetDepth = depthGetter;
             _dogArmGetMaxWidth = maxWidthGetter;
             _dogArmGetTotalPoints = totalPointsGetter;
+            _dogListGetVersion = CreateListVector2VersionGetter();
 
             hooks.Add(new Hook(drawRift, (InstanceVoidHook)OnCalamityDoGDrawRift, order));
-            Console.WriteLine("[MobilePerfSuite] ModCompatPerf: CalamityMod.DoGSky.DrawRiftToRenderTarget single-batch primitive draw enabled.");
+            Console.WriteLine("[MobilePerfSuite] ModCompatPerf: CalamityMod.DoGSky.DrawRiftToRenderTarget single-batch cached-geometry draw enabled.");
         }
         catch (Exception ex)
         {
@@ -309,8 +343,10 @@ internal static partial class ModCompatPerfPatch
         }
 
         Vector2 screenCenter = Main.screenPosition + new Vector2(Main.screenWidth, Main.screenHeight) * 0.5f;
+        Func<List<Vector2>, int>? getListVersion = _dogListGetVersion;
         int vertCount = 0;
         int idxCount = 0;
+        int topologyHash = 17;
 
         for (int a = 0; a < arms.Count; a++)
         {
@@ -332,139 +368,54 @@ internal static partial class ModCompatPerfPatch
                 continue;
             }
 
-            Vector2 invDepth = new(1f / depth, 0.9f / depth);
-            int nonZeroCount = 0;
-            for (int j = 0; j < armPoints.Count; j++)
-            {
-                Vector2 scaled = (armPoints[j] - screenCenter) * invDepth + screenCenter;
-                _dogScaledPts[j] = scaled;
-                if (scaled != Vector2.Zero)
-                {
-                    _dogNonZeroIdx[nonZeroCount++] = j;
-                }
-            }
-
-            if (nonZeroCount <= 2)
-            {
-                continue;
-            }
-
             int pointsToCreate = Math.Clamp(getTotalPoints(arm) + 16, 2, DogMaxArmPoints);
             if (pointsToCreate <= 2)
             {
                 continue;
             }
 
-            int lastIdx = nonZeroCount - 1;
-            float invSteps = 1f / (pointsToCreate - 1);
-            float lastIdxF = lastIdx;
-            for (int j = 0; j < pointsToCreate; j++)
+            float maxWidth = getMaxWidth(arm);
+            Vector2 invDepth = new(1f / depth, 0.9f / depth);
+            // (armPoints[j] - screenCenter) * invDepth + screenCenter - Main.screenPosition
+            // == armPoints[j] * invDepth + armOffset; everything except armOffset is invariant to camera pan.
+            Vector2 armOffset = screenCenter * (Vector2.One - invDepth) - Main.screenPosition;
+
+            int pointCount = armPoints.Count;
+            int listVersion = getListVersion is not null ? getListVersion(armPoints) : 0;
+            DogArmCache cache = _dogArmGeometryCache.GetOrCreateValue(arm);
+
+            bool cacheHit = cache.Valid &&
+                ReferenceEquals(cache.PointsRef, armPoints) &&
+                cache.PointCount == pointCount &&
+                cache.PointsVersion == listVersion &&
+                cache.Depth == depth &&
+                cache.MaxWidth == maxWidth &&
+                cache.PointsToCreate == pointsToCreate &&
+                cache.SkyIntensity == skyIntensity;
+
+            if (cacheHit && getListVersion is null)
             {
-                float t = j * invSteps * lastIdxF;
-                int lo = (int)t;
-                int hi = Math.Min(lo + 1, lastIdx);
-                Vector2 p0 = _dogScaledPts[_dogNonZeroIdx[lo]];
-                Vector2 p1 = _dogScaledPts[_dogNonZeroIdx[hi]];
-                _dogResampledPts[j] = Vector2.Lerp(p0, p1, t - lo) - Main.screenPosition;
+                cacheHit = cache.FirstPoint == armPoints[0] &&
+                    cache.MidPoint == armPoints[pointCount >> 1] &&
+                    cache.LastPoint == armPoints[pointCount - 1];
             }
 
-            // Completion ratios along polyline
-            float totalLength = 0f;
-            _dogCompletion[0] = 0f;
-            for (int p = 1; p < pointsToCreate; p++)
+            if (!cacheHit)
             {
-                totalLength += Vector2.Distance(_dogResampledPts[p], _dogResampledPts[p - 1]);
-                _dogCompletion[p] = totalLength;
-            }
-
-            if (totalLength > PrimitiveEpsilon)
-            {
-                float invLen = 1f / totalLength;
-                for (int p = 1; p < pointsToCreate; p++)
+                if (!BuildDogArmLocalCache(cache, armPoints, pointCount, listVersion, depth, invDepth, maxWidth, pointsToCreate, skyIntensity))
                 {
-                    _dogCompletion[p] *= invLen;
-                }
-
-                _dogCompletion[pointsToCreate - 1] = 1f;
-            }
-            else
-            {
-                for (int p = 1; p < pointsToCreate; p++)
-                {
-                    _dogCompletion[p] = 0f;
+                    continue;
                 }
             }
 
-            // Tangents + parallel-transport normals
-            Vector2 prevTangent = Vector2.UnitX;
-            int lastPos = pointsToCreate - 1;
-            for (int p = 0; p < pointsToCreate; p++)
+            int addedVerts = cache.VertexCount;
+            if (addedVerts <= 2)
             {
-                Vector2 tan;
-                if (p <= 0)
-                {
-                    tan = _dogResampledPts[1] - _dogResampledPts[0];
-                }
-                else if (p >= lastPos)
-                {
-                    tan = _dogResampledPts[lastPos] - _dogResampledPts[lastPos - 1];
-                }
-                else
-                {
-                    Vector2 fwd = _dogResampledPts[p + 1] - _dogResampledPts[p];
-                    Vector2 bwd = _dogResampledPts[p] - _dogResampledPts[p - 1];
-                    tan = fwd + bwd;
-                    if (tan.LengthSquared() <= PrimitiveEpsilon)
-                    {
-                        tan = fwd.LengthSquared() >= bwd.LengthSquared() ? fwd : bwd;
-                    }
-                }
-
-                if (tan.LengthSquared() <= PrimitiveEpsilon)
-                {
-                    tan = prevTangent.LengthSquared() > PrimitiveEpsilon ? prevTangent : Vector2.UnitX;
-                }
-
-                tan = Utils.SafeNormalize(tan, Utils.SafeNormalize(prevTangent, Vector2.UnitX));
-                _dogTangents[p] = tan;
-                prevTangent = tan;
+                continue;
             }
 
-            Vector2 prevNormal = Vector2.Zero;
-            for (int p = 0; p < pointsToCreate; p++)
-            {
-                Vector2 tan = _dogTangents[p];
-                if (tan.LengthSquared() <= PrimitiveEpsilon)
-                {
-                    tan = Utils.SafeNormalize(prevTangent, Vector2.UnitX);
-                }
-
-                Vector2 perp = new(-tan.Y, tan.X);
-                Vector2 normal;
-                if (p > 0 && prevNormal.LengthSquared() > PrimitiveEpsilon)
-                {
-                    Vector2 tPrev = _dogTangents[p - 1];
-                    float cos = MathHelper.Clamp(Vector2.Dot(tPrev, tan), -1f, 1f);
-                    float sin = tPrev.X * tan.Y - tPrev.Y * tan.X;
-                    normal = new Vector2(cos * prevNormal.X - sin * prevNormal.Y, sin * prevNormal.X + cos * prevNormal.Y);
-                }
-                else
-                {
-                    normal = perp;
-                }
-
-                if (normal.LengthSquared() <= PrimitiveEpsilon)
-                {
-                    normal = prevNormal.LengthSquared() > PrimitiveEpsilon ? prevNormal : perp;
-                }
-
-                normal = Utils.SafeNormalize(normal, prevNormal.LengthSquared() > PrimitiveEpsilon ? prevNormal : Vector2.UnitY);
-                _dogNormals[p] = normal;
-                prevNormal = normal;
-            }
-
-            int addedVerts = pointsToCreate * 2;
-            int addedIndices = (pointsToCreate - 1) * 6;
+            int armSamples = addedVerts >> 1;
+            int addedIndices = (armSamples - 1) * 6;
             if (vertCount + addedVerts > short.MaxValue)
             {
                 orig(self);
@@ -482,69 +433,14 @@ internal static partial class ModCompatPerfPatch
             }
 
             int baseVertex = vertCount;
-            float maxWidth = getMaxWidth(arm);
-            for (int p = 0; p < pointsToCreate; p++)
+            BatchedPrimitiveVertex[] srcVerts = cache.LocalVertices;
+            for (int v = 0; v < addedVerts; v++)
             {
-                float ratio = _dogCompletion[p];
-                float halfWidth = Math.Max(MathHelper.Lerp(0f, maxWidth, 1f - ratio) * skyIntensity, 0f);
-                Vector2 pos = _dogResampledPts[p];
-                Vector2 left;
-                Vector2 right;
-                float effectiveHalfWidth;
-
-                if (halfWidth <= 0f)
-                {
-                    left = pos;
-                    right = pos;
-                    effectiveHalfWidth = PrimitiveEpsilon;
-                }
-                else
-                {
-                    Vector2 normal = _dogNormals[p];
-                    if (normal.LengthSquared() <= PrimitiveEpsilon)
-                    {
-                        normal = Vector2.UnitY;
-                    }
-
-                    Vector2 offset;
-                    if (p == 0 || p == lastPos)
-                    {
-                        offset = normal * halfWidth;
-                    }
-                    else
-                    {
-                        Vector2 nPrev = _dogNormals[p - 1];
-                        if (nPrev.LengthSquared() <= PrimitiveEpsilon)
-                        {
-                            nPrev = normal;
-                        }
-
-                        Vector2 nNext = _dogNormals[p + 1];
-                        if (nNext.LengthSquared() <= PrimitiveEpsilon)
-                        {
-                            nNext = normal;
-                        }
-
-                        Vector2 avg = (nPrev + normal + nNext) * (1f / 3f);
-                        if (avg.LengthSquared() <= PrimitiveEpsilon)
-                        {
-                            avg = normal;
-                        }
-
-                        offset = Utils.SafeNormalize(avg, normal) * halfWidth;
-                    }
-
-                    left = pos - offset;
-                    right = pos + offset;
-                    effectiveHalfWidth = Math.Max(halfWidth, PrimitiveEpsilon);
-                }
-
-                float u = MathHelper.Clamp(ratio, 0f, 1f);
-                _dogBatchVertices[vertCount++] = new BatchedPrimitiveVertex(left, Color.White, new Vector2(u, 0.5f - effectiveHalfWidth * 0.5f), effectiveHalfWidth);
-                _dogBatchVertices[vertCount++] = new BatchedPrimitiveVertex(right, Color.White, new Vector2(u, 0.5f + effectiveHalfWidth * 0.5f), effectiveHalfWidth);
+                BatchedPrimitiveVertex src = srcVerts[v];
+                _dogBatchVertices[vertCount++] = new BatchedPrimitiveVertex(src.Position + armOffset, src.Color, src.TextureCoordinates);
             }
 
-            for (int p = 0; p < pointsToCreate - 1; p++)
+            for (int p = 0; p < armSamples - 1; p++)
             {
                 short v0 = (short)(baseVertex + p * 2);
                 _dogBatchIndices[idxCount++] = v0;
@@ -554,6 +450,8 @@ internal static partial class ModCompatPerfPatch
                 _dogBatchIndices[idxCount++] = (short)(v0 + 1);
                 _dogBatchIndices[idxCount++] = (short)(v0 + 3);
             }
+
+            topologyHash = unchecked(topologyHash * 31 + armSamples);
         }
 
         if (vertCount <= 3 || idxCount < 6)
@@ -575,17 +473,272 @@ internal static partial class ModCompatPerfPatch
             _dogVertexBuffer = new DynamicVertexBuffer(gd, BatchedPrimitiveVertex.Declaration, Math.Max(4096, vertCount), BufferUsage.WriteOnly);
         }
 
+        bool uploadIndices = false;
         if (_dogIndexBuffer is null || _dogIndexBuffer.IsDisposed || _dogIndexBuffer.GraphicsDevice != gd || _dogIndexBuffer.IndexCount < idxCount)
         {
             DisposeGraphicsBuffer(ref _dogIndexBuffer);
             _dogIndexBuffer = new DynamicIndexBuffer(gd, IndexElementSize.SixteenBits, Math.Max(12288, idxCount), BufferUsage.WriteOnly);
+            uploadIndices = true;
+        }
+        else if (_dogUploadedIndexCount != idxCount || _dogUploadedArmTopologyHash != topologyHash)
+        {
+            uploadIndices = true;
         }
 
         _dogVertexBuffer.SetData(_dogBatchVertices, 0, vertCount, SetDataOptions.Discard);
-        _dogIndexBuffer.SetData(_dogBatchIndices, 0, idxCount, SetDataOptions.Discard);
+        if (uploadIndices)
+        {
+            _dogIndexBuffer.SetData(_dogBatchIndices, 0, idxCount, SetDataOptions.Discard);
+            _dogUploadedIndexCount = idxCount;
+            _dogUploadedArmTopologyHash = topologyHash;
+        }
+
         gd.SetVertexBuffer(_dogVertexBuffer);
         gd.Indices = _dogIndexBuffer;
         gd.DrawIndexedPrimitives(PrimitiveType.TriangleList, 0, 0, vertCount, 0, idxCount / 3);
+    }
+
+    private static bool BuildDogArmLocalCache(
+        DogArmCache cache,
+        List<Vector2> armPoints,
+        int pointCount,
+        int listVersion,
+        float depth,
+        Vector2 invDepth,
+        float maxWidth,
+        int pointsToCreate,
+        float skyIntensity)
+    {
+        int nonZeroCount = 0;
+        for (int j = 0; j < pointCount; j++)
+        {
+            Vector2 pt = armPoints[j];
+            Vector2 localScaled = pt * invDepth;
+            _dogScaledPts[j] = localScaled;
+            if (pt != Vector2.Zero)
+            {
+                _dogNonZeroIdx[nonZeroCount++] = j;
+            }
+        }
+
+        if (nonZeroCount <= 2)
+        {
+            cache.Valid = false;
+            cache.VertexCount = 0;
+            return false;
+        }
+
+        int lastIdx = nonZeroCount - 1;
+        float invSteps = 1f / (pointsToCreate - 1);
+        float lastIdxF = lastIdx;
+        for (int j = 0; j < pointsToCreate; j++)
+        {
+            float t = j * invSteps * lastIdxF;
+            int lo = (int)t;
+            int hi = Math.Min(lo + 1, lastIdx);
+            Vector2 p0 = _dogScaledPts[_dogNonZeroIdx[lo]];
+            Vector2 p1 = _dogScaledPts[_dogNonZeroIdx[hi]];
+            _dogResampledPts[j] = Vector2.Lerp(p0, p1, t - lo);
+        }
+
+        // Completion ratios along local-space polyline
+        float totalLength = 0f;
+        _dogCompletion[0] = 0f;
+        for (int p = 1; p < pointsToCreate; p++)
+        {
+            totalLength += Vector2.Distance(_dogResampledPts[p], _dogResampledPts[p - 1]);
+            _dogCompletion[p] = totalLength;
+        }
+
+        if (totalLength > PrimitiveEpsilon)
+        {
+            float invLen = 1f / totalLength;
+            for (int p = 1; p < pointsToCreate; p++)
+            {
+                _dogCompletion[p] *= invLen;
+            }
+
+            _dogCompletion[pointsToCreate - 1] = 1f;
+        }
+        else
+        {
+            for (int p = 1; p < pointsToCreate; p++)
+            {
+                _dogCompletion[p] = 0f;
+            }
+        }
+
+        // Tangents + parallel-transport normals (100% translation-invariant)
+        Vector2 prevTangent = Vector2.UnitX;
+        int lastPos = pointsToCreate - 1;
+        for (int p = 0; p < pointsToCreate; p++)
+        {
+            Vector2 tan;
+            if (p <= 0)
+            {
+                tan = _dogResampledPts[1] - _dogResampledPts[0];
+            }
+            else if (p >= lastPos)
+            {
+                tan = _dogResampledPts[lastPos] - _dogResampledPts[lastPos - 1];
+            }
+            else
+            {
+                Vector2 fwd = _dogResampledPts[p + 1] - _dogResampledPts[p];
+                Vector2 bwd = _dogResampledPts[p] - _dogResampledPts[p - 1];
+                tan = fwd + bwd;
+                if (tan.LengthSquared() <= PrimitiveEpsilon)
+                {
+                    tan = fwd.LengthSquared() >= bwd.LengthSquared() ? fwd : bwd;
+                }
+            }
+
+            if (tan.LengthSquared() <= PrimitiveEpsilon)
+            {
+                tan = prevTangent.LengthSquared() > PrimitiveEpsilon ? prevTangent : Vector2.UnitX;
+            }
+
+            tan = Utils.SafeNormalize(tan, Utils.SafeNormalize(prevTangent, Vector2.UnitX));
+            _dogTangents[p] = tan;
+            prevTangent = tan;
+        }
+
+        Vector2 prevNormal = Vector2.Zero;
+        for (int p = 0; p < pointsToCreate; p++)
+        {
+            Vector2 tan = _dogTangents[p];
+            if (tan.LengthSquared() <= PrimitiveEpsilon)
+            {
+                tan = Utils.SafeNormalize(prevTangent, Vector2.UnitX);
+            }
+
+            Vector2 perp = new(-tan.Y, tan.X);
+            Vector2 normal;
+            if (p > 0 && prevNormal.LengthSquared() > PrimitiveEpsilon)
+            {
+                Vector2 tPrev = _dogTangents[p - 1];
+                float cos = MathHelper.Clamp(Vector2.Dot(tPrev, tan), -1f, 1f);
+                float sin = tPrev.X * tan.Y - tPrev.Y * tan.X;
+                normal = new Vector2(cos * prevNormal.X - sin * prevNormal.Y, sin * prevNormal.X + cos * prevNormal.Y);
+            }
+            else
+            {
+                normal = perp;
+            }
+
+            if (normal.LengthSquared() <= PrimitiveEpsilon)
+            {
+                normal = prevNormal.LengthSquared() > PrimitiveEpsilon ? prevNormal : perp;
+            }
+
+            normal = Utils.SafeNormalize(normal, prevNormal.LengthSquared() > PrimitiveEpsilon ? prevNormal : Vector2.UnitY);
+            _dogNormals[p] = normal;
+            prevNormal = normal;
+        }
+
+        int addedVerts = pointsToCreate * 2;
+        if (cache.LocalVertices.Length < addedVerts)
+        {
+            cache.LocalVertices = new BatchedPrimitiveVertex[addedVerts];
+        }
+
+        BatchedPrimitiveVertex[] dst = cache.LocalVertices;
+        int outIdx = 0;
+        for (int p = 0; p < pointsToCreate; p++)
+        {
+            float ratio = _dogCompletion[p];
+            float halfWidth = Math.Max(MathHelper.Lerp(0f, maxWidth, 1f - ratio) * skyIntensity, 0f);
+            Vector2 pos = _dogResampledPts[p];
+            Vector2 left;
+            Vector2 right;
+            float effectiveHalfWidth;
+
+            if (halfWidth <= 0f)
+            {
+                left = pos;
+                right = pos;
+                effectiveHalfWidth = PrimitiveEpsilon;
+            }
+            else
+            {
+                Vector2 normal = _dogNormals[p];
+                if (normal.LengthSquared() <= PrimitiveEpsilon)
+                {
+                    normal = Vector2.UnitY;
+                }
+
+                Vector2 offset;
+                if (p == 0 || p == lastPos)
+                {
+                    offset = normal * halfWidth;
+                }
+                else
+                {
+                    Vector2 nPrev = _dogNormals[p - 1];
+                    if (nPrev.LengthSquared() <= PrimitiveEpsilon)
+                    {
+                        nPrev = normal;
+                    }
+
+                    Vector2 nNext = _dogNormals[p + 1];
+                    if (nNext.LengthSquared() <= PrimitiveEpsilon)
+                    {
+                        nNext = normal;
+                    }
+
+                    Vector2 avg = (nPrev + normal + nNext) * (1f / 3f);
+                    if (avg.LengthSquared() <= PrimitiveEpsilon)
+                    {
+                        avg = normal;
+                    }
+
+                    offset = Utils.SafeNormalize(avg, normal) * halfWidth;
+                }
+
+                left = pos - offset;
+                right = pos + offset;
+                effectiveHalfWidth = Math.Max(halfWidth, PrimitiveEpsilon);
+            }
+
+            float u = MathHelper.Clamp(ratio, 0f, 1f);
+            dst[outIdx++] = new BatchedPrimitiveVertex(left, Color.White, new Vector2(u, 0.5f - effectiveHalfWidth * 0.5f), effectiveHalfWidth);
+            dst[outIdx++] = new BatchedPrimitiveVertex(right, Color.White, new Vector2(u, 0.5f + effectiveHalfWidth * 0.5f), effectiveHalfWidth);
+        }
+
+        cache.PointsRef = armPoints;
+        cache.PointsVersion = listVersion;
+        cache.PointCount = pointCount;
+        cache.Depth = depth;
+        cache.MaxWidth = maxWidth;
+        cache.PointsToCreate = pointsToCreate;
+        cache.SkyIntensity = skyIntensity;
+        cache.FirstPoint = armPoints[0];
+        cache.MidPoint = armPoints[pointCount >> 1];
+        cache.LastPoint = armPoints[pointCount - 1];
+        cache.VertexCount = addedVerts;
+        cache.Valid = true;
+        return true;
+    }
+
+    private static Func<List<Vector2>, int>? CreateListVector2VersionGetter()
+    {
+        FieldInfo? versionField = typeof(List<Vector2>).GetField("_version", BindingFlags.Instance | BindingFlags.NonPublic);
+        if (versionField is null || versionField.FieldType != typeof(int))
+        {
+            return null;
+        }
+
+        var dm = new DynamicMethod(
+            "ModCompat_GetListVector2Version",
+            typeof(int),
+            new[] { typeof(List<Vector2>) },
+            typeof(List<Vector2>),
+            skipVisibility: true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldfld, versionField);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        return (Func<List<Vector2>, int>)dm.CreateDelegate(typeof(Func<List<Vector2>, int>));
     }
 
     // ---- C.3: CalamityHunt.Common.Systems.TileEdgeHighlight.CombineTileTargets ------------
