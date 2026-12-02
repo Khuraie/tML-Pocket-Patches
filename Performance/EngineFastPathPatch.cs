@@ -1,11 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using Microsoft.Xna.Framework;
+using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.Audio;
 using Terraria.DataStructures;
 using Terraria.ModLoader;
+using CecilOpCodes = Mono.Cecil.Cil.OpCodes;
 
 namespace MobileLauncher.Patches.Performance;
 
@@ -57,6 +60,10 @@ internal static partial class EngineFastPathPatch
 
     private delegate void LoadFromSourcesHook(LoadFromSourcesOrig orig, LegacyAudioSystem self);
 
+    private delegate int FindBuffIndexOrig(NPC npc, int type);
+
+    private delegate int FindBuffIndexHook(FindBuffIndexOrig orig, NPC npc, int type);
+
     private static int[] _firstNpcByType = Array.Empty<int>();
     private static uint[] _typeStamp = Array.Empty<uint>();
     private static uint _generation;
@@ -85,6 +92,7 @@ internal static partial class EngineFastPathPatch
         InstallV4Wave3FastPaths(created, order, out bool locksOk, out bool pylonOk, out bool chromaOk, out bool adjOk, out bool sceneOk);
         bool cloudSwapOk = TryInstallGroup("cloudSwapNoClone", created, group => InstallCloudSwapFastPath(group, order), static () => { });
         InstallV6StabilityFastPaths(created, order, out bool worldBossOk, out bool liquidDryOk);
+        bool buffFastOk = TryInstallGroup("npcFindBuffFastPath", created, group => InstallNpcBuffFastPath(group, order), static () => { });
 
         if (created.Count > 0)
         {
@@ -101,7 +109,8 @@ internal static partial class EngineFastPathPatch
                 $"sceneEffectCadence={(sceneOk ? "on" : "off")}, " +
                 $"cloudSwap={(cloudSwapOk ? "on" : "off")}, " +
                 $"worldBossThrottle={(worldBossOk ? "on" : "off")}, " +
-                $"liquidDrySkip={(liquidDryOk ? "on" : "off")}.");
+                $"liquidDrySkip={(liquidDryOk ? "on" : "off")}, " +
+                $"npcFindBuffO1={(buffFastOk ? "on" : "off")}.");
         }
 
         return created;
@@ -171,6 +180,100 @@ internal static partial class EngineFastPathPatch
             PerfPatchManager.Method(typeof(NPC), nameof(NPC.Transform), typeof(int)),
             (TransformHook)OnTransform,
             order));
+    }
+
+    private static void InstallNpcBuffFastPath(List<IDisposable> group, DetourConfig order)
+    {
+        MethodInfo findBuffMethod = PerfPatchManager.Method(typeof(NPC), nameof(NPC.FindBuffIndex), typeof(int));
+        GuardedHookResult result = IlConflictGuard.TryInstallILHook(
+            "EngineFastPath.NpcFindBuffIndex",
+            findBuffMethod,
+            TryApplyNpcFindBuffFastPath,
+            fallback: () => new Hook(findBuffMethod, (FindBuffIndexHook)OnNpcFindBuffIndexFallback, order),
+            config: order);
+        if (result.Hook is null)
+        {
+            throw new InvalidOperationException(result.Reason);
+        }
+
+        group.Add(result.Hook);
+    }
+
+    internal static bool TryApplyNpcFindBuffFastPath(ILContext il)
+    {
+        if (il.Instrs.Count == 0 ||
+            !IlConflictGuard.HasExpectedPattern(
+                il,
+                i => i.MatchLdfld(typeof(NPC), nameof(NPC.buffImmune)),
+                i => i.MatchLdfld(typeof(NPC), nameof(NPC.buffTime)),
+                i => i.MatchLdfld(typeof(NPC), nameof(NPC.buffType))))
+        {
+            return false;
+        }
+
+        var cursor = new ILCursor(il);
+        cursor.Index = 0;
+        cursor.MoveAfterLabels();
+        cursor.Emit(CecilOpCodes.Ldarg_0);
+        cursor.Emit(CecilOpCodes.Ldarg_1);
+        cursor.Emit(CecilOpCodes.Call, il.Import(PerfPatchManager.Method(typeof(EngineFastPathPatch), nameof(FindBuffIndexFast), typeof(NPC), typeof(int))));
+        cursor.Emit(CecilOpCodes.Ret);
+        return true;
+    }
+
+    internal static int FindBuffIndexFast(NPC self, int type)
+    {
+        int[]? types = self.buffType;
+        int[]? times = self.buffTime;
+        if (types is null || times is null || types.Length == 0 || times.Length == 0)
+        {
+            return -1;
+        }
+
+        // O(1) empty-buff fast path: Terraria compacts buffs left-to-right on AddBuff/DelBuff.
+        // Checking both types[0] == 0 && times[0] <= 0 stays exact during the transient tick
+        // where UpdateNPC_BuffSetFlags decrements buffTime[0] to 0 before DelBuff compacts.
+        if (types[0] == 0 && times[0] <= 0)
+        {
+            return -1;
+        }
+
+        bool[]? immune = self.buffImmune;
+        if (immune is not null && (uint)type < (uint)immune.Length && immune[type])
+        {
+            return -1;
+        }
+
+        int limit = Math.Min(NPC.maxBuffs, Math.Min(types.Length, times.Length));
+        for (int i = 0; i < limit; i++)
+        {
+            int t = times[i];
+            int b = types[i];
+            if (t >= 1 && b == type)
+            {
+                return i;
+            }
+
+            if (b == 0 && t <= 0)
+            {
+                return -1;
+            }
+        }
+
+        return -1;
+    }
+
+    private static int OnNpcFindBuffIndexFallback(FindBuffIndexOrig orig, NPC npc, int type)
+    {
+        int[]? types = npc.buffType;
+        int[]? times = npc.buffTime;
+        if (types is not null && times is not null && types.Length > 0 && times.Length > 0 &&
+            types[0] == 0 && times[0] <= 0)
+        {
+            return -1;
+        }
+
+        return orig(npc, type);
     }
 
     private static void InstallAudioIdleSkip(List<IDisposable> group, DetourConfig order)

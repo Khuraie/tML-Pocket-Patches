@@ -6,6 +6,7 @@ using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil;
@@ -312,6 +313,12 @@ public static class HotLoopPoolingPatch
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool AnyLaneSet(Vector128<float> mask) =>
+        AdvSimd.Arm64.IsSupported
+            ? AdvSimd.Arm64.MaxAcross(mask.AsUInt32()).ToScalar() != 0u
+            : !Vector128.EqualsAll(mask, Vector128<float>.Zero);
+
     internal static void BlurLineSimd(
         Vector3[] colors,
         LightMaskMode[] mask,
@@ -348,14 +355,14 @@ public static class HotLoopPoolingPatch
             active = Vector128.AndNot(active, Vector128.BitwiseAnd(elseActive, belowMin));
 
             Vector128<float> writeBack = Vector128.AndNot(elseActive, belowMin);
-            if (writeBack.ExtractMostSignificantBits() != 0)
+            if (AnyLaneSet(writeBack))
             {
                 Vector128<float> updated = Vector128.ConditionalSelect(writeBack, light, tileColor);
                 Unsafe.As<Vector3, Vector64<float>>(ref col) = updated.GetLower();
                 col.Z = updated.GetElement(2);
             }
 
-            if (active.ExtractMostSignificantBits() == 0)
+            if (!AnyLaneSet(active))
             {
                 continue;
             }

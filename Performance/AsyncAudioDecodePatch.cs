@@ -4,9 +4,13 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Audio;
 using MonoMod.RuntimeDetour;
+using ReLogic.Content;
+using ReLogic.Utilities;
 using Terraria.Audio;
+using Terraria.ModLoader;
 
 namespace MobileLauncher.Patches.Performance;
 
@@ -29,6 +33,20 @@ internal static class AsyncAudioDecodePatch
     private delegate void TrackStopHook(TrackStopOrig orig, ASoundEffectBasedAudioTrack self, AudioStopOptions options);
     private delegate void OggVoidOrig(OGGAudioTrack self);
     private delegate void OggVoidHook(OggVoidOrig orig, OGGAudioTrack self);
+    private delegate SlotId SoundPlayerPlayInnerOrig(SoundPlayer self, in SoundStyle style, Vector2? position, SoundUpdateCallback? updateCallback);
+    private delegate SlotId SoundPlayerPlayInnerHook(SoundPlayerPlayInnerOrig orig, SoundPlayer self, in SoundStyle style, Vector2? position, SoundUpdateCallback? updateCallback);
+
+    private sealed class VariantSfxEntry
+    {
+        public readonly Asset<SoundEffect>[] Assets;
+        public bool AllLoaded;
+
+        public VariantSfxEntry(Asset<SoundEffect>[] assets, bool allLoaded)
+        {
+            Assets = assets;
+            AllLoaded = allLoaded;
+        }
+    }
 
     private sealed class TrackDecodeState
     {
@@ -69,6 +87,8 @@ internal static class AsyncAudioDecodePatch
     private static readonly object ActiveListLock = new();
     private static readonly List<TrackDecodeState> ActiveTracks = new();
     private static ConditionalWeakTable<OGGAudioTrack, TrackDecodeState> _trackStates = new();
+    private static readonly Dictionary<string, Asset<SoundEffect>> SingleSfxCache = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, VariantSfxEntry> VariantSfxCache = new(StringComparer.Ordinal);
 
     private static Action<OGGAudioTrack>? _prepareBufferToSubmit;
     private static Func<ASoundEffectBasedAudioTrack, byte[]?>? _getBufferToSubmit;
@@ -114,9 +134,23 @@ internal static class AsyncAudioDecodePatch
             created.Add(new Hook(PerfPatchManager.Method(typeof(ASoundEffectBasedAudioTrack), "PrepareToPlay"), (TrackVoidHook)OnPrepareToPlay, order));
             created.Add(new Hook(PerfPatchManager.Method(typeof(OGGAudioTrack), nameof(OGGAudioTrack.Reuse)), (OggVoidHook)OnReuse, order));
             created.Add(new Hook(PerfPatchManager.Method(typeof(OGGAudioTrack), nameof(OGGAudioTrack.Dispose)), (OggVoidHook)OnDispose, order));
+
+            bool asyncSfxOk = false;
+            MethodInfo? playInnerMethod = typeof(SoundPlayer).GetMethod(
+                "Play_Inner",
+                flags,
+                null,
+                new[] { typeof(SoundStyle).MakeByRefType(), typeof(Vector2?), typeof(SoundUpdateCallback) },
+                null);
+            if (playInnerMethod is not null)
+            {
+                created.Add(new Hook(playInnerMethod, (SoundPlayerPlayInnerHook)OnSoundPlayerPlayInner, order));
+                asyncSfxOk = true;
+            }
+
             created.Add(new ShutdownDisposable());
 
-            Console.WriteLine("[MobilePerfAudio] Async OGG music prefetch enabled (ring=10x4KB, lowWater=6).");
+            Console.WriteLine($"[MobilePerfAudio] Async OGG music prefetch enabled (ring=10x4KB, lowWater=6); asyncColdSfx={(asyncSfxOk ? "on" : "off")}.");
             return created;
         }
         catch (Exception ex)
@@ -304,6 +338,129 @@ internal static class AsyncAudioDecodePatch
                 }
             }
         }
+    }
+
+    private static SlotId OnSoundPlayerPlayInner(
+        SoundPlayerPlayInnerOrig orig,
+        SoundPlayer self,
+        in SoundStyle style,
+        Vector2? position,
+        SoundUpdateCallback? updateCallback)
+    {
+        string? soundPath = style.SoundPath;
+        if (string.IsNullOrEmpty(soundPath))
+        {
+            return orig(self, in style, position, updateCallback);
+        }
+
+        ReadOnlySpan<int> variants = style.Variants;
+        if (variants.Length == 0)
+        {
+            if (SingleSfxCache.TryGetValue(soundPath, out Asset<SoundEffect>? cached))
+            {
+                if (cached.IsLoaded)
+                {
+                    return orig(self, in style, position, updateCallback);
+                }
+
+                return cached.State == AssetState.Loading
+                    ? SlotId.Invalid
+                    : orig(self, in style, position, updateCallback);
+            }
+
+            try
+            {
+                Asset<SoundEffect> requested = ModContent.Request<SoundEffect>(soundPath, AssetRequestMode.AsyncLoad);
+                SingleSfxCache[soundPath] = requested;
+                if (requested.IsLoaded)
+                {
+                    return orig(self, in style, position, updateCallback);
+                }
+
+                if (requested.State == AssetState.Loading)
+                {
+                    return SlotId.Invalid;
+                }
+            }
+            catch
+            {
+                // Fall through to vanilla Play_Inner on invalid/missing paths.
+            }
+
+            return orig(self, in style, position, updateCallback);
+        }
+
+        if (VariantSfxCache.TryGetValue(soundPath, out VariantSfxEntry? entry))
+        {
+            if (entry.AllLoaded)
+            {
+                return orig(self, in style, position, updateCallback);
+            }
+
+            bool allLoaded = true;
+            bool anyLoading = false;
+            Asset<SoundEffect>[] assets = entry.Assets;
+            for (int i = 0; i < assets.Length; i++)
+            {
+                Asset<SoundEffect> asset = assets[i];
+                if (!asset.IsLoaded)
+                {
+                    allLoaded = false;
+                    if (asset.State == AssetState.Loading)
+                    {
+                        anyLoading = true;
+                    }
+                }
+            }
+
+            if (allLoaded)
+            {
+                entry.AllLoaded = true;
+                return orig(self, in style, position, updateCallback);
+            }
+
+            return anyLoading ? SlotId.Invalid : orig(self, in style, position, updateCallback);
+        }
+
+        try
+        {
+            // Kick off async load for all variants so orig() cannot re-roll onto a cold variant and stall.
+            var assets = new Asset<SoundEffect>[variants.Length];
+            bool allLoaded = true;
+            bool anyLoading = false;
+            for (int i = 0; i < variants.Length; i++)
+            {
+                Asset<SoundEffect> requested = ModContent.Request<SoundEffect>(
+                    string.Concat(soundPath, variants[i].ToString()),
+                    AssetRequestMode.AsyncLoad);
+                assets[i] = requested;
+                if (!requested.IsLoaded)
+                {
+                    allLoaded = false;
+                    if (requested.State == AssetState.Loading)
+                    {
+                        anyLoading = true;
+                    }
+                }
+            }
+
+            VariantSfxCache[soundPath] = new VariantSfxEntry(assets, allLoaded);
+            if (allLoaded)
+            {
+                return orig(self, in style, position, updateCallback);
+            }
+
+            if (anyLoading)
+            {
+                return SlotId.Invalid;
+            }
+        }
+        catch
+        {
+            // Fall through to vanilla Play_Inner on invalid/missing paths.
+        }
+
+        return orig(self, in style, position, updateCallback);
     }
 
     private static void OnPlay(TrackVoidOrig orig, ASoundEffectBasedAudioTrack self)
@@ -495,6 +652,8 @@ internal static class AsyncAudioDecodePatch
         }
 
         _trackStates = new ConditionalWeakTable<OGGAudioTrack, TrackDecodeState>();
+        SingleSfxCache.Clear();
+        VariantSfxCache.Clear();
         _prepareBufferToSubmit = null;
         _getBufferToSubmit = null;
         _getSoundEffectInstance = null;

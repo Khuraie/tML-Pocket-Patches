@@ -68,6 +68,8 @@ public static class ParallelAndLockPatch
     private delegate void ApplyLiquidLightDelegate(TileLightScanner self, Tile tile, ref Vector3 lightColor);
     private delegate void ParticleDrawOrig(ParticleRenderer self, SpriteBatch spriteBatch);
     private delegate void ParticleDrawHook(ParticleDrawOrig orig, ParticleRenderer self, SpriteBatch spriteBatch);
+    private delegate void DoDrawOrig(Main main, GameTime gameTime);
+    private delegate void DoDrawHook(DoDrawOrig orig, Main main, GameTime gameTime);
 
     private sealed class TileLightExportContext
     {
@@ -99,8 +101,20 @@ public static class ParallelAndLockPatch
     private static ApplyWallLightDelegate? _applyWallLight;
     private static ApplyTileLightDelegate? _applyTileLight;
     private static ApplyLiquidLightDelegate? _applyLiquidLight;
+    private static bool _hasGlobalWallModifyLight = true;
     private static readonly TileLightExportContext ReusableTileLightContext = new();
     private static readonly ParallelForAction ExportTileLightSliceDelegate = ExportTileLightSlice;
+
+    private static bool _inDrawFrame;
+    private static uint _drawFrameSeq;
+    private static uint _viewportCachedSeq;
+    private static bool _cachedViewportValid;
+    private static float _cachedScreenX;
+    private static float _cachedScreenY;
+    private static float _cachedVLeft;
+    private static float _cachedVTop;
+    private static float _cachedVWidth;
+    private static float _cachedVHeight;
 
     /// <summary>
     /// Drop-in <see cref="AssetRepository"/> subclass with a lock-free read-through cache
@@ -473,6 +487,11 @@ public static class ParallelAndLockPatch
 
             if (needVisualCull)
             {
+                created.Add(new Hook(
+                    PerfPatchManager.Method(typeof(Main), "DoDraw", typeof(GameTime)),
+                    (DoDrawHook)OnMainDoDrawViewportCache,
+                    new DetourConfig("app.com.tmlpocket.perf.parallellock.viewport", priority: 950)));
+
                 GuardedHookResult drawProjResult = IlConflictGuard.TryInstallILHook(
                     "VisualDrawCull.DrawProj",
                     PerfPatchManager.Method(typeof(Main), nameof(Main.DrawProj), typeof(int)),
@@ -857,6 +876,50 @@ public static class ParallelAndLockPatch
         return Math.Min(Math.Max(vanillaFluff, 0), OffscreenVisualDrawMargin);
     }
 
+    private static void OnMainDoDrawViewportCache(DoDrawOrig orig, Main main, GameTime gameTime)
+    {
+        _drawFrameSeq++;
+        _inDrawFrame = true;
+        try
+        {
+            orig(main, gameTime);
+        }
+        finally
+        {
+            _inDrawFrame = false;
+        }
+    }
+
+    private static bool TryGetCachedViewport(out float left, out float top, out float width, out float height)
+    {
+        if (_inDrawFrame)
+        {
+            float sx = Main.screenPosition.X;
+            float sy = Main.screenPosition.Y;
+            if (_viewportCachedSeq == _drawFrameSeq && sx == _cachedScreenX && sy == _cachedScreenY)
+            {
+                left = _cachedVLeft;
+                top = _cachedVTop;
+                width = _cachedVWidth;
+                height = _cachedVHeight;
+                return _cachedViewportValid;
+            }
+
+            bool valid = ParticleBudgetPatch.TryGetViewport(out left, out top, out width, out height);
+            _cachedScreenX = sx;
+            _cachedScreenY = sy;
+            _cachedVLeft = left;
+            _cachedVTop = top;
+            _cachedVWidth = width;
+            _cachedVHeight = height;
+            _cachedViewportValid = valid;
+            _viewportCachedSeq = _drawFrameSeq;
+            return valid;
+        }
+
+        return ParticleBudgetPatch.TryGetViewport(out left, out top, out width, out height);
+    }
+
     internal static bool ShouldDrawProjectile(int index)
     {
         Projectile[]? projectiles = Main.projectile;
@@ -871,7 +934,7 @@ public static class ParallelAndLockPatch
             return false;
         }
 
-        if (!ParticleBudgetPatch.TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+        if (!TryGetCachedViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
         {
             return true;
         }
@@ -915,7 +978,7 @@ public static class ParallelAndLockPatch
             return false;
         }
 
-        if (!ParticleBudgetPatch.TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+        if (!TryGetCachedViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
         {
             return true;
         }
@@ -945,7 +1008,7 @@ public static class ParallelAndLockPatch
             return false;
         }
 
-        if (!ParticleBudgetPatch.TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+        if (!TryGetCachedViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
         {
             return true;
         }
@@ -967,7 +1030,7 @@ public static class ParallelAndLockPatch
         if ((!ReferenceEquals(self, Main.ParticleSystem_World_BehindPlayers) &&
              !ReferenceEquals(self, Main.ParticleSystem_World_OverPlayers)) ||
             Main.gameMenu ||
-            !ParticleBudgetPatch.TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+            !TryGetCachedViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
         {
             orig(self, spriteBatch);
             return;
@@ -1062,6 +1125,11 @@ public static class ParallelAndLockPatch
         _applyWallLight = null;
         _applyTileLight = null;
         _applyLiquidLight = null;
+        _hasGlobalWallModifyLight = true;
+        _inDrawFrame = false;
+        _drawFrameSeq = 0;
+        _viewportCachedSeq = 0;
+        _cachedViewportValid = false;
         InvalidateAllAssetCaches(keepEnabled: false);
     }
 
@@ -1123,10 +1191,13 @@ public static class ParallelAndLockPatch
             _applyTileLight = (ApplyTileLightDelegate)Delegate.CreateDelegate(typeof(ApplyTileLightDelegate), applyTile);
             _applyLiquidLight = (ApplyLiquidLightDelegate)Delegate.CreateDelegate(typeof(ApplyLiquidLightDelegate), applyLiquid);
 
+            FieldInfo? wallModifyLightField = typeof(WallLoader).GetField("HookModifyLight", BindingFlags.Static | BindingFlags.NonPublic);
+            _hasGlobalWallModifyLight = wallModifyLightField?.GetValue(null) is not Delegate[] wallHooks || wallHooks.Length > 0;
+
             // Low priority so NoxusBoss.TileDisablingSystem (priority 0) stays outermost and preserves FullbrightLightMap.
             var lowOrder = new DetourConfig("app.com.tmlpocket.perf.tilelightexport", priority: -500);
             created.Add(new Hook(exportTo, (TileLightExportHook)OnTileLightScannerExportTo, lowOrder));
-            Console.WriteLine("[MobilePerfParallelLock] TileLightScanner.ExportTo tuned fast path enabled.");
+            Console.WriteLine($"[MobilePerfParallelLock] TileLightScanner.ExportTo tuned fast path enabled (skipAirWall={!_hasGlobalWallModifyLight}).");
         }
         catch (Exception ex)
         {
@@ -1246,37 +1317,45 @@ public static class ParallelAndLockPatch
         int areaBottom = area.Bottom;
         int areaX = area.X;
         int areaY = area.Y;
+        bool hasGlobalWallLight = _hasGlobalWallModifyLight;
+
+        int jStart = areaTop < 1 ? 1 : areaTop;
+        int jEnd = areaBottom >= maxTilesYMinus1 ? maxTilesYMinus1 - 1 : areaBottom;
+        int colLen = areaBottom - areaTop + 1;
 
         for (int i = start; i < end; i++)
         {
             int colBase = (i - areaX) * height;
-            bool xInBounds = i >= 1 && i < maxTilesXMinus1;
+            if (i < 1 || i >= maxTilesXMinus1)
+            {
+                int zeroStart = colBase + (areaTop - areaY);
+                if (colLen > 0)
+                {
+                    Array.Clear(masks, zeroStart, colLen);
+                    Array.Clear(colors, zeroStart, colLen);
+                }
 
-            for (int j = areaTop; j <= areaBottom; j++)
+                continue;
+            }
+
+            for (int j = areaTop; j < jStart; j++)
             {
                 int idx = colBase + (j - areaY);
-                if (!xInBounds || j < 1 || j >= maxTilesYMinus1)
-                {
-                    masks[idx] = LightMaskMode.None;
-                    colors[idx] = Vector3.Zero;
-                    continue;
-                }
+                masks[idx] = LightMaskMode.None;
+                colors[idx] = Vector3.Zero;
+            }
 
+            for (int j = jStart; j <= jEnd; j++)
+            {
+                int idx = colBase + (j - areaY);
                 Tile tile = Main.tile[i, j];
-                if (tile == null ||
-                    Main.tile[i + 1, j] == null ||
-                    Main.tile[i - 1, j] == null ||
-                    Main.tile[i, j - 1] == null ||
-                    Main.tile[i, j + 1] == null)
-                {
-                    masks[idx] = LightMaskMode.None;
-                    colors[idx] = Vector3.Zero;
-                    continue;
-                }
+                bool hasTile = tile.HasTile;
+                ushort wallType = tile.WallType;
+                byte liquid = tile.LiquidAmount;
 
-                masks[idx] = getTileMask(scanner, tile);
+                masks[idx] = (hasTile || liquid > 128) ? getTileMask(scanner, tile) : LightMaskMode.None;
+
                 Vector3 outputColor = Vector3.Zero;
-                FastRandom localRandom = seedRandom.WithModifier(i, j);
                 if (j <= worldSurface)
                 {
                     applySurface(scanner, tile, i, j, ref outputColor);
@@ -1286,14 +1365,34 @@ public static class ParallelAndLockPatch
                     applyHell(scanner, tile, i, j, ref outputColor);
                 }
 
-                applyWall(scanner, tile, i, j, ref localRandom, ref outputColor);
-                if (tile.HasTile)
+                bool needWall = wallType != 0 || hasGlobalWallLight;
+                if (needWall || hasTile)
                 {
-                    applyTile(scanner, tile, i, j, ref localRandom, ref outputColor);
+                    FastRandom localRandom = seedRandom.WithModifier(i, j);
+                    if (needWall)
+                    {
+                        applyWall(scanner, tile, i, j, ref localRandom, ref outputColor);
+                    }
+
+                    if (hasTile)
+                    {
+                        applyTile(scanner, tile, i, j, ref localRandom, ref outputColor);
+                    }
                 }
 
-                applyLiquid(scanner, tile, ref outputColor);
+                if (liquid > 0)
+                {
+                    applyLiquid(scanner, tile, ref outputColor);
+                }
+
                 colors[idx] = outputColor;
+            }
+
+            for (int j = jEnd + 1; j <= areaBottom; j++)
+            {
+                int idx = colBase + (j - areaY);
+                masks[idx] = LightMaskMode.None;
+                colors[idx] = Vector3.Zero;
             }
         }
     }

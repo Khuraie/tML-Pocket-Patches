@@ -8,8 +8,11 @@ using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
+using Terraria.DataStructures;
 using Terraria.GameContent.Drawing;
 using Terraria.Graphics;
+using Terraria.ID;
+using Terraria.ModLoader;
 using CecilOpCodes = Mono.Cecil.Cil.OpCodes;
 using EmitOpCodes = System.Reflection.Emit.OpCodes;
 
@@ -82,6 +85,12 @@ public static class TileDrawBatchPatch
     private static Func<TileDrawing, Dictionary<Point, int>>? _getHatRackPositions;
     private static Func<TileDrawing, Dictionary<Point, int>>? _getDisplayDollPositions;
     private static Func<TileDrawing, int[]>? _getSpecialsCount;
+
+    private static bool[] _tilePreDrawMask = Array.Empty<bool>();
+    private static bool[] _tilePostDrawMask = Array.Empty<bool>();
+    private static bool[] _tileDrawEffectsMask = Array.Empty<bool>();
+    private static bool[] _wallPreDrawMask = Array.Empty<bool>();
+    private static bool[] _wallPostDrawMask = Array.Empty<bool>();
 
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
@@ -191,10 +200,12 @@ public static class TileDrawBatchPatch
                 }
             }
 
+            int loaderMasks = InstallLoaderDrawHookBitmasks(created, hookOrder);
+
             created.Add(new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfTileBatch] Active: deferBegin={(deferredTileBatch ? "on" : "off")}, " +
-                $"zeroAllocVb={vbHooks}/2, emptyPassGuards={tileDrawingHooks}/3.");
+                $"zeroAllocVb={vbHooks}/2, emptyPassGuards={tileDrawingHooks}/3, loaderBitmasks={loaderMasks}/5.");
             return created;
         }
         catch
@@ -268,6 +279,291 @@ public static class TileDrawBatchPatch
         int[]? counts = _getSpecialsCount?.Invoke(self);
         int index = solidLayer ? 14 : 13;
         return counts is null || (uint)index >= (uint)counts.Length || counts[index] > 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool HasTilePreDraw(int type)
+    {
+        bool[] mask = _tilePreDrawMask;
+        return (uint)type >= (uint)mask.Length || mask[type];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool HasTilePostDraw(int type)
+    {
+        bool[] mask = _tilePostDrawMask;
+        return (uint)type >= (uint)mask.Length || mask[type];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool HasTileDrawEffects(int type)
+    {
+        bool[] mask = _tileDrawEffectsMask;
+        return (uint)type >= (uint)mask.Length || mask[type];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool HasWallPreDraw(int type)
+    {
+        bool[] mask = _wallPreDrawMask;
+        return (uint)type >= (uint)mask.Length || mask[type];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool HasWallPostDraw(int type)
+    {
+        bool[] mask = _wallPostDrawMask;
+        return (uint)type >= (uint)mask.Length || mask[type];
+    }
+
+    private static int InstallLoaderDrawHookBitmasks(List<IDisposable> created, DetourConfig order)
+    {
+        int installed = 0;
+
+        if (TryInstallTileLoaderBitmask(
+                created,
+                order,
+                "TileLoader.PreDrawBitmask",
+                nameof(TileLoader.PreDraw),
+                new[] { typeof(int), typeof(int), typeof(int), typeof(SpriteBatch) },
+                "HookPreDraw",
+                nameof(ModTile.PreDraw),
+                new[] { typeof(int), typeof(int), typeof(SpriteBatch) },
+                nameof(HasTilePreDraw),
+                returnsTrueOnSkip: true,
+                ref _tilePreDrawMask))
+        {
+            installed++;
+        }
+
+        if (TryInstallTileLoaderBitmask(
+                created,
+                order,
+                "TileLoader.PostDrawBitmask",
+                nameof(TileLoader.PostDraw),
+                new[] { typeof(int), typeof(int), typeof(int), typeof(SpriteBatch) },
+                "HookPostDraw",
+                nameof(ModTile.PostDraw),
+                new[] { typeof(int), typeof(int), typeof(SpriteBatch) },
+                nameof(HasTilePostDraw),
+                returnsTrueOnSkip: false,
+                ref _tilePostDrawMask))
+        {
+            installed++;
+        }
+
+        if (TryInstallTileLoaderBitmask(
+                created,
+                order,
+                "TileLoader.DrawEffectsBitmask",
+                nameof(TileLoader.DrawEffects),
+                new[] { typeof(int), typeof(int), typeof(int), typeof(SpriteBatch), typeof(TileDrawInfo).MakeByRefType() },
+                "HookDrawEffects",
+                nameof(ModTile.DrawEffects),
+                new[] { typeof(int), typeof(int), typeof(SpriteBatch), typeof(TileDrawInfo).MakeByRefType() },
+                nameof(HasTileDrawEffects),
+                returnsTrueOnSkip: false,
+                ref _tileDrawEffectsMask))
+        {
+            installed++;
+        }
+
+        if (TryInstallWallLoaderBitmask(
+                created,
+                order,
+                "WallLoader.PreDrawBitmask",
+                nameof(WallLoader.PreDraw),
+                "HookPreDraw",
+                nameof(ModWall.PreDraw),
+                nameof(HasWallPreDraw),
+                returnsTrueOnSkip: true,
+                ref _wallPreDrawMask))
+        {
+            installed++;
+        }
+
+        if (TryInstallWallLoaderBitmask(
+                created,
+                order,
+                "WallLoader.PostDrawBitmask",
+                nameof(WallLoader.PostDraw),
+                "HookPostDraw",
+                nameof(ModWall.PostDraw),
+                nameof(HasWallPostDraw),
+                returnsTrueOnSkip: false,
+                ref _wallPostDrawMask))
+        {
+            installed++;
+        }
+
+        return installed;
+    }
+
+    private static bool TryInstallTileLoaderBitmask(
+        List<IDisposable> created,
+        DetourConfig order,
+        string patchName,
+        string loaderMethodName,
+        Type[] loaderArgs,
+        string globalHookFieldName,
+        string modTileMethodName,
+        Type[] modTileArgs,
+        string predicateName,
+        bool returnsTrueOnSkip,
+        ref bool[] maskField)
+    {
+        try
+        {
+            FieldInfo? hookField = typeof(TileLoader).GetField(globalHookFieldName, BindingFlags.Static | BindingFlags.NonPublic);
+            if (hookField?.GetValue(null) is not Delegate[] globalHooks || globalHooks.Length > 0)
+            {
+                return false;
+            }
+
+            int tileCount = TileLoader.TileCount;
+            if (tileCount <= 0)
+            {
+                return false;
+            }
+
+            var mask = new bool[tileCount];
+            for (int t = TileID.Count; t < tileCount; t++)
+            {
+                ModTile? modTile = TileLoader.GetTile(t);
+                if (modTile is null)
+                {
+                    continue;
+                }
+
+                MethodInfo? impl = modTile.GetType().GetMethod(modTileMethodName, AnyFlags, null, modTileArgs, null);
+                if (impl is not null && impl.DeclaringType != typeof(ModTile))
+                {
+                    mask[t] = true;
+                }
+            }
+
+            MethodInfo? target = typeof(TileLoader).GetMethod(loaderMethodName, AnyFlags, null, loaderArgs, null);
+            MethodInfo predicate = PerfPatchManager.Method(typeof(TileDrawBatchPatch), predicateName, typeof(int));
+
+            maskField = mask;
+            GuardedHookResult result = IlConflictGuard.TryInstallILHook(
+                patchName,
+                target,
+                il => TryEmitTypeMaskGuardAtEntry(il, predicate, returnsTrueOnSkip),
+                config: order);
+            if (result.Hook is null)
+            {
+                maskField = Array.Empty<bool>();
+                return false;
+            }
+
+            created.Add(result.Hook);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            maskField = Array.Empty<bool>();
+            Console.WriteLine($"[MobilePerfTileBatch] Skipped {patchName} ({ex.Message}).");
+            return false;
+        }
+    }
+
+    private static bool TryInstallWallLoaderBitmask(
+        List<IDisposable> created,
+        DetourConfig order,
+        string patchName,
+        string loaderMethodName,
+        string globalHookFieldName,
+        string modWallMethodName,
+        string predicateName,
+        bool returnsTrueOnSkip,
+        ref bool[] maskField)
+    {
+        try
+        {
+            FieldInfo? hookField = typeof(WallLoader).GetField(globalHookFieldName, BindingFlags.Static | BindingFlags.NonPublic);
+            if (hookField?.GetValue(null) is not Delegate[] globalHooks || globalHooks.Length > 0)
+            {
+                return false;
+            }
+
+            int wallCount = WallLoader.WallCount;
+            if (wallCount <= 0)
+            {
+                return false;
+            }
+
+            var mask = new bool[wallCount];
+            Type[] modWallArgs = new[] { typeof(int), typeof(int), typeof(SpriteBatch) };
+            for (int w = WallID.Count; w < wallCount; w++)
+            {
+                ModWall? modWall = WallLoader.GetWall(w);
+                if (modWall is null)
+                {
+                    continue;
+                }
+
+                MethodInfo? impl = modWall.GetType().GetMethod(modWallMethodName, AnyFlags, null, modWallArgs, null);
+                if (impl is not null && impl.DeclaringType != typeof(ModWall))
+                {
+                    mask[w] = true;
+                }
+            }
+
+            MethodInfo? target = typeof(WallLoader).GetMethod(
+                loaderMethodName,
+                AnyFlags,
+                null,
+                new[] { typeof(int), typeof(int), typeof(int), typeof(SpriteBatch) },
+                null);
+            MethodInfo predicate = PerfPatchManager.Method(typeof(TileDrawBatchPatch), predicateName, typeof(int));
+
+            maskField = mask;
+            GuardedHookResult result = IlConflictGuard.TryInstallILHook(
+                patchName,
+                target,
+                il => TryEmitTypeMaskGuardAtEntry(il, predicate, returnsTrueOnSkip),
+                config: order);
+            if (result.Hook is null)
+            {
+                maskField = Array.Empty<bool>();
+                return false;
+            }
+
+            created.Add(result.Hook);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            maskField = Array.Empty<bool>();
+            Console.WriteLine($"[MobilePerfTileBatch] Skipped {patchName} ({ex.Message}).");
+            return false;
+        }
+    }
+
+    private static bool TryEmitTypeMaskGuardAtEntry(ILContext il, MethodInfo predicate, bool returnsTrueOnSkip)
+    {
+        if (il.Instrs.Count == 0)
+        {
+            return false;
+        }
+
+        var cursor = new ILCursor(il);
+        ILLabel continueLabel = cursor.DefineLabel();
+        cursor.Index = 0;
+        cursor.MoveAfterLabels();
+        // Arg 2 is `int type` on TileLoader.{PreDraw,PostDraw,DrawEffects} and WallLoader.{PreDraw,PostDraw}.
+        cursor.Emit(CecilOpCodes.Ldarg_2);
+        cursor.Emit(CecilOpCodes.Call, il.Import(predicate));
+        cursor.Emit(CecilOpCodes.Brtrue_S, continueLabel);
+        if (returnsTrueOnSkip)
+        {
+            cursor.Emit(CecilOpCodes.Ldc_I4_1);
+        }
+
+        cursor.Emit(CecilOpCodes.Ret);
+        cursor.MarkLabel(continueLabel);
+        return true;
     }
 
     internal static bool TryApplyZeroAllocVertexBufferLookup(ILContext il)
@@ -581,6 +877,11 @@ public static class TileDrawBatchPatch
     private static void ResetState()
     {
         _pendingBegins = new ConditionalWeakTable<TileBatch, PendingBeginState>();
+        _tilePreDrawMask = Array.Empty<bool>();
+        _tilePostDrawMask = Array.Empty<bool>();
+        _tileDrawEffectsMask = Array.Empty<bool>();
+        _wallPreDrawMask = Array.Empty<bool>();
+        _wallPostDrawMask = Array.Empty<bool>();
     }
 
     private sealed class StateResetDisposable : IDisposable
