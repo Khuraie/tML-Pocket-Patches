@@ -233,6 +233,7 @@ public static class SpriteBatchFastPathPatch
 
                     TryHookVideoPlayerState(created, "GL_pushState", hookOrder);
                     TryHookVideoPlayerState(created, "GL_popState", hookOrder);
+                    AppContext.SetData("MobileLauncher.InvalidateSpriteBatchCache", (Action)InvalidateActiveEffectCache);
                 }
             }
             else
@@ -754,8 +755,20 @@ public static class SpriteBatchFastPathPatch
         }
     }
 
+    internal static void InvalidateActiveEffectCache()
+    {
+        ClearActiveEffectTracking();
+        if (_cachedPrimaryEntry is not null)
+        {
+            _cachedPrimaryEntry.HasMatrix = false;
+        }
+
+        _spriteEffectCaches = new ConditionalWeakTable<SpriteBatch, SpriteEffectCacheEntry>();
+    }
+
     internal static void ResetState()
     {
+        AppContext.SetData("MobileLauncher.InvalidateSpriteBatchCache", null);
         _mainTileBatchSpriteBatch = null;
         _hasExtraTileBatchSpriteBatches = false;
         _extraTileBatchSpriteBatches = new ConditionalWeakTable<SpriteBatch, object>();

@@ -36,6 +36,10 @@ internal static class TouchInputPatch
     private static Vector2 _lastPosition;
     private static bool _touchPressed;
     private static bool _touchInputActive;
+    private static bool _usingHardwareMouse;
+    private static bool _hasNativeMouse;
+    private static int _lastNativeMouseX, _lastNativeMouseY, _lastNativeScrollWheel;
+    [ThreadStatic] private static bool _samplingNativeMouse;
     private static long _activeTouchDevice;
     private static TouchLocation[] _touches = Array.Empty<TouchLocation>();
     private static TouchLocation[] _previousTouches = Array.Empty<TouchLocation>();
@@ -147,9 +151,27 @@ internal static class TouchInputPatch
 
     private static MouseState MouseGetStateHookImpl(MouseGetStateOrig orig)
     {
-        var state = default(MouseState);
+        var state = orig();
+        if (_samplingNativeMouse)
+        {
+            return state;
+        }
+
         MouseGetStatePostfix(ref state);
         return state;
+    }
+
+    private static MouseState ReadNativeMouseState()
+    {
+        _samplingNativeMouse = true;
+        try
+        {
+            return Mouse.GetState();
+        }
+        finally
+        {
+            _samplingNativeMouse = false;
+        }
     }
 
     private static void DrawCursorNoArgHook(Action orig)
@@ -302,6 +324,19 @@ internal static class TouchInputPatch
         {
             _mouseInputCalls++;
             if (_mouseInputCalls == 1) Patcher.Log("Terraria input hook running.");
+            var nativeMouse = ReadNativeMouseState();
+            bool hwAnyButton = nativeMouse.LeftButton == ButtonState.Pressed
+                || nativeMouse.RightButton == ButtonState.Pressed
+                || nativeMouse.MiddleButton == ButtonState.Pressed
+                || nativeMouse.XButton1 == ButtonState.Pressed
+                || nativeMouse.XButton2 == ButtonState.Pressed;
+            bool hwMoved = _hasNativeMouse && (nativeMouse.X != _lastNativeMouseX || nativeMouse.Y != _lastNativeMouseY);
+            bool hwScrolled = _hasNativeMouse && nativeMouse.ScrollWheelValue != _lastNativeScrollWheel;
+            _lastNativeMouseX = nativeMouse.X;
+            _lastNativeMouseY = nativeMouse.Y;
+            _lastNativeScrollWheel = nativeMouse.ScrollWheelValue;
+            _hasNativeMouse = true;
+
             var trackpad = AppContext.GetData("MobileLauncher.TrackpadInput") as Func<(Vector2 Position, bool Pressed)?>;
             var pointer = trackpad?.Invoke();
             if (pointer is { } sample)
@@ -310,15 +345,25 @@ internal static class TouchInputPatch
                 _lastPosition = sample.Position;
                 _touchPressed = sample.Pressed;
                 _touchInputActive = true;
+                _usingHardwareMouse = false;
             }
             else
             {
                 _touchInputActive = TryReadTouch(out _, out _);
+                if (_touchInputActive)
+                {
+                    _usingHardwareMouse = false;
+                }
+                else if (hwAnyButton || hwMoved || hwScrolled || _usingHardwareMouse)
+                {
+                    _usingHardwareMouse = true;
+                    _lastPosition = new Vector2(nativeMouse.X, nativeMouse.Y);
+                }
             }
             var position = _lastPosition;
             var pressed = _touchPressed;
             SDL2.SDL.SDL_ShowCursor(0);
-            ApplyTouchToPlayerInput(position, pressed, pointer.HasValue);
+            ApplyTouchToPlayerInput(position, pressed, pointer.HasValue, nativeMouse);
             if (pressed) _pressedSamples++; else _releasedSamples++;
             bool edge = pressed != _lastDiagnosticPressed;
             _lastDiagnosticPressed = pressed;
@@ -366,17 +411,21 @@ internal static class TouchInputPatch
 
     public static void MouseGetStatePostfix(ref MouseState __result)
     {
-        // Mod touch mode stays in control even on idle/error frames. SDL mouse
-        // input is available only after explicitly selecting SDL touch mode.
+        if (_usingHardwareMouse && !_touchInputActive)
+        {
+            return;
+        }
+
+        // Preserve hardware mouse right/middle/extra buttons and wheel while touch owns primary pointer.
         __result = new MouseState(
             (int)_lastPosition.X,
             (int)_lastPosition.Y,
-            0,
-            _touchPressed ? ButtonState.Pressed : ButtonState.Released,
-            ButtonState.Released,
-            ButtonState.Released,
-            ButtonState.Released,
-            ButtonState.Released
+            __result.ScrollWheelValue,
+            _touchPressed ? ButtonState.Pressed : __result.LeftButton,
+            __result.MiddleButton,
+            __result.RightButton,
+            __result.XButton1,
+            __result.XButton2
         );
     }
 
@@ -459,27 +508,35 @@ internal static class TouchInputPatch
         return true;
     }
 
-    private static void ApplyTouchToPlayerInput(Vector2 position, bool pressed, bool relative)
+    private static void ApplyTouchToPlayerInput(Vector2 position, bool pressed, bool relative, MouseState nativeMouse)
     {
         var scaledPosition = ScaleTouchPosition(position);
         var scaledX = (int)scaledPosition.X;
         var scaledY = (int)scaledPosition.Y;
         var oldMouse = PlayerInput.MouseInfo;
+        var leftButton = pressed || (_usingHardwareMouse && nativeMouse.LeftButton == ButtonState.Pressed)
+            ? ButtonState.Pressed : ButtonState.Released;
         var mouseState = new MouseState(
             scaledX,
             scaledY,
-            0,
-            pressed ? ButtonState.Pressed : ButtonState.Released,
-            ButtonState.Released,
-            ButtonState.Released,
-            ButtonState.Released,
-            ButtonState.Released
+            nativeMouse.ScrollWheelValue,
+            leftButton,
+            nativeMouse.MiddleButton,
+            nativeMouse.RightButton,
+            nativeMouse.XButton1,
+            nativeMouse.XButton2
         );
 
         PlayerInput.MouseInfoOld = oldMouse;
         PlayerInput.MouseInfo = mouseState;
 
-        var changed = scaledX != oldMouse.X || scaledY != oldMouse.Y || mouseState.LeftButton != oldMouse.LeftButton;
+        var changed = scaledX != oldMouse.X || scaledY != oldMouse.Y
+            || mouseState.LeftButton != oldMouse.LeftButton
+            || mouseState.RightButton != oldMouse.RightButton
+            || mouseState.MiddleButton != oldMouse.MiddleButton
+            || mouseState.XButton1 != oldMouse.XButton1
+            || mouseState.XButton2 != oldMouse.XButton2
+            || mouseState.ScrollWheelValue != oldMouse.ScrollWheelValue;
         if (changed || relative)
         {
             PlayerInput.MouseX = scaledX;
@@ -496,12 +553,21 @@ internal static class TouchInputPatch
         }
 
         PlayerInput.MouseKeys.Clear();
-        if (Main.instance != null && Main.instance.IsActive && pressed)
+        bool anyPressed = leftButton == ButtonState.Pressed
+            || mouseState.RightButton == ButtonState.Pressed
+            || mouseState.MiddleButton == ButtonState.Pressed
+            || mouseState.XButton1 == ButtonState.Pressed
+            || mouseState.XButton2 == ButtonState.Pressed;
+        if (Main.instance != null && Main.instance.IsActive)
         {
-            PlayerInput.MouseKeys.Add("Mouse1");
+            if (leftButton == ButtonState.Pressed) PlayerInput.MouseKeys.Add("Mouse1");
+            if (mouseState.RightButton == ButtonState.Pressed) PlayerInput.MouseKeys.Add("Mouse2");
+            if (mouseState.MiddleButton == ButtonState.Pressed) PlayerInput.MouseKeys.Add("Mouse3");
+            if (mouseState.XButton1 == ButtonState.Pressed) PlayerInput.MouseKeys.Add("Mouse4");
+            if (mouseState.XButton2 == ButtonState.Pressed) PlayerInput.MouseKeys.Add("Mouse5");
         }
 
-        if (pressed || changed)
+        if (anyPressed || changed)
         {
             PlayerInput.CurrentInputMode = InputMode.Mouse;
         }
@@ -522,6 +588,7 @@ internal static class TouchInputPatch
         _lastPosition = default;
         _touchPressed = false;
         _touchInputActive = false;
+        _usingHardwareMouse = false;
     }
 
     private static void ReportPolling(long device, int fingers)
