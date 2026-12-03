@@ -48,7 +48,8 @@ namespace MobileLauncher.Patches.Performance;
 /// </summary>
 public static class ParallelAndLockPatch
 {
-    internal const int MinItemsPerWorker = 256;
+    // Keep per-frame lighting/metaball/particle loops inline on the prime core to avoid LITTLE-core barrier stalls.
+    internal const int MinItemsPerWorker = 4096;
     internal const int MaxBigLittleWorkers = 3;
     internal const int DefaultVanillaProjFluff = 480;
     internal const int OffscreenVisualDrawMargin = 400;
@@ -549,7 +550,7 @@ public static class ParallelAndLockPatch
             created.Add(new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfParallelLock] Active: parallelTune={(needParallel ? "on" : "off")} " +
-                $"(maxWorkers={ComputeTunedWorkerCount(1024, Environment.ProcessorCount, false)}, minItems={MinItemsPerWorker}), " +
+                $"(maxWorkers={ComputeTunedWorkerCount(MinItemsPerWorker * MaxBigLittleWorkers, Environment.ProcessorCount, false)}, minItems={MinItemsPerWorker}), " +
                 $"assetCache={(needAssetCache ? "on" : "off")}, " +
                 $"visualDrawCull={(needVisualCull ? $"on(hooks={visualHooks},margin={OffscreenVisualDrawMargin}px)" : "off")}.");
             return created;

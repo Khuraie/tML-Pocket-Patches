@@ -934,7 +934,8 @@ internal static partial class EngineFastPathPatch
         double rate = orig();
         if (rate > 0.0 && Main.netMode == 0 && !Main.gameMenu && Main.CurrentFrameFlags.AnyActiveBossNPC)
         {
-            return rate * 0.25;
+            // Pause background tile/biome spread during active boss fights; resumes immediately after.
+            return 0.0;
         }
 
         return rate;

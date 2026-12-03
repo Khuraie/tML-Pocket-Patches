@@ -19,7 +19,8 @@ namespace MobileLauncher.Patches.Performance;
 /// </summary>
 public static class AdpfPatch
 {
-    private const int ReportCadenceFrames = 4;
+    private const int ReportCadenceFrames = 8;
+    private const int MinSpikeReportGapFrames = 4;
     private const long SpikeThresholdNanos = 14_000_000L;
     private const string ThermalPressureKey = "MobileLauncher.ThermalPressure";
 
@@ -146,12 +147,13 @@ public static class AdpfPatch
         long smoothedNanos = UpdateSmoothedWorkNanos(_smoothedWorkNanos, actualNanos);
         _smoothedWorkNanos = smoothedNanos;
 
-        // Report every 4th frame (smoothed EMA), or immediately on a sustained spike (>=85% of budget, capped at 14 ms),
-        // avoiding unnecessary big-core thermal boost from isolated single-frame hiccups.
+        // Report every 8th frame (smoothed EMA), or early after at least 4 frames on a sustained spike
+        // (>=85% of budget, capped at 14 ms), capping synchronous Binder IPC frequency during heavy fights.
         int targetFps = FrameRate.Patcher.ActiveTargetFps;
         long targetNanos = (1_000_000_000L + targetFps / 2) / targetFps;
         long spikeThresholdNanos = Math.Min(SpikeThresholdNanos, targetNanos * 85 / 100);
-        if (++_framesSinceReport < ReportCadenceFrames && smoothedNanos < spikeThresholdNanos)
+        int frames = ++_framesSinceReport;
+        if (frames < MinSpikeReportGapFrames || (frames < ReportCadenceFrames && smoothedNanos < spikeThresholdNanos))
         {
             return;
         }
