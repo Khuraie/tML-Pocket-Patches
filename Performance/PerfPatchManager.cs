@@ -252,14 +252,22 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
-        foreach (IDisposable hook in TileDrawBatchPatch.Install(config))
+        // SDL_GPU render passes may restart between batches. TileBatch's empty flush
+        // binds the buffers and effect used by the following raw world draw.
+        if (string.Equals(Environment.GetEnvironmentVariable("FNA3D_FORCE_DRIVER"), "Vulkan", StringComparison.OrdinalIgnoreCase))
         {
-            RegisterModHook(hook);
+            Console.WriteLine("[MobilePerfSuite] Vulkan uses native TileBatch and SpriteBatch state setup.");
         }
-
-        foreach (IDisposable hook in SpriteBatchFastPathPatch.Install(config))
+        else
         {
-            RegisterModHook(hook);
+            foreach (IDisposable hook in TileDrawBatchPatch.Install(config))
+            {
+                RegisterModHook(hook);
+            }
+            foreach (IDisposable hook in SpriteBatchFastPathPatch.Install(config))
+            {
+                RegisterModHook(hook);
+            }
         }
 
         foreach (IDisposable hook in ParallelAndLockPatch.Install(config))

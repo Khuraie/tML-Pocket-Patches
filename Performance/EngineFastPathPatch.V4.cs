@@ -77,8 +77,6 @@ internal static partial class EngineFastPathPatch
     private delegate void LiquidDrawNormalHook(LiquidDrawNormalOrig orig, LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, int waterStyle, float globalAlpha, bool isBackgroundDraw);
     private delegate void LiquidDrawShimmerOrig(LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, bool isBackgroundDraw);
     private delegate void LiquidDrawShimmerHook(LiquidDrawShimmerOrig orig, LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, bool isBackgroundDraw);
-    private delegate void LiquidSetWaveMaskOrig(LiquidRenderer self, ref Texture2D texture);
-    private delegate void LiquidSetWaveMaskHook(LiquidSetWaveMaskOrig orig, LiquidRenderer self, ref Texture2D texture);
 
     private readonly struct MapHeadCacheKey : IEquatable<MapHeadCacheKey>
     {
@@ -212,8 +210,6 @@ internal static partial class EngineFastPathPatch
     private static bool _sceneValid;
 
     // V6.3: LiquidRenderer dry-viewport skip
-    private static Action<LiquidRenderer, Rectangle>? _liquidSetDrawArea;
-    private static Func<LiquidRenderer, Rectangle>? _liquidGetDrawArea;
     private static Func<LiquidRenderer, Delegate?>? _liquidGetWaveFilters;
     private static bool _liquidScanInitialized;
     private static bool _liquidViewportHasAny = true;
@@ -960,23 +956,13 @@ internal static partial class EngineFastPathPatch
             null,
             new[] { typeof(SpriteBatch), typeof(Vector2), typeof(bool) },
             null);
-        MethodInfo? setWaveMask = lrType.GetMethod(
-            nameof(LiquidRenderer.SetWaveMaskData),
-            AnyMember,
-            null,
-            new[] { typeof(Texture2D).MakeByRefType() },
-            null);
-        FieldInfo? drawAreaField = lrType.GetField("_drawArea", AnyMember);
         FieldInfo? waveFiltersField = lrType.GetField("WaveFilters", AnyMember);
 
-        if (internalPrepare is null || drawNormal is null || drawShimmer is null || setWaveMask is null ||
-            drawAreaField is null || drawAreaField.FieldType != typeof(Rectangle))
+        if (internalPrepare is null || drawNormal is null || drawShimmer is null)
         {
             throw new InvalidOperationException("LiquidRenderer dry-skip targets not found");
         }
 
-        _liquidSetDrawArea = EmitFieldSetter<LiquidRenderer, Rectangle>(drawAreaField);
-        _liquidGetDrawArea = EmitFieldGetter<LiquidRenderer, Rectangle>(drawAreaField);
         _liquidGetWaveFilters = waveFiltersField is not null ? EmitFieldGetter<LiquidRenderer, Delegate?>(waveFiltersField) : null;
         _liquidScanInitialized = false;
         _liquidViewportHasAny = true;
@@ -986,7 +972,6 @@ internal static partial class EngineFastPathPatch
         group.Add(new Hook(internalPrepare, (LiquidPrepareHook)OnLiquidInternalPrepareDraw, order));
         group.Add(new Hook(drawNormal, (LiquidDrawNormalHook)OnLiquidDrawNormal, order));
         group.Add(new Hook(drawShimmer, (LiquidDrawShimmerHook)OnLiquidDrawShimmer, order));
-        group.Add(new Hook(setWaveMask, (LiquidSetWaveMaskHook)OnLiquidSetWaveMaskData, order));
     }
 
     private static void OnLiquidInternalPrepareDraw(LiquidPrepareOrig orig, LiquidRenderer self, Rectangle drawArea)
@@ -1013,16 +998,15 @@ internal static partial class EngineFastPathPatch
             return;
         }
 
-        if (_liquidWasActive)
+        if (_liquidWasActive || self.GetCachedDrawArea() != drawArea)
         {
-            // Run one vanilla pass on wet->dry transition to zero _cache/_drawCache/_waveMask/LiquidEdgeRenderer.
+            // Prepare the draw area and its backing arrays together on transitions and camera changes.
             _liquidWasActive = false;
             _liquidDryFastActive = false;
             orig(self, drawArea);
             return;
         }
 
-        _liquidSetDrawArea?.Invoke(self, drawArea);
         _liquidDryFastActive = true;
     }
 
@@ -1079,24 +1063,8 @@ internal static partial class EngineFastPathPatch
         orig(self, spriteBatch, drawOffset, isBackgroundDraw);
     }
 
-    private static void OnLiquidSetWaveMaskData(LiquidSetWaveMaskOrig orig, LiquidRenderer self, ref Texture2D texture)
-    {
-        if (_liquidDryFastActive && texture is not null && !texture.IsDisposed && _liquidGetDrawArea is not null)
-        {
-            Rectangle area = _liquidGetDrawArea(self);
-            if (texture.Width >= area.Height && texture.Height >= area.Width)
-            {
-                return;
-            }
-        }
-
-        orig(self, ref texture);
-    }
-
     private static void ResetLiquidDryState()
     {
-        _liquidSetDrawArea = null;
-        _liquidGetDrawArea = null;
         _liquidGetWaveFilters = null;
         _liquidScanInitialized = false;
         _liquidViewportHasAny = true;

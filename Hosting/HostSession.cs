@@ -23,7 +23,8 @@ internal static class HostSession
     private delegate void SectionOrig(int playerIndex, Vector2 position, int fluff);
     private delegate void SectionHook(SectionOrig orig, int playerIndex, Vector2 position, int fluff);
     private static readonly List<IDisposable> hooks = new();
-    private static readonly Guid SupportedAssembly = new("7b8a9f2a-b51f-4957-bcbc-cf6609b474c8");
+    private static readonly Guid SeptemberAssembly = new("7b8a9f2a-b51f-4957-bcbc-cf6609b474c8");
+    private static readonly Guid OctoberAssembly = new("8805824b-0d0b-4ae4-a8c3-1512ad3fe91c");
     private static readonly FieldInfo NetworkMods = typeof(ModNet).GetField("netMods", BindingFlags.NonPublic | BindingFlags.Static);
     private static readonly FieldInfo ModNetworkID = typeof(Mod).GetField("netID", BindingFlags.NonPublic | BindingFlags.Instance);
     private static Action<RemoteClient, string> terminate;
@@ -59,12 +60,13 @@ internal static class HostSession
             return;
         try
         {
-            if (typeof(Main).Module.ModuleVersionId != SupportedAssembly)
-                throw new NotSupportedException("此 tModLoader 版本未经适配。需要 Terraria 1.4.4.9 / tModLoader 2026.09.3.1。");
+            Guid assemblyId = typeof(Main).Module.ModuleVersionId;
+            if (assemblyId != SeptemberAssembly && assemblyId != OctoberAssembly)
+                throw new NotSupportedException("此 tModLoader 版本未经适配。需要 Terraria 1.4.4.9 / tModLoader 2026.09.3.1 或 2026.10.3.1。");
             terminate = (Action<RemoteClient, string>)Method(typeof(RemoteClient), "SetPendingTermination", typeof(string))
                 .CreateDelegate(typeof(Action<RemoteClient, string>));
             HostVisualPatches.Install(AddILHook);
-            HostPlayerPatches.Install(AddILHook);
+            HostPlayerPatches.Install(AddILHook, assemblyId == OctoberAssembly);
             HostNetworkPatches.Install(AddILHook);
             HostChatPatches.Install(AddHook);
             HostNetModulePatches.Install(AddHook, AddILHook);

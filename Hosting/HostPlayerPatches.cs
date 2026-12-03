@@ -16,8 +16,27 @@ namespace MobileLauncher.Patches.Hosting;
 // serializers continue observing the real server role and the shared world.
 internal static class HostPlayerPatches
 {
-    internal static void Install(Action<MethodInfo, ILContext.Manipulator> install)
+    internal static void Install(Action<MethodInfo, ILContext.Manipulator> install, bool october)
     {
+        // October moved two tile-placement implementations into new overloads
+        // and changed the IL layout of three other local-player paths.
+        if (october)
+        {
+            Patch(install, typeof(Player), "DoBootsEffect_PlaceFlowersOnTile", 881, (0x0151, 1), (0x0279, 1), (0x02e8, 1), (0x035c, 1));
+            Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt", 569, (0x013b, 1));
+            Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt_KillGrassForSolids", 274, (0x00d0, 1));
+            Patch(install, typeof(Player), "PlaceThing_Tiles_BlockPlacementForAssortedThings", 5321, (0x03c9, 1), (0x04a5, 1), (0x057e, 1), (0x0fcc, 1), (0x138b, 1), (0x1482, 1));
+            Patch(install, typeof(Player), "ItemCheck_CutTiles", 604, (0x01c9, 1), (0x01ef, 1), (0x021e, 1));
+        }
+        else
+        {
+            Patch(install, typeof(Player), "DoBootsEffect_PlaceFlowersOnTile", 872, (0x0148, 1), (0x0270, 1), (0x02df, 1), (0x0353, 1));
+            Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt", 568, (0x013b, 1));
+            Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt_KillGrassForSolids", 363, (0x0129, 1));
+            Patch(install, typeof(Player), "PlaceThing_Tiles_BlockPlacementForAssortedThings", 5617, (0x04f1, 1), (0x05cd, 1), (0x06a6, 1), (0x10f4, 1), (0x14b3, 1), (0x15aa, 1));
+            Patch(install, typeof(Player), "ItemCheck_CutTiles", 591, (0x01bc, 1), (0x01e2, 1), (0x0211, 1));
+        }
+
         // Local input/visual gates and client-originated state broadcasts.
         Patch(install, typeof(Player), "TrySyncingInput", 216, (0x0000, 1));
         Patch(install, typeof(Player), "Update", 34378, (0x0010, 0), (0x286d, 1), (0x2a77, 1), (0x2c2d, 1), (0x2d7b, 1), (0x858c, 0));
@@ -41,7 +60,6 @@ internal static class HostPlayerPatches
         Patch(install, typeof(Player), "DoEyebrellaRainEffect", 218, (0x0000, 0));
         Patch(install, typeof(Player), "UpdateHairDyeDust", 872, (0x0000, 0));
         Patch(install, typeof(Player), "WingFrame", 6156, (0x0be5, 0));
-        Patch(install, typeof(Player), "DoBootsEffect_PlaceFlowersOnTile", 872, (0x0148, 1), (0x0270, 1), (0x02df, 1), (0x0353, 1));
         Patch(install, typeof(Player), "MowGrassTile", 193, (0x00a5, 1));
         Patch(install, typeof(Player), "CheckCrackedBrickBreak", 948, (0x0372, 1));
         Patch(install, typeof(Player), "CheckIceBreak", 275, (0x00c2, 1));
@@ -50,15 +68,12 @@ internal static class HostPlayerPatches
         Patch(install, typeof(Player), "TileInteractionsUse", 10612, (0x0c6c, 1), (0x0ee8, 1), (0x15cc, 0), (0x19e5, 1), (0x1aaf, 1), (0x26cd, 1), (0x27a4, 1));
         Patch(install, typeof(Player), "PlaceThing_Walls", 968, (0x0368, 1));
         Patch(install, typeof(Player), "PlaceThing_Walls_FillEmptySpace", 418, (0x015e, 1));
-        Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt", 568, (0x013b, 1));
         Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt_UnslopeForSolids", 351, (0x00bf, 1), (0x013e, 1));
-        Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt_KillGrassForSolids", 363, (0x0129, 1));
         Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt_SpinSmartPlatform", 1981, (0x0295, 1), (0x038c, 1), (0x0422, 1), (0x0590, 1), (0x06fb, 1), (0x0796, 1));
         Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt_SpinBedsAndBaths", 71, (0x002c, 1));
         Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt_SpinChairs", 134, (0x0067, 1));
         Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt_SpinTraps", 95, (0x0045, 1));
         Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt_AdjustPlants", 149, (0x007b, 1));
-        Patch(install, typeof(Player), "PlaceThing_Tiles_BlockPlacementForAssortedThings", 5617, (0x04f1, 1), (0x05cd, 1), (0x06a6, 1), (0x10f4, 1), (0x14b3, 1), (0x15aa, 1));
         Patch(install, typeof(Player), "PlaceThing_LockChest", 685, (0x0286, 1));
         Patch(install, typeof(Player), "PlaceThing_PaintScrapper_LongMoss", 374, (0x00ab, 1));
         Patch(install, typeof(Player), "DropItemFromExtractinator", 129, (0x005b, 1));
@@ -70,7 +85,6 @@ internal static class HostPlayerPatches
         Patch(install, typeof(Player), "ItemCheck_UseCombatBook", 268, (0x003a, 0), (0x00c0, 0));
         Patch(install, typeof(Player), "ItemCheck_UsePeddlersSatchel", 134, (0x003a, 0));
         Patch(install, typeof(Player), "ItemCheck_UseTorchGodsFavor", 210, (0x005d, 0));
-        Patch(install, typeof(Player), "ItemCheck_CutTiles", 591, (0x01bc, 1), (0x01e2, 1), (0x0211, 1));
         Patch(install, typeof(Player), "ItemCheck_UseMiningTools_ActuallyUseMiningTool", 1189, (0x0178, 1), (0x01a5, 1), (0x03cc, 1), (0x0414, 1));
         Patch(install, typeof(Player), "TryReplantingTree", 165, (0x006e, 1));
         Patch(install, typeof(Player), "PickWall", 149, (0x003e, 1), (0x0067, 1));

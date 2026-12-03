@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.ModLoader;
@@ -39,7 +40,7 @@ public static class Patcher
 
     private static void LoadContent(LoadOrig orig, CancellationToken token)
     {
-        HostSession.Unload();
+        OnGameThread(HostSession.Unload);
         if (Main.dedServ || ModLoader.Mods.Any(mod => mod.Name == "MobileServer"))
         {
             Log(Main.dedServ ? "Dedicated server: integrated host skipped." : "MobileServer mod is loaded; patch yields to the mod.");
@@ -49,20 +50,38 @@ public static class Patcher
 
         try
         {
-            HostSession.Load();
+            OnGameThread(HostSession.Load);
             orig(token);
         }
         catch
         {
-            HostSession.Unload();
+            OnGameThread(HostSession.Unload);
             throw;
         }
     }
 
     private static bool UnloadMods(UnloadOrig orig)
     {
-        HostSession.Unload();
+        OnGameThread(HostSession.Unload);
         return orig();
+    }
+
+    // ModContent.Load runs on a worker while the game loop still calls the methods we patch.
+    private static void OnGameThread(Action action)
+    {
+        if (Main.dedServ || Program.IsMainThread || Main.instance == null)
+        {
+            action();
+            return;
+        }
+
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Main.QueueMainThreadAction(() =>
+        {
+            try { action(); completed.SetResult(); }
+            catch (Exception error) { completed.SetException(error); }
+        });
+        completed.Task.GetAwaiter().GetResult();
     }
 
     // Used for rollback and by the real-runtime harness to verify hook ownership.
