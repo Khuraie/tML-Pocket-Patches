@@ -423,7 +423,26 @@ internal static class AsyncAudioDecodePatch
             // Cold start fallback while the background thread decodes its first chunk.
             lock (state.DecodeLock)
             {
+                bool tookFromRing = false;
                 if (!state.Disposed)
+                {
+                    lock (state.RingLock)
+                    {
+                        if (state.Count > 0)
+                        {
+                            Buffer.BlockCopy(state.Ring[state.ReadIdx], 0, state.SubmitScratch, 0, ChunkSize);
+                            state.ReadIdx = (state.ReadIdx + 1) % RingCapacity;
+                            state.Count--;
+                            tookFromRing = true;
+                        }
+                    }
+                }
+
+                if (tookFromRing)
+                {
+                    sei.SubmitBuffer(state.SubmitScratch);
+                }
+                else if (!state.Disposed)
                 {
                     orig(self);
                 }

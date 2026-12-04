@@ -163,6 +163,17 @@ public static class HotLoopPoolingPatch
                     ilOptimizations++;
                 }
 
+                GuardedHookResult renderBlackDepthResult = IlConflictGuard.TryInstallILHook(
+                    "HotLoopPooling.RenderBlackDepthState",
+                    PerfPatchManager.Method(typeof(Main), "RenderBlack"),
+                    TryApplyRenderWallsDepthStateCache,
+                    config: hookOrder);
+                if (renderBlackDepthResult.Hook is not null)
+                {
+                    created.Add(renderBlackDepthResult.Hook);
+                    ilOptimizations++;
+                }
+
                 created.Add(new Hook(
                     PerfPatchManager.Method(typeof(Main), "DrawFPS"),
                     (DrawFpsHook)OnDrawFPS,
@@ -541,8 +552,16 @@ public static class HotLoopPoolingPatch
         work.HoneyDecay = Vector128.Create(honey.X, honey.Y, honey.Z, 0f);
         work.Random = _getLightRandom(self);
 
-        ParallelAndLockPatch.For(0, width, BlurColumnsAction, work);
-        ParallelAndLockPatch.For(0, height, BlurRowsAction, work);
+        try
+        {
+            ParallelAndLockPatch.For(0, width, BlurColumnsAction, work);
+            ParallelAndLockPatch.For(0, height, BlurRowsAction, work);
+        }
+        finally
+        {
+            work.Colors = Array.Empty<Vector3>();
+            work.Mask = Array.Empty<LightMaskMode>();
+        }
     }
 
     private static bool TryInstallUiTextureAvailableCache(List<IDisposable> created, DetourConfig hookOrder)
@@ -779,6 +798,8 @@ public static class HotLoopPoolingPatch
         _lastGfxQualityPercent = int.MinValue;
         _lastDebugWords = null;
         _cachedFpsText = string.Empty;
+        SharedBlurWork.Colors = Array.Empty<Vector3>();
+        SharedBlurWork.Mask = Array.Empty<LightMaskMode>();
     }
 
     private sealed class StateResetDisposable : IDisposable

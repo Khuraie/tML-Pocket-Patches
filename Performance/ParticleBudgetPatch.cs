@@ -291,6 +291,11 @@ public static class ParticleBudgetPatch
 
                 _lastAppliedDustCap = target;
             }
+            else if (_savedVanillaMaxDustToDraw > 0 && Main.maxDustToDraw == _lastAppliedDustCap)
+            {
+                Main.maxDustToDraw = _savedVanillaMaxDustToDraw;
+                _lastAppliedDustCap = 0;
+            }
 
             if (_thermalAutoStepDown && pressure != _lastLoggedThermalPressure)
             {

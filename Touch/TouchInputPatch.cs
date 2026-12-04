@@ -1,6 +1,7 @@
 using System;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
 using MobileLauncher.Bootstrap.Compatibility;
@@ -92,6 +93,7 @@ internal static class TouchInputPatch
                 hooks.Add(CreateCursorVisibilityHook(method));
             }
         }
+        AppContext.SetData("MobileLauncher.HardwareMouseActive", (Func<bool>)(() => _usingHardwareMouse));
         Patcher.Log($"Adapter applied; native contacts -> FNA -> MobileJoystick; capacity={_touches.Length}.");
     }
 
@@ -282,7 +284,11 @@ internal static class TouchInputPatch
         {
             var pointer = SDL2.SDL.SDL_GetTouchFinger(device, i);
             if (pointer == IntPtr.Zero) continue;
-            var finger = Marshal.PtrToStructure<SDL2.SDL.SDL_Finger>(pointer);
+            SDL2.SDL.SDL_Finger finger;
+            unsafe
+            {
+                finger = Unsafe.ReadUnaligned<SDL2.SDL.SDL_Finger>((void*)pointer);
+            }
             int id = (int)finger.id;
             var position = new Vector2(
                 (float)Math.Round(finger.x * TouchPanel.DisplayWidth),

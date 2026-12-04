@@ -111,6 +111,10 @@ internal sealed class HostTransport : IDisposable
             {
                 Close();
             }
+            finally
+            {
+                cancellation.Dispose();
+            }
         }
 
         public bool IsConnected()
@@ -126,23 +130,31 @@ internal sealed class HostTransport : IDisposable
             if (Interlocked.Exchange(ref closed, 1) != 0)
                 return;
             sends.Writer.TryComplete();
-            cancellation.Cancel();
+            try { cancellation.Cancel(); }
+            catch (ObjectDisposedException) { }
             client.Dispose();
         }
 
         public void AsyncSend(byte[] data, int offset, int size, SocketSendCallback callback, object state = null)
         {
             if (!IsConnected())
+            {
+                complete(callback, state);
                 return;
+            }
             // Copy: NetMessage immediately reuses its serializer buffer.
             if (Interlocked.Add(ref queuedBytes, size) > 16 * 1024 * 1024)
             {
                 Close();
+                complete(callback, state);
                 return;
             }
             byte[] copy = data.AsSpan(offset, size).ToArray();
-            if (sends.Writer.TryWrite(copy))
-                complete(callback, state); // Defer recycling until every broadcast peer has copied the packet.
+            if (!sends.Writer.TryWrite(copy))
+            {
+                Interlocked.Add(ref queuedBytes, -size);
+            }
+            complete(callback, state); // Defer recycling until every broadcast peer has copied the packet.
         }
 
         public bool IsDataAvailable() => IsConnected() && client.Available > 0;

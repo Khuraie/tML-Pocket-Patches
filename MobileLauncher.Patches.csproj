@@ -5,6 +5,7 @@
     <LauncherRoot Condition="'$(LauncherRoot)' == ''">$(MSBuildThisFileDirectory)..\..</LauncherRoot>
     <MonoMod_ReallySkipCheckTargetRuntime>true</MonoMod_ReallySkipCheckTargetRuntime>
     <Nullable>annotations</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="$(LauncherRoot)/managed/MobileLauncher.Bootstrap/MobileLauncher.Bootstrap.csproj" />
