@@ -24,6 +24,7 @@ internal static class FullscreenPresentPatch
     private static PresentSizes? _lastPresentSizes;
     private static int _presentLogCount;
     private static bool? _isAndroidVideoDriver;
+    private static bool? _isIosVideoDriver;
     private static SurfaceBackend _surfaceBackend;
     private static GraphicsDevice? _lastDevice;
     private static IntPtr _lastWindow;
@@ -41,6 +42,7 @@ internal static class FullscreenPresentPatch
         _lastPresentSizes = null;
         _presentLogCount = 0;
         _isAndroidVideoDriver = null;
+        _isIosVideoDriver = null;
         _surfaceBackend = SurfaceBackend.Unknown;
         _lastDevice = null;
         _lastWindow = IntPtr.Zero;
@@ -68,6 +70,25 @@ internal static class FullscreenPresentPatch
         bool isAndroid = string.Equals(driver, "Android", StringComparison.Ordinal);
         _isAndroidVideoDriver = isAndroid;
         return isAndroid;
+    }
+
+    private static bool IsIosVideoDriver()
+    {
+        if (_isIosVideoDriver is bool cached)
+        {
+            return cached;
+        }
+
+        string? driver = SDL2.SDL.SDL_GetCurrentVideoDriver();
+        if (string.IsNullOrEmpty(driver))
+        {
+            return OperatingSystem.IsIOS() ||
+                string.Equals(Environment.GetEnvironmentVariable("TML_IOS"), "1", StringComparison.Ordinal);
+        }
+
+        bool isIos = string.Equals(driver, "uikit", StringComparison.OrdinalIgnoreCase);
+        _isIosVideoDriver = isIos;
+        return isIos;
     }
 
     internal static bool SynchronizeDrawableSize(IntPtr window, int width, int height)
@@ -147,6 +168,27 @@ internal static class FullscreenPresentPatch
             return false;
         }
 
+        // iOS uses SDL_GPU Metal (never EGL) and manages Retina drawable size natively in points.
+        if (IsIosVideoDriver())
+        {
+            isEgl = false;
+            polledFreshDisplaySize = true;
+            if (bridge.TryGetDisplaySize(out width, out height) && width > 0 && height > 0)
+            {
+                _cachedDisplayWidth = width;
+                _cachedDisplayHeight = height;
+                if (allowLockSdlGpu && _surfaceBackend == SurfaceBackend.Unknown)
+                {
+                    _surfaceBackend = SurfaceBackend.SdlGpu;
+                    _nextDisplayPollTickMs = nowTickMs + DisplaySizePollIntervalMs;
+                }
+
+                return true;
+            }
+
+            return false;
+        }
+
         if (probeEgl(out width, out height))
         {
             _surfaceBackend = SurfaceBackend.Egl;
@@ -217,7 +259,9 @@ internal static class FullscreenPresentPatch
         presented = false;
         try
         {
-            if (!IsAndroidVideoDriver())
+            bool isAndroid = IsAndroidVideoDriver();
+            bool isIos = !isAndroid && IsIosVideoDriver();
+            if (!isAndroid && !isIos)
             {
                 return true;
             }
@@ -244,12 +288,12 @@ internal static class FullscreenPresentPatch
                 return true;
             }
 
-            bool skipDrawableSync = !isEgl &&
+            bool skipDrawableSync = isIos || (!isEgl &&
                 !polledFreshDisplaySize &&
                 window != IntPtr.Zero &&
                 window == _lastSyncedWindow &&
                 width == _lastSyncedWidth &&
-                height == _lastSyncedHeight;
+                height == _lastSyncedHeight);
 
             if (!skipDrawableSync && SynchronizeDrawableSize(window, width, height))
             {

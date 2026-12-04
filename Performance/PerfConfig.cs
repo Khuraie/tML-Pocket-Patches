@@ -92,7 +92,9 @@ public sealed class PerfConfig
         }
 
         if (OperatingSystem.IsAndroid() ||
-            string.Equals(Environment.GetEnvironmentVariable("TML_ANDROID"), "1", StringComparison.Ordinal))
+            OperatingSystem.IsIOS() ||
+            string.Equals(Environment.GetEnvironmentVariable("TML_ANDROID"), "1", StringComparison.Ordinal) ||
+            string.Equals(Environment.GetEnvironmentVariable("TML_IOS"), "1", StringComparison.Ordinal))
         {
             string? xdgConfig = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
             if (!string.IsNullOrWhiteSpace(xdgConfig))

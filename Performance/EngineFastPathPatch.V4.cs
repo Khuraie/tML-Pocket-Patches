@@ -707,7 +707,9 @@ internal static partial class EngineFastPathPatch
     private static void InstallChromaDisable(List<IDisposable> group, DetourConfig order)
     {
         if (!OperatingSystem.IsAndroid() &&
-            !string.Equals(Environment.GetEnvironmentVariable("TML_ANDROID"), "1", StringComparison.Ordinal))
+            !OperatingSystem.IsIOS() &&
+            !string.Equals(Environment.GetEnvironmentVariable("TML_ANDROID"), "1", StringComparison.Ordinal) &&
+            !string.Equals(Environment.GetEnvironmentVariable("TML_IOS"), "1", StringComparison.Ordinal))
         {
             return;
         }
