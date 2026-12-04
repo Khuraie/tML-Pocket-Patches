@@ -27,7 +27,8 @@ internal static class GcTuningPatch
     private const long MinForcedBoundaryIntervalMs = 1000;
     private const long MinSoftBoundaryIntervalMs = 5000;
     private const long MemoryPressureCheckIntervalMs = 30000;
-    private const long EmergencyHeapFloorBytes = 1400L * 1024L * 1024L;
+    private const long MinEmergencyHeapFloorBytes = 384L * 1024L * 1024L;
+    private const long MaxEmergencyHeapFloorBytes = 1400L * 1024L * 1024L;
 
     private static readonly List<IDisposable> Hooks = new();
     private static readonly object SyncLock = new();
@@ -69,12 +70,16 @@ internal static class GcTuningPatch
             createdHooks.Add(new Hook(Method(typeof(WorldGen), "SaveAndQuitCallBack", typeof(object)), (Action<SaveAndQuitOrig, object>)OnSaveAndQuit));
             createdHooks.Add(new Hook(Method(typeof(NPC), "checkDead"), (CheckDeadHook)OnNpcCheckDead));
 
+            bool allowSustainedLowLatency = !GCSettings.IsServerGC && ShouldUseSustainedLowLatency(
+                Environment.GetEnvironmentVariable("TML_PERFORMANCE_PROFILE"),
+                Environment.GetEnvironmentVariable("DOTNET_GCConserveMemory"));
+
             lock (SyncLock)
             {
                 Hooks.AddRange(createdHooks);
                 createdHooks.Clear();
                 _inActiveGameplay = false;
-                _latencyModeSupported = !GCSettings.IsServerGC;
+                _latencyModeSupported = allowSustainedLowLatency;
                 _lastCollectTickMs = 0;
                 _lastCompactCollectTickMs = 0;
             }
@@ -285,6 +290,29 @@ internal static class GcTuningPatch
         }
     }
 
+    internal static bool ShouldUseSustainedLowLatency(string? performanceProfile, string? conserveMemoryEnv)
+    {
+        if (string.Equals(performanceProfile, "power-saving", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (int.TryParse(conserveMemoryEnv, out int conserve) && conserve >= 5)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    internal static long ComputeEmergencyHeapFloorBytes(long totalAvailableMemoryBytes)
+    {
+        if (totalAvailableMemoryBytes <= 0)
+        {
+            return MaxEmergencyHeapFloorBytes;
+        }
+        long scaled = (totalAvailableMemoryBytes / 100L) * 60L;
+        return Math.Clamp(scaled, MinEmergencyHeapFloorBytes, MaxEmergencyHeapFloorBytes);
+    }
+
     private static void CheckActiveGameplayMemoryPressure()
     {
         if ((Main.GameUpdateCount % 1800u) != 0u)
@@ -300,10 +328,11 @@ internal static class GcTuningPatch
 
         GCMemoryInfo info = GC.GetGCMemoryInfo();
         long highThreshold = info.HighMemoryLoadThresholdBytes;
+        long emergencyHeapFloor = ComputeEmergencyHeapFloorBytes(info.TotalAvailableMemoryBytes);
         // Android keeps system MemoryLoadBytes >=80% via Linux page cache; only intervene
         // when managed heap itself is genuinely large and system memory pressure is critical.
         if (highThreshold > 0 &&
-            info.HeapSizeBytes >= EmergencyHeapFloorBytes &&
+            info.HeapSizeBytes >= emergencyHeapFloor &&
             info.MemoryLoadBytes >= (highThreshold / 100L) * 93L)
         {
             RequestSafeBoundaryCollect("high-memory-pressure", force: false);
