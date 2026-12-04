@@ -282,15 +282,7 @@ internal static class AsyncAudioDecodePatch
 
         while (!_stopping && state.Active && !state.Disposed && !state.Failed)
         {
-            int ringCount;
-            int generation;
-            lock (state.RingLock)
-            {
-                ringCount = state.Count;
-                generation = state.Generation;
-            }
-
-            if (ringCount >= RingCapacity)
+            if (Volatile.Read(ref state.Count) >= RingCapacity)
             {
                 break;
             }
@@ -300,6 +292,17 @@ internal static class AsyncAudioDecodePatch
                 if (_stopping || !state.Active || state.Disposed || state.Failed)
                 {
                     break;
+                }
+
+                int generation;
+                lock (state.RingLock)
+                {
+                    if (state.Count >= RingCapacity)
+                    {
+                        break;
+                    }
+
+                    generation = state.Generation;
                 }
 
                 try

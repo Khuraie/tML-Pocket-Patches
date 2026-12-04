@@ -4,6 +4,7 @@ using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
+using System.Threading;
 using MobileLauncher.Bootstrap.Compatibility;
 using MonoMod.RuntimeDetour;
 using Microsoft.Xna.Framework;
@@ -38,6 +39,7 @@ internal static class TouchInputPatch
     private static bool _touchPressed;
     private static bool _touchInputActive;
     private static bool _usingHardwareMouse;
+    private static long _hardwareMouseSeq;
     private static bool _hasNativeMouse;
     private static MouseState _lastNativeMouseState;
     private static long _nextIdleMousePollMs;
@@ -93,7 +95,7 @@ internal static class TouchInputPatch
                 hooks.Add(CreateCursorVisibilityHook(method));
             }
         }
-        AppContext.SetData("MobileLauncher.HardwareMouseActive", (Func<bool>)(() => _usingHardwareMouse));
+        AppContext.SetData("MobileLauncher.HardwareMouseSeq", (Func<long>)(() => Volatile.Read(ref _hardwareMouseSeq)));
         Patcher.Log($"Adapter applied; native contacts -> FNA -> MobileJoystick; capacity={_touches.Length}.");
     }
 
@@ -421,6 +423,7 @@ internal static class TouchInputPatch
                     if (hwAnyButton || hwMoved || hwScrolled)
                     {
                         _usingHardwareMouse = true;
+                        Interlocked.Increment(ref _hardwareMouseSeq);
                         _lastPosition = new Vector2(nativeMouse.X, nativeMouse.Y);
                     }
                     else if (PlayerInput.UsingGamepad)
