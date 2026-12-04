@@ -296,7 +296,7 @@ internal static class GcTuningPatch
         {
             return false;
         }
-        if (int.TryParse(conserveMemoryEnv, out int conserve) && conserve >= 5)
+        if (int.TryParse(conserveMemoryEnv, out int conserve) && conserve >= 7)
         {
             return false;
         }

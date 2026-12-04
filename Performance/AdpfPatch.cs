@@ -19,8 +19,7 @@ namespace MobileLauncher.Patches.Performance;
 /// </summary>
 public static class AdpfPatch
 {
-    private const int ReportCadenceFrames = 8;
-    private const int MinSpikeReportGapFrames = 4;
+    private const int ReportCadenceFrames = 4;
     private const long SpikeThresholdNanos = 14_000_000L;
     private const string ThermalPressureKey = "MobileLauncher.ThermalPressure";
 
@@ -37,10 +36,11 @@ public static class AdpfPatch
     private static readonly object SyncLock = new();
     private static IAndroidBridge? _bridge;
     private static bool _frameTimingEnabled;
+    private static bool _gameStateEnabled;
     private static long _frameWorkStartTimestamp;
     private static int _loadingDepth;
     private static int _framesSinceReport;
-    private static long _smoothedWorkNanos;
+    private static long _windowMaxNanos;
 
     public static AndroidThermalPressure CurrentThermalPressure =>
         _bridge?.GetThermalPressure() ?? AndroidThermalPressure.Normal;
@@ -59,16 +59,15 @@ public static class AdpfPatch
             }
         }
 
-        bool frameTimingEnabled = !IsDisabledByEnv("TML_PERF_ADPF");
+        bool adpfEnabled = !IsDisabledByEnv("TML_PERF_ADPF");
         var createdHooks = new List<IDisposable>();
         try
         {
-            createdHooks.Add(new Hook(Method(typeof(ModContent), "Load", typeof(CancellationToken)), (LoadHook)OnModContentLoad));
-            createdHooks.Add(new Hook(Method(typeof(WorldGen), "worldGenCallback", typeof(object)), (ThreadCallbackHook)OnWorldGenCallback));
-            createdHooks.Add(new Hook(Method(typeof(WorldGen), "playWorldCallBack", typeof(object)), (ThreadCallbackHook)OnPlayWorldCallback));
-
-            if (frameTimingEnabled)
+            if (adpfEnabled)
             {
+                createdHooks.Add(new Hook(Method(typeof(ModContent), "Load", typeof(CancellationToken)), (LoadHook)OnModContentLoad));
+                createdHooks.Add(new Hook(Method(typeof(WorldGen), "worldGenCallback", typeof(object)), (ThreadCallbackHook)OnWorldGenCallback));
+                createdHooks.Add(new Hook(Method(typeof(WorldGen), "playWorldCallBack", typeof(object)), (ThreadCallbackHook)OnPlayWorldCallback));
                 createdHooks.Add(new Hook(Method(typeof(Main), "DoUpdate", typeof(GameTime).MakeByRefType()), (DoUpdateHook)OnMainDoUpdate));
                 createdHooks.Add(new Hook(Method(typeof(Main), "DoDraw", typeof(GameTime)), (DoDrawHook)OnMainDoDraw));
             }
@@ -76,9 +75,10 @@ public static class AdpfPatch
             lock (SyncLock)
             {
                 _bridge = bridge;
-                _frameTimingEnabled = frameTimingEnabled;
+                _frameTimingEnabled = adpfEnabled;
+                _gameStateEnabled = adpfEnabled;
                 _framesSinceReport = 0;
-                _smoothedWorkNanos = 0;
+                _windowMaxNanos = 0;
                 _frameWorkStartTimestamp = 0;
                 _loadingDepth = 0;
                 Hooks.AddRange(createdHooks);
@@ -86,7 +86,7 @@ public static class AdpfPatch
             }
 
             AppContext.SetData(ThermalPressureKey, (Func<int>)(() => (int)CurrentThermalPressure));
-            Console.WriteLine($"[MobilePerfADPF] Ready: frameTiming={(frameTimingEnabled ? "on" : "off")}, gameState=on, thermal=on.");
+            Console.WriteLine($"[MobilePerfADPF] Ready: frameTiming={(adpfEnabled ? "on" : "off")}, gameState={(adpfEnabled ? "on" : "off")}, thermal=on.");
             return 0;
         }
         catch (Exception ex)
@@ -106,13 +106,16 @@ public static class AdpfPatch
     {
         List<IDisposable> toDispose;
         IAndroidBridge? bridge;
+        bool notifyGameState;
         lock (SyncLock)
         {
             bridge = _bridge;
+            notifyGameState = _gameStateEnabled;
             _bridge = null;
             _frameTimingEnabled = false;
+            _gameStateEnabled = false;
             _framesSinceReport = 0;
-            _smoothedWorkNanos = 0;
+            _windowMaxNanos = 0;
             _frameWorkStartTimestamp = 0;
             _loadingDepth = 0;
             toDispose = Hooks.AsEnumerable().Reverse().ToList();
@@ -120,7 +123,10 @@ public static class AdpfPatch
         }
 
         AppContext.SetData(ThermalPressureKey, null);
-        bridge?.SetGameState(isLoading: false, AndroidGameStateMode.GameplayInterruptible);
+        if (notifyGameState)
+        {
+            bridge?.SetGameState(isLoading: false, AndroidGameStateMode.GameplayInterruptible);
+        }
         foreach (IDisposable hook in toDispose)
         {
             hook.Dispose();
@@ -148,22 +154,24 @@ public static class AdpfPatch
         }
 
         long actualNanos = (long)((double)elapsedTicks * 1_000_000_000.0 / Stopwatch.Frequency);
-        long smoothedNanos = UpdateSmoothedWorkNanos(_smoothedWorkNanos, actualNanos);
-        _smoothedWorkNanos = smoothedNanos;
+        if (actualNanos > _windowMaxNanos)
+        {
+            _windowMaxNanos = actualNanos;
+        }
 
-        // Report every 8th frame (smoothed EMA), or early after at least 4 frames on a sustained spike
-        // (>=85% of budget, capped at 14 ms), capping synchronous Binder IPC frequency during heavy fights.
+        // Report every 4th frame (window peak) or immediately on a spike (>=85% of budget, capped at 14 ms)
+        // so ADPF PowerHAL boosts promptly instead of under-clocking on multi-update frames.
         int targetFps = FrameRate.Patcher.ActiveTargetFps;
         long targetNanos = (1_000_000_000L + targetFps / 2) / targetFps;
         long spikeThresholdNanos = Math.Min(SpikeThresholdNanos, targetNanos * 85 / 100);
-        int frames = ++_framesSinceReport;
-        if (frames < MinSpikeReportGapFrames || (frames < ReportCadenceFrames && smoothedNanos < spikeThresholdNanos))
+        if (++_framesSinceReport < ReportCadenceFrames && _windowMaxNanos < spikeThresholdNanos)
         {
             return;
         }
 
-        bridge.ReportFrameWorkDuration(targetNanos, smoothedNanos);
+        bridge.ReportFrameWorkDuration(targetNanos, _windowMaxNanos);
         _framesSinceReport = 0;
+        _windowMaxNanos = 0;
     }
 
     internal static long UpdateSmoothedWorkNanos(long currentEma, long sampleNanos)
@@ -194,8 +202,11 @@ public static class AdpfPatch
         {
             if (main.IsActive)
             {
-                // Always reset at update start so skipped draw frames don't inflate reported work duration.
-                _frameWorkStartTimestamp = Stopwatch.GetTimestamp();
+                // Preserve the start of multi-update catch-up bursts so skipped-draw CPU work is still counted.
+                if (_frameWorkStartTimestamp == 0)
+                {
+                    _frameWorkStartTimestamp = Stopwatch.GetTimestamp();
+                }
             }
             else
             {
