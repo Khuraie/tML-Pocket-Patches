@@ -63,7 +63,7 @@ public static class ParticleBudgetPatch
         var created = new List<IDisposable>();
         string thermalMode = config.EffectiveThermalStepDownMode;
         bool thermalEnabled = !string.Equals(thermalMode, PerfConfig.ThermalModeOff, StringComparison.Ordinal);
-        bool needDustBudget = config.MaxActiveDustBudget > 0 || thermalEnabled;
+        bool needDustBudget = (config.MaxActiveDustBudget > 0 && config.MaxActiveDustBudget < PerfConfig.MaxDustBudget) || thermalEnabled;
         bool needDustCull = config.OffscreenDustCulling;
         bool needGoreCull = config.OffscreenGoreCulling;
 
