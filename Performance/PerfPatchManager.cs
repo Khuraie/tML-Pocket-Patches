@@ -251,6 +251,11 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
+        foreach (IDisposable hook in RenderTargetCachePatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
         foreach (IDisposable hook in HotLoopPoolingPatch.Install(config))
         {
             RegisterModHook(hook);

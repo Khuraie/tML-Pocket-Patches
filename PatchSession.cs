@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -28,6 +29,7 @@ public sealed class PatchSession : IDisposable
             Compatibility.ConsoleCompatibility.Install(session.hooks);
             Compatibility.ItemStackFontFallback.Install(session.hooks);
             FrameStatistics.Publish();
+            FrameStatistics.InstallPhaseHooks(session.hooks);
             session.InstallRendering(bridge);
             var enabled = (Environment.GetEnvironmentVariable("TML_MOBILE_PATCHES") ?? "")
                 .Split(',', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
@@ -86,15 +88,17 @@ public sealed class PatchSession : IDisposable
         hooks.Add(new Hook(present, (PresentHook)((original, device) =>
         {
             Performance.AdpfPatch.OnBeforePresent(bridge);
+            long presentStart = Stopwatch.GetTimestamp();
             if (FullscreenPresentPatch.PresentPrefix(device, bridge, out bool presented))
             {
                 original(device);
                 presented = true;
             }
+            long presentElapsed = Stopwatch.GetTimestamp() - presentStart;
             if (presented)
             {
                 FrameRate.Patcher.PaceStockFrames(bridge);
-                FrameStatistics.AfterPresent(reportFrameRate);
+                FrameStatistics.AfterPresent(reportFrameRate, presentElapsed);
                 firstFrame.AfterPresent(() => null);
             }
         })));

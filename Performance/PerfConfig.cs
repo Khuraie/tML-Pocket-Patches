@@ -19,6 +19,8 @@ public sealed class PerfConfig
     public const int MaxDustBudget = 6000;
     public const int MinLightingCadence = 1;
     public const int MaxLightingCadence = 4;
+    public const int MinRenderTargetCadence = 1;
+    public const int MaxRenderTargetCadence = 4;
     public const int LowDustBudget = 600;
     public const int RecommendedDustBudget = 2000;
     public const int HighDustBudget = 3500;
@@ -43,6 +45,8 @@ public sealed class PerfConfig
     public int MaxActiveDustBudget { get; init; }
 
     public int LightingUpdateBudget { get; init; }
+
+    public int RenderTargetCadence { get; init; }
 
     public bool TileBatching { get; init; }
 
@@ -76,6 +80,7 @@ public sealed class PerfConfig
         OffscreenGoreCulling = true,
         MaxActiveDustBudget = LowDustBudget,
         LightingUpdateBudget = 2,
+        RenderTargetCadence = 3,
         TileBatching = true,
         SpriteBatchFastPath = false,
         HotLoopPooling = true,
@@ -100,6 +105,7 @@ public sealed class PerfConfig
         OffscreenGoreCulling = true,
         MaxActiveDustBudget = RecommendedDustBudget,
         LightingUpdateBudget = RecommendedLightingCadence,
+        RenderTargetCadence = 3,
         TileBatching = true,
         SpriteBatchFastPath = false,
         HotLoopPooling = true,
@@ -119,6 +125,7 @@ public sealed class PerfConfig
         OffscreenGoreCulling = true,
         MaxActiveDustBudget = HighDustBudget,
         LightingUpdateBudget = RecommendedLightingCadence,
+        RenderTargetCadence = 2,
         TileBatching = true,
         SpriteBatchFastPath = false,
         HotLoopPooling = true,
@@ -138,6 +145,7 @@ public sealed class PerfConfig
         OffscreenGoreCulling = false,
         MaxActiveDustBudget = FlagshipDustBudget,
         LightingUpdateBudget = RecommendedLightingCadence,
+        RenderTargetCadence = 2,
         TileBatching = true,
         SpriteBatchFastPath = false,
         HotLoopPooling = true,
@@ -235,6 +243,10 @@ public sealed class PerfConfig
 
             PerfConfig baseline = ResolvePresetBaseline(fields);
             string thermalMode = ReadThermalStepDownMode(fields, baseline.EffectiveThermalStepDownMode);
+            bool tileBatching = ReadBool(fields, nameof(TileBatching), baseline.TileBatching);
+            int defaultRtCadence = baseline.RenderTargetCadence > 0
+                ? baseline.RenderTargetCadence
+                : (tileBatching ? 2 : 0);
 
             return new PerfConfig
             {
@@ -243,7 +255,8 @@ public sealed class PerfConfig
                 OffscreenGoreCulling = ReadBool(fields, nameof(OffscreenGoreCulling), baseline.OffscreenGoreCulling),
                 MaxActiveDustBudget = ReadBudgetInt(fields, nameof(MaxActiveDustBudget), baseline.MaxActiveDustBudget, MinDustBudget, MaxDustBudget),
                 LightingUpdateBudget = ReadBudgetInt(fields, nameof(LightingUpdateBudget), baseline.LightingUpdateBudget, MinLightingCadence, MaxLightingCadence),
-                TileBatching = ReadBool(fields, nameof(TileBatching), baseline.TileBatching),
+                RenderTargetCadence = ReadBudgetInt(fields, nameof(RenderTargetCadence), defaultRtCadence, MinRenderTargetCadence, MaxRenderTargetCadence),
+                TileBatching = tileBatching,
                 SpriteBatchFastPath = ReadBool(fields, nameof(SpriteBatchFastPath), baseline.SpriteBatchFastPath),
                 HotLoopPooling = ReadBool(fields, nameof(HotLoopPooling), baseline.HotLoopPooling),
                 SimdLightBlur = ReadBool(fields, nameof(SimdLightBlur), baseline.SimdLightBlur),
@@ -268,6 +281,7 @@ public sealed class PerfConfig
         $"goreCull={OnOff(OffscreenGoreCulling)}, " +
         $"dustBudget={MaxActiveDustBudget}, " +
         $"lightingBudget={LightingUpdateBudget}, " +
+        $"rtCadence={RenderTargetCadence}, " +
         $"tileBatch={OnOff(TileBatching)}, " +
         $"spriteBatchFast={OnOff(SpriteBatchFastPath)}, " +
         $"hotLoopPool={OnOff(HotLoopPooling)}, " +

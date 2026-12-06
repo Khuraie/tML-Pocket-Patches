@@ -1,0 +1,446 @@
+using System;
+using System.Collections.Generic;
+using Microsoft.Xna.Framework;
+using MonoMod.RuntimeDetour;
+using Terraria;
+using Terraria.Graphics.Light;
+
+namespace MobileLauncher.Patches.Performance;
+
+/// <summary>
+/// Reduces redundant offscreen world RenderTarget rebuilds (<c>RenderTiles</c>,
+/// <c>RenderTiles2</c>, <c>RenderWalls</c>, <c>RenderBackground</c>, <c>RenderWater</c>,
+/// <c>RenderBlack</c>) across all Android devices:
+/// 1. Skips rebuilding offscreen targets that are provably 100% empty/transparent in the
+///    padded viewport once cleared once (zero visual difference).
+/// 2. Paces the background <c>Main.renderCount</c> round-robin refresh when paused or when
+///    the camera stays safely inside <c>Main.offScreenRange</c>, while leaving Terraria's
+///    own camera-edge overflow checks and <c>Main.renderNow</c> / tile-edit rebuilds intact.
+/// </summary>
+public static class RenderTargetCachePatch
+{
+    private const int ExtraScanMarginPixels = 64;
+
+    private delegate void DoDrawOrig(Main main, GameTime gameTime);
+    private delegate void DoDrawHook(DoDrawOrig orig, Main main, GameTime gameTime);
+    private delegate void MainNoArgOrig(Main main);
+    private delegate void MainNoArgHook(MainNoArgOrig orig, Main main);
+    private delegate void SquareFrameOrig(int i, int j, bool resetFrame);
+    private delegate void SquareFrameHook(SquareFrameOrig orig, int i, int j, bool resetFrame);
+
+    private readonly record struct ViewportScan(bool HasTiles, bool HasWalls, bool HasLiquid, bool IsAboveSurface);
+
+    private static int _cadence;
+    private static int _cadenceCounter;
+    private static bool _hasBuiltWorldTargets;
+    private static bool _worldDirty;
+    private static bool _waterCleanEmpty;
+    private static bool _bgCleanEmpty;
+    private static bool _wallCleanEmpty;
+    private static bool _blackCleanEmpty;
+    private static LightMode _lastLightMode;
+    private static bool _hasLastState;
+    private static Vector2 _lastScreenPos;
+    private static int _scanFrameId;
+    private static int _lastScanFrameId = -1;
+    private static ViewportScan _cachedScan;
+
+    internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        var created = new List<IDisposable>();
+        int cadence = config.RenderTargetCadence;
+        if (cadence <= 0)
+        {
+            ResetState();
+            return created;
+        }
+
+        _cadence = Math.Clamp(cadence, PerfConfig.MinRenderTargetCadence, PerfConfig.MaxRenderTargetCadence);
+        ResetTransientState();
+
+        try
+        {
+            var hookOrder = new DetourConfig("app.com.tmlpocket.perf.rendertargets", priority: 850);
+            created.Add(new Hook(
+                PerfPatchManager.Method(typeof(Main), "DoDraw", typeof(GameTime)),
+                (DoDrawHook)OnMainDoDraw,
+                hookOrder));
+            created.Add(new Hook(
+                PerfPatchManager.Method(typeof(Main), "RenderWater"),
+                (MainNoArgHook)OnRenderWater,
+                hookOrder));
+            created.Add(new Hook(
+                PerfPatchManager.Method(typeof(Main), "RenderBackground"),
+                (MainNoArgHook)OnRenderBackground,
+                hookOrder));
+            created.Add(new Hook(
+                PerfPatchManager.Method(typeof(Main), "RenderWalls"),
+                (MainNoArgHook)OnRenderWalls,
+                hookOrder));
+            created.Add(new Hook(
+                PerfPatchManager.Method(typeof(Main), "RenderBlack"),
+                (MainNoArgHook)OnRenderBlack,
+                hookOrder));
+            created.Add(new Hook(
+                PerfPatchManager.Method(typeof(Main), "InitTargets"),
+                (MainNoArgHook)OnTargetsReset,
+                hookOrder));
+            created.Add(new Hook(
+                PerfPatchManager.Method(typeof(Main), "ReleaseTargets"),
+                (MainNoArgHook)OnTargetsReset,
+                hookOrder));
+            created.Add(new Hook(
+                PerfPatchManager.Method(typeof(WorldGen), "SquareTileFrame", typeof(int), typeof(int), typeof(bool)),
+                (SquareFrameHook)OnSquareFrame,
+                hookOrder));
+            created.Add(new Hook(
+                PerfPatchManager.Method(typeof(WorldGen), "SquareWallFrame", typeof(int), typeof(int), typeof(bool)),
+                (SquareFrameHook)OnSquareFrame,
+                hookOrder));
+            created.Insert(0, new StateResetDisposable());
+
+            Console.WriteLine($"[MobilePerfRenderTarget] Active: cadence={_cadence}, emptySkip=on.");
+            return created;
+        }
+        catch
+        {
+            for (int i = created.Count - 1; i >= 0; i--)
+            {
+                created[i].Dispose();
+            }
+
+            ResetState();
+            throw;
+        }
+    }
+
+    internal static bool ShouldParkRoundRobin(
+        int cadence,
+        bool isPaused,
+        bool hasBuiltWorldTargets,
+        bool worldDirty,
+        bool cameraJumped,
+        bool modeChanged,
+        int counter)
+    {
+        if (!hasBuiltWorldTargets || worldDirty || cameraJumped || modeChanged)
+        {
+            return false;
+        }
+
+        if (isPaused)
+        {
+            return true;
+        }
+
+        if (cadence <= 1)
+        {
+            return false;
+        }
+
+        return (counter % cadence) != 0;
+    }
+
+    private static void OnMainDoDraw(DoDrawOrig orig, Main main, GameTime gameTime)
+    {
+        if (Main.dedServ || Main.gameMenu || Main.drawSkip || Main.drawToScreen || !Main.targetSet)
+        {
+            if (Main.gameMenu || Main.drawToScreen || !Main.targetSet)
+            {
+                ResetTransientState();
+            }
+
+            orig(main, gameTime);
+            return;
+        }
+
+        _scanFrameId++;
+
+        if (Main.renderNow)
+        {
+            ClearEmptyFlags();
+            _worldDirty = false;
+            _hasBuiltWorldTargets = true;
+            _lastScreenPos = Main.screenPosition;
+            _lastLightMode = Lighting.Mode;
+            _hasLastState = true;
+            orig(main, gameTime);
+            return;
+        }
+
+        bool cameraJumped = _hasLastState &&
+            Vector2.DistanceSquared(Main.screenPosition, _lastScreenPos) > 128f * 128f;
+        bool modeChanged = _hasLastState && Lighting.Mode != _lastLightMode;
+        if (cameraJumped || modeChanged)
+        {
+            ClearEmptyFlags();
+        }
+
+        // If any previously-empty target now has visible content in the padded viewport,
+        // avoid parking the round-robin so the target refreshes promptly.
+        if (_waterCleanEmpty || _bgCleanEmpty || _wallCleanEmpty || _blackCleanEmpty)
+        {
+            ViewportScan scan = GetCurrentViewportScan();
+            if ((_waterCleanEmpty && scan.HasLiquid) ||
+                (_bgCleanEmpty && (!scan.IsAboveSurface || scan.HasLiquid)) ||
+                (_wallCleanEmpty && scan.HasWalls) ||
+                (_blackCleanEmpty && (scan.HasTiles || scan.HasWalls || !scan.IsAboveSurface)))
+            {
+                _worldDirty = true;
+            }
+        }
+
+        int savedRenderCount = -1;
+        bool parked = false;
+        if (Main.renderCount is >= 0 and <= 3)
+        {
+            int counter = Main.gamePaused ? 1 : ++_cadenceCounter;
+            if (ShouldParkRoundRobin(_cadence, Main.gamePaused, _hasBuiltWorldTargets, _worldDirty, cameraJumped, modeChanged, counter))
+            {
+                savedRenderCount = Main.renderCount;
+                Main.renderCount = -1;
+                parked = true;
+            }
+            else
+            {
+                _worldDirty = false;
+            }
+        }
+
+        _lastScreenPos = Main.screenPosition;
+        _lastLightMode = Lighting.Mode;
+        _hasLastState = true;
+
+        try
+        {
+            orig(main, gameTime);
+        }
+        finally
+        {
+            if (parked && savedRenderCount >= 0 && Main.renderCount <= 0)
+            {
+                Main.renderCount = savedRenderCount;
+            }
+
+            if (!_hasBuiltWorldTargets && Main.targetSet && !Main.gameMenu)
+            {
+                _hasBuiltWorldTargets = true;
+            }
+        }
+    }
+
+    private static void OnRenderWater(MainNoArgOrig orig, Main main)
+    {
+        if (IsForcedOrInactive())
+        {
+            _waterCleanEmpty = false;
+            orig(main);
+            return;
+        }
+
+        ViewportScan scan = GetCurrentViewportScan();
+        if (!scan.HasLiquid)
+        {
+            if (_waterCleanEmpty)
+            {
+                return;
+            }
+
+            orig(main);
+            _waterCleanEmpty = true;
+            return;
+        }
+
+        _waterCleanEmpty = false;
+        orig(main);
+    }
+
+    private static void OnRenderBackground(MainNoArgOrig orig, Main main)
+    {
+        if (IsForcedOrInactive())
+        {
+            _bgCleanEmpty = false;
+            orig(main);
+            return;
+        }
+
+        ViewportScan scan = GetCurrentViewportScan();
+        if (scan.IsAboveSurface && !scan.HasLiquid)
+        {
+            if (_bgCleanEmpty)
+            {
+                return;
+            }
+
+            orig(main);
+            _bgCleanEmpty = true;
+            return;
+        }
+
+        _bgCleanEmpty = false;
+        orig(main);
+    }
+
+    private static void OnRenderWalls(MainNoArgOrig orig, Main main)
+    {
+        if (IsForcedOrInactive())
+        {
+            _wallCleanEmpty = false;
+            orig(main);
+            return;
+        }
+
+        ViewportScan scan = GetCurrentViewportScan();
+        if (!scan.HasWalls)
+        {
+            if (_wallCleanEmpty)
+            {
+                return;
+            }
+
+            orig(main);
+            _wallCleanEmpty = true;
+            return;
+        }
+
+        _wallCleanEmpty = false;
+        orig(main);
+    }
+
+    private static void OnRenderBlack(MainNoArgOrig orig, Main main)
+    {
+        if (IsForcedOrInactive())
+        {
+            _blackCleanEmpty = false;
+            orig(main);
+            return;
+        }
+
+        ViewportScan scan = GetCurrentViewportScan();
+        if (scan.IsAboveSurface && !scan.HasTiles && !scan.HasWalls)
+        {
+            if (_blackCleanEmpty)
+            {
+                return;
+            }
+
+            orig(main);
+            _blackCleanEmpty = true;
+            return;
+        }
+
+        _blackCleanEmpty = false;
+        orig(main);
+    }
+
+    private static void OnTargetsReset(MainNoArgOrig orig, Main main)
+    {
+        ResetTransientState();
+        orig(main);
+    }
+
+    private static void OnSquareFrame(SquareFrameOrig orig, int i, int j, bool resetFrame)
+    {
+        _worldDirty = true;
+        orig(i, j, resetFrame);
+    }
+
+    private static bool IsForcedOrInactive() =>
+        Main.dedServ || Main.gameMenu || Main.drawToScreen || !Main.targetSet || Main.renderNow || Main.renderCount == 99;
+
+    private static ViewportScan GetCurrentViewportScan()
+    {
+        if (_lastScanFrameId == _scanFrameId)
+        {
+            return _cachedScan;
+        }
+
+        _lastScanFrameId = _scanFrameId;
+        int maxW = Math.Min(Main.maxTilesX, Main.tile.Width);
+        int maxH = Math.Min(Main.maxTilesY, Main.tile.Height);
+        if (maxW <= 0 || maxH <= 0 || Main.screenWidth <= 0 || Main.screenHeight <= 0)
+        {
+            _cachedScan = new ViewportScan(true, true, true, false);
+            return _cachedScan;
+        }
+
+        int padPx = Math.Max(0, Main.offScreenRange) + ExtraScanMarginPixels;
+        int firstX = Math.Clamp((int)((Main.screenPosition.X - padPx) / 16f), 0, maxW - 1);
+        int lastX = Math.Clamp((int)((Main.screenPosition.X + Main.screenWidth + padPx) / 16f) + 1, firstX, maxW - 1);
+        int firstY = Math.Clamp((int)((Main.screenPosition.Y - padPx) / 16f), 0, maxH - 1);
+        int lastY = Math.Clamp((int)((Main.screenPosition.Y + Main.screenHeight + padPx) / 16f) + 1, firstY, maxH - 1);
+
+        bool hasTiles = false;
+        bool hasWalls = false;
+        bool hasLiquid = false;
+        Tilemap tiles = Main.tile;
+
+        for (int x = firstX; x <= lastX; x++)
+        {
+            for (int y = firstY; y <= lastY; y++)
+            {
+                Tile tile = tiles[x, y];
+                if (!hasTiles && tile.HasTile)
+                {
+                    hasTiles = true;
+                }
+
+                if (!hasWalls && tile.WallType > 0)
+                {
+                    hasWalls = true;
+                }
+
+                if (!hasLiquid && tile.LiquidAmount > 0)
+                {
+                    hasLiquid = true;
+                }
+
+                if (hasTiles && hasWalls && hasLiquid)
+                {
+                    goto ScanDone;
+                }
+            }
+        }
+
+    ScanDone:
+        bool isAboveSurface = Main.worldSurface > 0 &&
+            Main.shimmerAlpha <= 0f &&
+            (Main.screenPosition.Y + Main.screenHeight + padPx) < (float)((Main.worldSurface - 2.0) * 16.0);
+
+        _cachedScan = new ViewportScan(hasTiles, hasWalls, hasLiquid, isAboveSurface);
+        return _cachedScan;
+    }
+
+    private static void ClearEmptyFlags()
+    {
+        _waterCleanEmpty = false;
+        _bgCleanEmpty = false;
+        _wallCleanEmpty = false;
+        _blackCleanEmpty = false;
+    }
+
+    private static void ResetTransientState()
+    {
+        _cadenceCounter = 0;
+        _hasBuiltWorldTargets = false;
+        _worldDirty = false;
+        _hasLastState = false;
+        _lastScreenPos = Vector2.Zero;
+        _lastLightMode = default;
+        _lastScanFrameId = -1;
+        ClearEmptyFlags();
+    }
+
+    private static void ResetState()
+    {
+        _cadence = 0;
+        ResetTransientState();
+    }
+
+    private sealed class StateResetDisposable : IDisposable
+    {
+        public void Dispose() => ResetState();
+    }
+}
