@@ -42,7 +42,8 @@ public static class LightingBudgetPatch
         var created = new List<IDisposable>();
         // Light thermal mode preserves lighting cadence and only softens dust budget.
         bool thermalLightingStep = string.Equals(config.EffectiveThermalStepDownMode, PerfConfig.ThermalModeOn, StringComparison.Ordinal);
-        if (config.LightingUpdateBudget <= 0 && !thermalLightingStep)
+        // Budget <= 1 means every-frame lighting: skip hooking DoLightTiles entirely unless thermal step-down can raise it.
+        if (config.LightingUpdateBudget <= 1 && !thermalLightingStep)
         {
             ResetState();
             return created;

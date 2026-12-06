@@ -142,7 +142,7 @@ public sealed class PerfConfig
         SpriteBatchFastPath = false,
         HotLoopPooling = true,
         SimdLightBlur = true,
-        BigLittleParallelTuning = true,
+        BigLittleParallelTuning = false,
         AssetLookupCache = true,
         OffscreenVisualDrawCulling = true,
         LowEndCullMargins = false,
