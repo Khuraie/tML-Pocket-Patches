@@ -47,14 +47,18 @@ internal static class FrameStatistics
     private static long presentTicks;
     private static long rtBuildTicks;
     private static long frameUpdateTicks;
+    private static long frameMainUpdateTicks;
     private static long frameDrawTotalTicks;
+    private static long frameMainDrawTicks;
     private static long frameLightTicks;
     private static long frameFxTicks;
     private static long frameRtBuildTicks;
     private static double worstFrameMs;
     private static long worstUpdateTicks;
+    private static long worstMainUpdateTicks;
     private static long worstLightTicks;
     private static long worstDrawExclTicks;
+    private static long worstMainDrawTicks;
     private static long worstRtBuildTicks;
     private static long worstFxTicks;
     private static long worstPresentTicks;
@@ -67,8 +71,31 @@ internal static class FrameStatistics
     {
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
         var order = new DetourConfig("app.com.tmlpocket.perf.framestats", priority: 1000);
+        var outerOrder = new DetourConfig("app.com.tmlpocket.perf.framestats.outer", priority: 1050);
         try
         {
+            MethodInfo? mainUpdate = typeof(Main).GetMethod("Update", flags, null, new[] { typeof(GameTime) }, null);
+            if (mainUpdate != null)
+            {
+                hooks.Add(new Hook(mainUpdate, (DoDrawHook)((orig, main, gameTime) =>
+                {
+                    long start = Stopwatch.GetTimestamp();
+                    try { orig(main, gameTime); }
+                    finally { frameMainUpdateTicks += Stopwatch.GetTimestamp() - start; }
+                }), outerOrder));
+            }
+
+            MethodInfo? mainDraw = typeof(Main).GetMethod("Draw", flags, null, new[] { typeof(GameTime) }, null);
+            if (mainDraw != null)
+            {
+                hooks.Add(new Hook(mainDraw, (DoDrawHook)((orig, main, gameTime) =>
+                {
+                    long start = Stopwatch.GetTimestamp();
+                    try { orig(main, gameTime); }
+                    finally { frameMainDrawTicks += Stopwatch.GetTimestamp() - start; }
+                }), outerOrder));
+            }
+
             MethodInfo? doUpdate = typeof(Main).GetMethod("DoUpdate", flags, null, new[] { typeof(GameTime).MakeByRefType() }, null);
             if (doUpdate != null)
             {
@@ -211,8 +238,10 @@ internal static class FrameStatistics
         {
             worstFrameMs = frameMs;
             worstUpdateTicks = frameUpdateTicks;
+            worstMainUpdateTicks = frameMainUpdateTicks;
             worstLightTicks = frameLightTicks;
             worstDrawExclTicks = Math.Max(0L, frameDrawTotalTicks - frameLightTicks - frameFxTicks);
+            worstMainDrawTicks = frameMainDrawTicks;
             worstRtBuildTicks = frameRtBuildTicks;
             worstFxTicks = frameFxTicks;
             worstPresentTicks = presentElapsedTicks;
@@ -221,7 +250,9 @@ internal static class FrameStatistics
             worstGc2 = fg2;
         }
         frameUpdateTicks = 0;
+        frameMainUpdateTicks = 0;
         frameDrawTotalTicks = 0;
+        frameMainDrawTicks = 0;
         frameLightTicks = 0;
         frameFxTicks = 0;
         frameRtBuildTicks = 0;
@@ -263,11 +294,16 @@ internal static class FrameStatistics
             double rtBuildMs = rtBuildTicks * invFrameMs;
             double wFrameMs = worstFrameMs;
             double wUpdMs = worstUpdateTicks * tickToMs;
+            double wMainUpdMs = worstMainUpdateTicks * tickToMs;
             double wLightMs = worstLightTicks * tickToMs;
             double wDrawMs = worstDrawExclTicks * tickToMs;
+            double wMainDrawMs = worstMainDrawTicks * tickToMs;
             double wRtMs = worstRtBuildTicks * tickToMs;
             double wFxMs = worstFxTicks * tickToMs;
             double wPresMs = worstPresentTicks * tickToMs;
+            double wOutUpdMs = Math.Max(0.0, wMainUpdMs - wUpdMs);
+            double wOutDrawMs = Math.Max(0.0, wMainDrawMs - (wDrawMs + wLightMs + wFxMs));
+            double wOtherMs = Math.Max(0.0, wFrameMs - Math.Max(wMainUpdMs, wUpdMs) - Math.Max(wMainDrawMs, wDrawMs + wLightMs + wFxMs) - wPresMs);
             int wG0 = worstGc0;
             int wG1 = worstGc1;
             int wG2 = worstGc2;
@@ -279,9 +315,12 @@ internal static class FrameStatistics
             string headroomText = float.IsFinite(headroom)
                 ? headroom.ToString("0.00", CultureInfo.InvariantCulture)
                 : "n/a";
+            string gapText = (wOutUpdMs + wOutDrawMs + wOtherMs) >= 3.0
+                ? string.Create(CultureInfo.InvariantCulture, $" gap=u{wOutUpdMs:0.0}/d{wOutDrawMs:0.0}/o{wOtherMs:0.0}")
+                : string.Empty;
             Console.WriteLine(string.Create(
                 CultureInfo.InvariantCulture,
-                $"[MobilePerfStats] state={state} fps={sample.Fps:0.0} avg={sample.MeanMs:0.0}ms p95={sample.P95Ms:0.0}ms 1%low={sample.LowFps:0.0} max={sample.WorstMs:0.0}ms | phases upd={updMs:0.0} light={lightMs:0.0} draw={drawExclMs:0.0}(rt={rtBuildMs:0.0}) fx={fxMs:0.0} pres={presMs:0.0}ms | worst={wFrameMs:0.0}ms(upd={wUpdMs:0.0} light={wLightMs:0.0} draw={wDrawMs:0.0}(rt={wRtMs:0.0}) fx={wFxMs:0.0} pres={wPresMs:0.0} gc=+{wG0}/+{wG1}/+{wG2}) | heap={heapMiB}MiB gc=+{d0}/+{d1}/+{d2} | thermal={AdpfPatch.CurrentThermalPressure}({headroomText}) | dustCap={Main.maxDustToDraw}"));
+                $"[MobilePerfStats] state={state} fps={sample.Fps:0.0} avg={sample.MeanMs:0.0}ms p95={sample.P95Ms:0.0}ms 1%low={sample.LowFps:0.0} max={sample.WorstMs:0.0}ms | phases upd={updMs:0.0} light={lightMs:0.0} draw={drawExclMs:0.0}(rt={rtBuildMs:0.0}) fx={fxMs:0.0} pres={presMs:0.0}ms | worst={wFrameMs:0.0}ms(upd={wUpdMs:0.0} light={wLightMs:0.0} draw={wDrawMs:0.0}(rt={wRtMs:0.0}) fx={wFxMs:0.0} pres={wPresMs:0.0}{gapText} gc=+{wG0}/+{wG1}/+{wG2}) | heap={heapMiB}MiB gc=+{d0}/+{d1}/+{d2} | thermal={AdpfPatch.CurrentThermalPressure}({headroomText}) | dustCap={Main.maxDustToDraw}"));
         }
     }
 
@@ -295,14 +334,18 @@ internal static class FrameStatistics
         presentTicks = 0;
         rtBuildTicks = 0;
         frameUpdateTicks = 0;
+        frameMainUpdateTicks = 0;
         frameDrawTotalTicks = 0;
+        frameMainDrawTicks = 0;
         frameLightTicks = 0;
         frameFxTicks = 0;
         frameRtBuildTicks = 0;
         worstFrameMs = 0;
         worstUpdateTicks = 0;
+        worstMainUpdateTicks = 0;
         worstLightTicks = 0;
         worstDrawExclTicks = 0;
+        worstMainDrawTicks = 0;
         worstRtBuildTicks = 0;
         worstFxTicks = 0;
         worstPresentTicks = 0;

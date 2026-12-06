@@ -46,8 +46,10 @@ public static class TileDrawBatchPatch
     private static bool[] _tilePreDrawMask = Array.Empty<bool>();
     private static bool[] _tilePostDrawMask = Array.Empty<bool>();
     private static bool[] _tileDrawEffectsMask = Array.Empty<bool>();
+    private static bool[] _tileModifyLightMask = Array.Empty<bool>();
     private static bool[] _wallPreDrawMask = Array.Empty<bool>();
     private static bool[] _wallPostDrawMask = Array.Empty<bool>();
+    private static bool[] _wallModifyLightMask = Array.Empty<bool>();
 
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
@@ -140,7 +142,7 @@ public static class TileDrawBatchPatch
             created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfTileBatch] Active: zeroAllocVb={vbHooks}/2, " +
-                $"emptyPassGuards={tileDrawingHooks}/3, loaderBitmasks={loaderMasks}/5.");
+                $"emptyPassGuards={tileDrawingHooks}/3, loaderBitmasks={loaderMasks}/7.");
             return created;
         }
         catch
@@ -226,6 +228,20 @@ public static class TileDrawBatchPatch
         return (uint)type >= (uint)mask.Length || mask[type];
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool HasTileModifyLight(int type)
+    {
+        bool[] mask = _tileModifyLightMask;
+        return (uint)type >= (uint)mask.Length || mask[type];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool HasWallModifyLight(int type)
+    {
+        bool[] mask = _wallModifyLightMask;
+        return (uint)type >= (uint)mask.Length || mask[type];
+    }
+
     private static int InstallLoaderDrawHookBitmasks(List<IDisposable> created, DetourConfig order)
     {
         int installed = 0;
@@ -283,8 +299,10 @@ public static class TileDrawBatchPatch
                 order,
                 "WallLoader.PreDrawBitmask",
                 nameof(WallLoader.PreDraw),
+                new[] { typeof(int), typeof(int), typeof(int), typeof(SpriteBatch) },
                 "HookPreDraw",
                 nameof(ModWall.PreDraw),
+                new[] { typeof(int), typeof(int), typeof(SpriteBatch) },
                 nameof(HasWallPreDraw),
                 returnsTrueOnSkip: true,
                 ref _wallPreDrawMask))
@@ -297,11 +315,46 @@ public static class TileDrawBatchPatch
                 order,
                 "WallLoader.PostDrawBitmask",
                 nameof(WallLoader.PostDraw),
+                new[] { typeof(int), typeof(int), typeof(int), typeof(SpriteBatch) },
                 "HookPostDraw",
                 nameof(ModWall.PostDraw),
+                new[] { typeof(int), typeof(int), typeof(SpriteBatch) },
                 nameof(HasWallPostDraw),
                 returnsTrueOnSkip: false,
                 ref _wallPostDrawMask))
+        {
+            installed++;
+        }
+
+        if (TryInstallTileLoaderBitmask(
+                created,
+                order,
+                "TileLoader.ModifyLightBitmask",
+                nameof(TileLoader.ModifyLight),
+                new[] { typeof(int), typeof(int), typeof(int), typeof(float).MakeByRefType(), typeof(float).MakeByRefType(), typeof(float).MakeByRefType() },
+                "HookModifyLight",
+                nameof(ModBlockType.ModifyLight),
+                new[] { typeof(int), typeof(int), typeof(float).MakeByRefType(), typeof(float).MakeByRefType(), typeof(float).MakeByRefType() },
+                nameof(HasTileModifyLight),
+                returnsTrueOnSkip: false,
+                ref _tileModifyLightMask,
+                guardBeforeGetEntryOnGlobals: true))
+        {
+            installed++;
+        }
+
+        if (TryInstallWallLoaderBitmask(
+                created,
+                order,
+                "WallLoader.ModifyLightBitmask",
+                nameof(WallLoader.ModifyLight),
+                new[] { typeof(int), typeof(int), typeof(int), typeof(float).MakeByRefType(), typeof(float).MakeByRefType(), typeof(float).MakeByRefType() },
+                "HookModifyLight",
+                nameof(ModBlockType.ModifyLight),
+                new[] { typeof(int), typeof(int), typeof(float).MakeByRefType(), typeof(float).MakeByRefType(), typeof(float).MakeByRefType() },
+                nameof(HasWallModifyLight),
+                returnsTrueOnSkip: false,
+                ref _wallModifyLightMask))
         {
             installed++;
         }
@@ -320,7 +373,8 @@ public static class TileDrawBatchPatch
         Type[] modTileArgs,
         string predicateName,
         bool returnsTrueOnSkip,
-        ref bool[] maskField)
+        ref bool[] maskField,
+        bool guardBeforeGetEntryOnGlobals = false)
     {
         try
         {
@@ -363,7 +417,7 @@ public static class TileDrawBatchPatch
                 patchName,
                 target,
                 il => hasGlobalHooks
-                    ? TryEmitTypeMaskGuardWithGlobals(il, predicate, returnsTrueOnSkip, typeof(TileLoader), nameof(TileLoader.GetTile), globalHookFieldName)
+                    ? TryEmitTypeMaskGuardWithGlobals(il, predicate, returnsTrueOnSkip, typeof(TileLoader), nameof(TileLoader.GetTile), globalHookFieldName, guardBeforeGetEntryOnGlobals)
                     : TryEmitTypeMaskGuardAtEntry(il, predicate, returnsTrueOnSkip),
                 config: order);
             if (result.Hook is null)
@@ -388,8 +442,10 @@ public static class TileDrawBatchPatch
         DetourConfig order,
         string patchName,
         string loaderMethodName,
+        Type[] loaderArgs,
         string globalHookFieldName,
         string modWallMethodName,
+        Type[] modWallArgs,
         string predicateName,
         bool returnsTrueOnSkip,
         ref bool[] maskField)
@@ -411,7 +467,6 @@ public static class TileDrawBatchPatch
             }
 
             var mask = new bool[wallCount];
-            Type[] modWallArgs = new[] { typeof(int), typeof(int), typeof(SpriteBatch) };
             for (int w = WallID.Count; w < wallCount; w++)
             {
                 ModWall? modWall = WallLoader.GetWall(w);
@@ -431,7 +486,7 @@ public static class TileDrawBatchPatch
                 loaderMethodName,
                 AnyFlags,
                 null,
-                new[] { typeof(int), typeof(int), typeof(int), typeof(SpriteBatch) },
+                loaderArgs,
                 null);
             MethodInfo predicate = PerfPatchManager.Method(typeof(TileDrawBatchPatch), predicateName, typeof(int));
 
@@ -491,7 +546,8 @@ public static class TileDrawBatchPatch
         bool returnsTrueOnSkip,
         Type loaderType,
         string getEntryMethodName,
-        string globalHookFieldName)
+        string globalHookFieldName,
+        bool guardBeforeGetEntry = false)
     {
         if (il.Instrs.Count == 0)
         {
@@ -521,7 +577,7 @@ public static class TileDrawBatchPatch
             return true;
         }
 
-        // PostDraw/DrawEffects calls GetTile/GetWall(type) first, then loops ldsfld Hook*.
+        // PostDraw/DrawEffects/ModifyLight calls GetTile/GetWall(type) first, then loops ldsfld Hook*.
         // Skip only the ModTile/ModWall lookup when predicate(type) is false, jumping to the global loop.
         if (!cursor.TryGotoNext(
                 MoveType.Before,
@@ -534,6 +590,18 @@ public static class TileDrawBatchPatch
         cursor.MarkLabel(globalLoopLabel);
 
         cursor.Index = 0;
+        if (guardBeforeGetEntry)
+        {
+            // Preserve leading early-return guards (e.g., Main.tileLighted[type] in TileLoader.ModifyLight).
+            if (!cursor.TryGotoNext(
+                    MoveType.Before,
+                    i => i.MatchLdarg(2),
+                    i => i.MatchCall(loaderType, getEntryMethodName)))
+            {
+                return false;
+            }
+        }
+
         cursor.MoveAfterLabels();
         cursor.Emit(CecilOpCodes.Ldarg_2);
         cursor.Emit(CecilOpCodes.Call, il.Import(predicate));
@@ -723,8 +791,10 @@ public static class TileDrawBatchPatch
         _tilePreDrawMask = Array.Empty<bool>();
         _tilePostDrawMask = Array.Empty<bool>();
         _tileDrawEffectsMask = Array.Empty<bool>();
+        _tileModifyLightMask = Array.Empty<bool>();
         _wallPreDrawMask = Array.Empty<bool>();
         _wallPostDrawMask = Array.Empty<bool>();
+        _wallModifyLightMask = Array.Empty<bool>();
     }
 
     private sealed class StateResetDisposable : IDisposable

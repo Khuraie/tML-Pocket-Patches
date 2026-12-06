@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
@@ -77,6 +78,8 @@ public static class ParallelAndLockPatch
     private delegate void ParticleDrawHook(ParticleDrawOrig orig, ParticleRenderer self, SpriteBatch spriteBatch);
     private delegate void DoDrawOrig(Main main, GameTime gameTime);
     private delegate void DoDrawHook(DoDrawOrig orig, Main main, GameTime gameTime);
+    private delegate bool TransferAssetsOrig(AssetRepository self);
+    private delegate bool TransferAssetsHook(TransferAssetsOrig orig, AssetRepository self);
 
     private sealed class TileLightExportContext
     {
@@ -97,6 +100,11 @@ public static class ParallelAndLockPatch
     private static volatile bool _parallelTuningActive;
     private static volatile bool _assetCacheActive;
     private static ParallelBatch? _pooledBatch;
+    private static Func<AssetRepository, ConcurrentQueue<Action>?>? _getAssetTransferQueue;
+    private static Func<AssetRepository, object?>? _getAssetRequestLock;
+    private static Func<bool>? _assetIsMainThread;
+    private static Func<bool>? _getModLoaderIsLoading;
+    private static readonly long AssetTransferBudgetTicks = Math.Max(1L, (long)(Stopwatch.Frequency * 0.0025));
 
     private static Action<TileLightScanner, bool>? _setDrawInvisibleWalls;
     private static Func<TileLightScanner, FastRandom>? _getTileLightRandom;
@@ -506,6 +514,7 @@ public static class ParallelAndLockPatch
             if (needAssetCache)
             {
                 SyncAssetRepositoryHooks(config);
+                TryInstallAssetTransferFastPath(created, hookOrder);
             }
             else
             {
@@ -640,7 +649,14 @@ public static class ParallelAndLockPatch
                 return false;
             }
 
-            return HasAllBigScores("cpu_capacity") || HasAllBigScores("cpufreq/cpuinfo_max_freq");
+            // Trust kernel cpu_capacity when readable across all cores; only fall back to max clock
+            // when cpu_capacity is unavailable (clock ratio alone false-positives SD 8 Gen 1/2/3).
+            if (TryEvaluateAllBigScores("cpu_capacity", out bool isAllBig))
+            {
+                return isAllBig;
+            }
+
+            return TryEvaluateAllBigScores("cpufreq/cpuinfo_max_freq", out isAllBig) && isAllBig;
         }
         catch
         {
@@ -648,8 +664,9 @@ public static class ParallelAndLockPatch
         }
     }
 
-    private static bool HasAllBigScores(string attribute)
+    private static bool TryEvaluateAllBigScores(string attribute, out bool isAllBig)
     {
+        isAllBig = false;
         int minScore = int.MaxValue;
         int maxScore = 0;
         int count = 0;
@@ -672,8 +689,14 @@ public static class ParallelAndLockPatch
             count++;
         }
 
+        if (count < 4 || maxScore <= 0)
+        {
+            return false;
+        }
+
         // All-big SoCs keep every core >= 55% of peak core capacity/clock (no Cortex-A5xx LITTLE cluster).
-        return count >= 4 && maxScore > 0 && (long)minScore * 100L >= (long)maxScore * 55L;
+        isAllBig = (long)minScore * 100L >= (long)maxScore * 55L;
+        return true;
     }
 
     internal static void ExecuteTunedParallelFor(
@@ -1225,7 +1248,107 @@ public static class ParallelAndLockPatch
         _drawFrameSeq = 0;
         _viewportCachedSeq = 0;
         _cachedViewportValid = false;
+        _getAssetTransferQueue = null;
+        _getAssetRequestLock = null;
+        _assetIsMainThread = null;
+        _getModLoaderIsLoading = null;
         InvalidateAllAssetCaches(keepEnabled: false);
+    }
+
+    private static void TryInstallAssetTransferFastPath(List<IDisposable> created, DetourConfig hookOrder)
+    {
+        try
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            FieldInfo? queueField = typeof(AssetRepository).GetField("_assetTransferQueue", flags);
+            FieldInfo? lockField = typeof(AssetRepository).GetField("_requestLock", flags);
+            MethodInfo? isMainThreadGetter = typeof(AssetRepository).GetMethod("get_IsMainThread", flags, null, Type.EmptyTypes, null);
+            MethodInfo? transferMethod = typeof(AssetRepository).GetMethod(nameof(AssetRepository.TransferCompletedAssets), flags, null, Type.EmptyTypes, null);
+            FieldInfo? isLoadingField = typeof(ModLoader).GetField("isLoading", flags);
+
+            if (queueField is null || lockField is null || isMainThreadGetter is null || transferMethod is null)
+            {
+                return;
+            }
+
+            _getAssetTransferQueue = EmitFieldGetter<AssetRepository, ConcurrentQueue<Action>?>(queueField);
+            _getAssetRequestLock = EmitFieldGetter<AssetRepository, object?>(lockField);
+            _assetIsMainThread = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), isMainThreadGetter);
+            if (isLoadingField is not null && isLoadingField.IsStatic && isLoadingField.FieldType == typeof(bool))
+            {
+                var dm = new DynamicMethod(
+                    "ParallelPatch_Get_ModLoader_isLoading",
+                    typeof(bool),
+                    Type.EmptyTypes,
+                    typeof(ModLoader),
+                    skipVisibility: true);
+                ILGenerator il = dm.GetILGenerator();
+                il.Emit(EmitOpCodes.Ldsfld, isLoadingField);
+                il.Emit(EmitOpCodes.Ret);
+                _getModLoaderIsLoading = (Func<bool>)dm.CreateDelegate(typeof(Func<bool>));
+            }
+
+            created.Add(new Hook(transferMethod, (TransferAssetsHook)OnAssetRepositoryTransferCompletedAssets, hookOrder));
+        }
+        catch (Exception ex)
+        {
+            _getAssetTransferQueue = null;
+            _getAssetRequestLock = null;
+            _assetIsMainThread = null;
+            _getModLoaderIsLoading = null;
+            Console.WriteLine($"[MobilePerfParallelLock] Skipped AssetRepository.TransferCompletedAssets fast path ({ex.Message}).");
+        }
+    }
+
+    private static bool OnAssetRepositoryTransferCompletedAssets(TransferAssetsOrig orig, AssetRepository self)
+    {
+        if (self is null || self.IsDisposed || _assetIsMainThread is null || !_assetIsMainThread())
+        {
+            return orig(self!);
+        }
+
+        ConcurrentQueue<Action>? queue = _getAssetTransferQueue?.Invoke(self);
+        if (queue is null)
+        {
+            return orig(self);
+        }
+
+        // Lock-free empty fast path avoids Monitor.Enter(_requestLock) across every loaded mod every frame.
+        if (queue.IsEmpty)
+        {
+            return false;
+        }
+
+        // During active gameplay, time-slice multi-item async GPU uploads (~2.5ms budget, always >= 1 item)
+        // so boss-phase asset bursts spread smoothly across frames without deadlocking TransferAllAssets().
+        if (!Main.dedServ &&
+            !Main.gameMenu &&
+            !Main.gamePaused &&
+            (_getModLoaderIsLoading is null || !_getModLoaderIsLoading()))
+        {
+            object? reqLock = _getAssetRequestLock?.Invoke(self);
+            if (reqLock is not null)
+            {
+                bool transferred = false;
+                long start = Stopwatch.GetTimestamp();
+                lock (reqLock)
+                {
+                    while (queue.TryDequeue(out Action? action))
+                    {
+                        action();
+                        transferred = true;
+                        if (!queue.IsEmpty && Stopwatch.GetTimestamp() - start >= AssetTransferBudgetTicks)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                return transferred;
+            }
+        }
+
+        return orig(self);
     }
 
     private static void TryInstallTileLightExportFastPath(List<IDisposable> created)

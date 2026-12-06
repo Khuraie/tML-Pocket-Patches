@@ -43,6 +43,12 @@ public static class RenderTargetCachePatch
     private static Vector2 _lastScreenPos;
     private static int _scanFrameId;
     private static int _lastScanFrameId = -1;
+    private static bool _hasTileRectCache;
+    private static int _cachedFirstX;
+    private static int _cachedLastX;
+    private static int _cachedFirstY;
+    private static int _cachedLastY;
+    private static bool _cachedShimmerActive;
     private static ViewportScan _cachedScan;
 
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
@@ -120,7 +126,7 @@ public static class RenderTargetCachePatch
         Vector2 screenPosition,
         Vector2 targetOrigin,
         int offScreenRange,
-        float thresholdFraction = 0.65f)
+        float thresholdFraction = 0.45f)
     {
         if (offScreenRange <= 0)
         {
@@ -366,6 +372,7 @@ public static class RenderTargetCachePatch
     private static void OnSquareFrame(SquareFrameOrig orig, int i, int j, bool resetFrame)
     {
         _worldDirty = true;
+        _hasTileRectCache = false;
         orig(i, j, resetFrame);
     }
 
@@ -393,6 +400,19 @@ public static class RenderTargetCachePatch
         int lastX = Math.Clamp((int)((Main.screenPosition.X + Main.screenWidth + padPx) / 16f) + 1, firstX, maxW - 1);
         int firstY = Math.Clamp((int)((Main.screenPosition.Y - padPx) / 16f), 0, maxH - 1);
         int lastY = Math.Clamp((int)((Main.screenPosition.Y + Main.screenHeight + padPx) / 16f) + 1, firstY, maxH - 1);
+        bool shimmerActive = Main.shimmerAlpha > 0f;
+
+        if (_hasTileRectCache &&
+            !_worldDirty &&
+            Liquid.numLiquid == 0 &&
+            firstX == _cachedFirstX &&
+            lastX == _cachedLastX &&
+            firstY == _cachedFirstY &&
+            lastY == _cachedLastY &&
+            shimmerActive == _cachedShimmerActive)
+        {
+            return _cachedScan;
+        }
 
         bool hasTiles = false;
         bool hasWalls = false;
@@ -428,9 +448,15 @@ public static class RenderTargetCachePatch
 
     ScanDone:
         bool isAboveSurface = Main.worldSurface > 0 &&
-            Main.shimmerAlpha <= 0f &&
+            !shimmerActive &&
             (Main.screenPosition.Y + Main.screenHeight + padPx) < (float)((Main.worldSurface - 2.0) * 16.0);
 
+        _cachedFirstX = firstX;
+        _cachedLastX = lastX;
+        _cachedFirstY = firstY;
+        _cachedLastY = lastY;
+        _cachedShimmerActive = shimmerActive;
+        _hasTileRectCache = true;
         _cachedScan = new ViewportScan(hasTiles, hasWalls, hasLiquid, isAboveSurface);
         return _cachedScan;
     }
@@ -452,6 +478,7 @@ public static class RenderTargetCachePatch
         _lastScreenPos = Vector2.Zero;
         _lastLightMode = default;
         _lastScanFrameId = -1;
+        _hasTileRectCache = false;
         ClearEmptyFlags();
     }
 

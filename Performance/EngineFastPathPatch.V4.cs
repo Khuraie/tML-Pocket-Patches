@@ -216,6 +216,9 @@ internal static partial class EngineFastPathPatch
     private static bool _liquidViewportHasAny = true;
     private static bool _liquidWasActive = true;
     private static bool _liquidDryFastActive;
+    private static Rectangle _lastLiquidDrawArea;
+    private static uint _lastLiquidScanTick;
+    private static bool _hasLiquidScanCache;
 
     private static void InstallV4Wave2FastPaths(List<IDisposable> created, DetourConfig order, out bool mapHeadOk, out bool waterSkipOk)
     {
@@ -1033,6 +1036,16 @@ internal static partial class EngineFastPathPatch
 
     private static bool ViewportHasAnyLiquid(Rectangle drawArea)
     {
+        uint tick = Main.GameUpdateCount;
+        if (_hasLiquidScanCache &&
+            !_liquidViewportHasAny &&
+            Liquid.numLiquid == 0 &&
+            drawArea == _lastLiquidDrawArea &&
+            unchecked(tick - _lastLiquidScanTick) < 15u)
+        {
+            return false;
+        }
+
         int x0 = Math.Max(0, drawArea.X - 2);
         int y0 = Math.Max(0, drawArea.Y - 2);
         int x1 = Math.Min(Main.maxTilesX, drawArea.X + drawArea.Width + 2);
@@ -1044,11 +1057,15 @@ internal static partial class EngineFastPathPatch
             {
                 if (Main.tile[x, y].LiquidAmount != 0)
                 {
+                    _hasLiquidScanCache = false;
                     return true;
                 }
             }
         }
 
+        _lastLiquidDrawArea = drawArea;
+        _lastLiquidScanTick = tick;
+        _hasLiquidScanCache = true;
         return false;
     }
 
@@ -1092,5 +1109,8 @@ internal static partial class EngineFastPathPatch
         _liquidViewportHasAny = true;
         _liquidWasActive = true;
         _liquidDryFastActive = false;
+        _hasLiquidScanCache = false;
+        _lastLiquidDrawArea = default;
+        _lastLiquidScanTick = 0;
     }
 }
