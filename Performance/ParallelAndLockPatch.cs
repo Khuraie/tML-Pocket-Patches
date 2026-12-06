@@ -635,7 +635,7 @@ public static class ParallelAndLockPatch
     {
         try
         {
-            if (!OperatingSystem.IsLinux())
+            if (!OperatingSystem.IsLinux() && !OperatingSystem.IsAndroid())
             {
                 return false;
             }

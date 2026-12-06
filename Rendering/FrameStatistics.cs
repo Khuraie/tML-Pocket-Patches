@@ -36,6 +36,9 @@ internal static class FrameStatistics
     private static int lastGc0;
     private static int lastGc1;
     private static int lastGc2;
+    private static int lastFrameGc0;
+    private static int lastFrameGc1;
+    private static int lastFrameGc2;
     private static int phaseFrames;
     private static long updateTicks;
     private static long drawTotalTicks;
@@ -43,6 +46,21 @@ internal static class FrameStatistics
     private static long fxTicks;
     private static long presentTicks;
     private static long rtBuildTicks;
+    private static long frameUpdateTicks;
+    private static long frameDrawTotalTicks;
+    private static long frameLightTicks;
+    private static long frameFxTicks;
+    private static long frameRtBuildTicks;
+    private static double worstFrameMs;
+    private static long worstUpdateTicks;
+    private static long worstLightTicks;
+    private static long worstDrawExclTicks;
+    private static long worstRtBuildTicks;
+    private static long worstFxTicks;
+    private static long worstPresentTicks;
+    private static int worstGc0;
+    private static int worstGc1;
+    private static int worstGc2;
     private static (double Fps, double MeanMs, double LowFps, double P95Ms, double WorstMs) sample;
 
     internal static void InstallPhaseHooks(List<IDisposable> hooks)
@@ -58,7 +76,12 @@ internal static class FrameStatistics
                 {
                     long start = Stopwatch.GetTimestamp();
                     try { orig(main, ref gameTime); }
-                    finally { updateTicks += Stopwatch.GetTimestamp() - start; }
+                    finally
+                    {
+                        long dt = Stopwatch.GetTimestamp() - start;
+                        updateTicks += dt;
+                        frameUpdateTicks += dt;
+                    }
                 }), order));
             }
 
@@ -69,7 +92,12 @@ internal static class FrameStatistics
                 {
                     long start = Stopwatch.GetTimestamp();
                     try { orig(main, gameTime); }
-                    finally { drawTotalTicks += Stopwatch.GetTimestamp() - start; }
+                    finally
+                    {
+                        long dt = Stopwatch.GetTimestamp() - start;
+                        drawTotalTicks += dt;
+                        frameDrawTotalTicks += dt;
+                    }
                 }), order));
             }
 
@@ -80,7 +108,12 @@ internal static class FrameStatistics
                 {
                     long start = Stopwatch.GetTimestamp();
                     try { orig(main); }
-                    finally { lightTicks += Stopwatch.GetTimestamp() - start; }
+                    finally
+                    {
+                        long dt = Stopwatch.GetTimestamp() - start;
+                        lightTicks += dt;
+                        frameLightTicks += dt;
+                    }
                 }), order));
             }
 
@@ -93,7 +126,12 @@ internal static class FrameStatistics
                     {
                         long start = Stopwatch.GetTimestamp();
                         try { orig(main); }
-                        finally { rtBuildTicks += Stopwatch.GetTimestamp() - start; }
+                        finally
+                        {
+                            long dt = Stopwatch.GetTimestamp() - start;
+                            rtBuildTicks += dt;
+                            frameRtBuildTicks += dt;
+                        }
                     }), order));
                 }
             }
@@ -110,7 +148,12 @@ internal static class FrameStatistics
                 {
                     long start = Stopwatch.GetTimestamp();
                     try { orig(manager, finalTex, target1, target2, clearColor); }
-                    finally { fxTicks += Stopwatch.GetTimestamp() - start; }
+                    finally
+                    {
+                        long dt = Stopwatch.GetTimestamp() - start;
+                        fxTicks += dt;
+                        frameFxTicks += dt;
+                    }
                 }), order));
             }
         }
@@ -129,6 +172,7 @@ internal static class FrameStatistics
         started = previousPresent = lastLogged = 0;
         frames = sampleCount = 0;
         lastGc0 = lastGc1 = lastGc2 = 0;
+        lastFrameGc0 = lastFrameGc1 = lastFrameGc2 = 0;
         ResetPhaseWindow();
         sample = default;
     }
@@ -141,18 +185,46 @@ internal static class FrameStatistics
             // Start a fresh window after startup or a suspended render loop.
             started = previousPresent = lastLogged = now;
             frames = sampleCount = 0;
-            lastGc0 = GC.CollectionCount(0);
-            lastGc1 = GC.CollectionCount(1);
-            lastGc2 = GC.CollectionCount(2);
+            lastGc0 = lastFrameGc0 = GC.CollectionCount(0);
+            lastGc1 = lastFrameGc1 = GC.CollectionCount(1);
+            lastGc2 = lastFrameGc2 = GC.CollectionCount(2);
             ResetPhaseWindow();
             sample = default;
             return;
         }
-        frameTimes[sampleCount++ % frameTimes.Length] = Stopwatch.GetElapsedTime(previousPresent, now).TotalMilliseconds;
+        double frameMs = Stopwatch.GetElapsedTime(previousPresent, now).TotalMilliseconds;
+        frameTimes[sampleCount++ % frameTimes.Length] = frameMs;
         previousPresent = now;
         frames++;
         phaseFrames++;
         presentTicks += presentElapsedTicks;
+        int curGc0 = GC.CollectionCount(0);
+        int curGc1 = GC.CollectionCount(1);
+        int curGc2 = GC.CollectionCount(2);
+        int fg0 = curGc0 - lastFrameGc0;
+        int fg1 = curGc1 - lastFrameGc1;
+        int fg2 = curGc2 - lastFrameGc2;
+        lastFrameGc0 = curGc0;
+        lastFrameGc1 = curGc1;
+        lastFrameGc2 = curGc2;
+        if (frameMs > worstFrameMs)
+        {
+            worstFrameMs = frameMs;
+            worstUpdateTicks = frameUpdateTicks;
+            worstLightTicks = frameLightTicks;
+            worstDrawExclTicks = Math.Max(0L, frameDrawTotalTicks - frameLightTicks - frameFxTicks);
+            worstRtBuildTicks = frameRtBuildTicks;
+            worstFxTicks = frameFxTicks;
+            worstPresentTicks = presentElapsedTicks;
+            worstGc0 = fg0;
+            worstGc1 = fg1;
+            worstGc2 = fg2;
+        }
+        frameUpdateTicks = 0;
+        frameDrawTotalTicks = 0;
+        frameLightTicks = 0;
+        frameFxTicks = 0;
+        frameRtBuildTicks = 0;
         double elapsed = Stopwatch.GetElapsedTime(started, now).TotalSeconds;
         if (elapsed < 1) return;
 
@@ -181,13 +253,24 @@ internal static class FrameStatistics
             lastGc1 = gc1;
             lastGc2 = gc2;
 
-            double invFrameMs = phaseFrames > 0 ? 1000.0 / (Stopwatch.Frequency * (double)phaseFrames) : 0.0;
+            double tickToMs = 1000.0 / Stopwatch.Frequency;
+            double invFrameMs = phaseFrames > 0 ? tickToMs / (double)phaseFrames : 0.0;
             double updMs = updateTicks * invFrameMs;
             double lightMs = lightTicks * invFrameMs;
             double fxMs = fxTicks * invFrameMs;
             double drawExclMs = Math.Max(0.0, (drawTotalTicks - lightTicks - fxTicks) * invFrameMs);
             double presMs = presentTicks * invFrameMs;
             double rtBuildMs = rtBuildTicks * invFrameMs;
+            double wFrameMs = worstFrameMs;
+            double wUpdMs = worstUpdateTicks * tickToMs;
+            double wLightMs = worstLightTicks * tickToMs;
+            double wDrawMs = worstDrawExclTicks * tickToMs;
+            double wRtMs = worstRtBuildTicks * tickToMs;
+            double wFxMs = worstFxTicks * tickToMs;
+            double wPresMs = worstPresentTicks * tickToMs;
+            int wG0 = worstGc0;
+            int wG1 = worstGc1;
+            int wG2 = worstGc2;
             ResetPhaseWindow();
 
             string state = Main.gameMenu ? "menu" : (Main.gamePaused ? "paused" : "world");
@@ -198,7 +281,7 @@ internal static class FrameStatistics
                 : "n/a";
             Console.WriteLine(string.Create(
                 CultureInfo.InvariantCulture,
-                $"[MobilePerfStats] state={state} fps={sample.Fps:0.0} avg={sample.MeanMs:0.0}ms p95={sample.P95Ms:0.0}ms 1%low={sample.LowFps:0.0} max={sample.WorstMs:0.0}ms | phases upd={updMs:0.0} light={lightMs:0.0} draw={drawExclMs:0.0}(rt={rtBuildMs:0.0}) fx={fxMs:0.0} pres={presMs:0.0}ms | heap={heapMiB}MiB gc=+{d0}/+{d1}/+{d2} | thermal={AdpfPatch.CurrentThermalPressure}({headroomText}) | dustCap={Main.maxDustToDraw}"));
+                $"[MobilePerfStats] state={state} fps={sample.Fps:0.0} avg={sample.MeanMs:0.0}ms p95={sample.P95Ms:0.0}ms 1%low={sample.LowFps:0.0} max={sample.WorstMs:0.0}ms | phases upd={updMs:0.0} light={lightMs:0.0} draw={drawExclMs:0.0}(rt={rtBuildMs:0.0}) fx={fxMs:0.0} pres={presMs:0.0}ms | worst={wFrameMs:0.0}ms(upd={wUpdMs:0.0} light={wLightMs:0.0} draw={wDrawMs:0.0}(rt={wRtMs:0.0}) fx={wFxMs:0.0} pres={wPresMs:0.0} gc=+{wG0}/+{wG1}/+{wG2}) | heap={heapMiB}MiB gc=+{d0}/+{d1}/+{d2} | thermal={AdpfPatch.CurrentThermalPressure}({headroomText}) | dustCap={Main.maxDustToDraw}"));
         }
     }
 
@@ -211,5 +294,20 @@ internal static class FrameStatistics
         fxTicks = 0;
         presentTicks = 0;
         rtBuildTicks = 0;
+        frameUpdateTicks = 0;
+        frameDrawTotalTicks = 0;
+        frameLightTicks = 0;
+        frameFxTicks = 0;
+        frameRtBuildTicks = 0;
+        worstFrameMs = 0;
+        worstUpdateTicks = 0;
+        worstLightTicks = 0;
+        worstDrawExclTicks = 0;
+        worstRtBuildTicks = 0;
+        worstFxTicks = 0;
+        worstPresentTicks = 0;
+        worstGc0 = 0;
+        worstGc1 = 0;
+        worstGc2 = 0;
     }
 }

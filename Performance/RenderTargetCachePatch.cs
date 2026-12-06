@@ -116,6 +116,24 @@ public static class RenderTargetCachePatch
         }
     }
 
+    internal static bool IsApproachingEdge(
+        Vector2 screenPosition,
+        Vector2 targetOrigin,
+        int offScreenRange,
+        float thresholdFraction = 0.65f)
+    {
+        if (offScreenRange <= 0)
+        {
+            return false;
+        }
+
+        float limit = offScreenRange * thresholdFraction;
+        float centerX = targetOrigin.X + offScreenRange;
+        float centerY = targetOrigin.Y + offScreenRange;
+        return Math.Abs(screenPosition.X - centerX) >= limit ||
+               Math.Abs(screenPosition.Y - centerY) >= limit;
+    }
+
     internal static bool ShouldParkRoundRobin(
         int cadence,
         bool isPaused,
@@ -123,9 +141,10 @@ public static class RenderTargetCachePatch
         bool worldDirty,
         bool cameraJumped,
         bool modeChanged,
-        int counter)
+        int counter,
+        bool approachingEdge = false)
     {
-        if (!hasBuiltWorldTargets || worldDirty || cameraJumped || modeChanged)
+        if (!hasBuiltWorldTargets || worldDirty || cameraJumped || modeChanged || approachingEdge)
         {
             return false;
         }
@@ -196,8 +215,11 @@ public static class RenderTargetCachePatch
         bool parked = false;
         if (Main.renderCount is >= 0 and <= 3)
         {
+            bool approachingEdge = _hasBuiltWorldTargets && !Main.gamePaused &&
+                (IsApproachingEdge(Main.screenPosition, Main.sceneTilePos, Main.offScreenRange) ||
+                 (!_wallCleanEmpty && IsApproachingEdge(Main.screenPosition, Main.sceneWallPos, Main.offScreenRange)));
             int counter = Main.gamePaused ? 1 : ++_cadenceCounter;
-            if (ShouldParkRoundRobin(_cadence, Main.gamePaused, _hasBuiltWorldTargets, _worldDirty, cameraJumped, modeChanged, counter))
+            if (ShouldParkRoundRobin(_cadence, Main.gamePaused, _hasBuiltWorldTargets, _worldDirty, cameraJumped, modeChanged, counter, approachingEdge))
             {
                 savedRenderCount = Main.renderCount;
                 Main.renderCount = -1;
