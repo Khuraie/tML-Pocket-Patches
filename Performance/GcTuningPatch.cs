@@ -28,7 +28,7 @@ internal static class GcTuningPatch
     private const long MinSoftBoundaryIntervalMs = 5000;
     private const long MemoryPressureCheckIntervalMs = 30000;
     private const long MinEmergencyHeapFloorBytes = 384L * 1024L * 1024L;
-    private const long MaxEmergencyHeapFloorBytes = 1400L * 1024L * 1024L;
+    private const long MaxEmergencyHeapFloorBytes = 6144L * 1024L * 1024L;
 
     private static readonly List<IDisposable> Hooks = new();
     private static readonly object SyncLock = new();
