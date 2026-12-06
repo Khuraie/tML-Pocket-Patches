@@ -50,7 +50,7 @@ public static class ParticleBudgetPatch
     private static int _configuredDustBudget;
     private static int _savedVanillaMaxDustToDraw;
     private static int _lastAppliedDustCap;
-    private static bool _thermalAutoStepDown;
+    private static string _thermalStepDownMode = PerfConfig.ThermalModeOff;
     private static bool _lowEndMargins;
     private static Func<AndroidThermalPressure>? _getThermalPressure;
     private static AndroidThermalPressure _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
@@ -61,7 +61,9 @@ public static class ParticleBudgetPatch
         ArgumentNullException.ThrowIfNull(getThermalPressure);
 
         var created = new List<IDisposable>();
-        bool needDustBudget = config.MaxActiveDustBudget > 0 || config.ThermalAutoStepDown;
+        string thermalMode = config.EffectiveThermalStepDownMode;
+        bool thermalEnabled = !string.Equals(thermalMode, PerfConfig.ThermalModeOff, StringComparison.Ordinal);
+        bool needDustBudget = config.MaxActiveDustBudget > 0 || thermalEnabled;
         bool needDustCull = config.OffscreenDustCulling;
         bool needGoreCull = config.OffscreenGoreCulling;
 
@@ -74,8 +76,8 @@ public static class ParticleBudgetPatch
         _configuredDustBudget = config.MaxActiveDustBudget;
         _savedVanillaMaxDustToDraw = 0;
         _lastAppliedDustCap = 0;
-        _thermalAutoStepDown = config.ThermalAutoStepDown;
-        _lowEndMargins = false;
+        _thermalStepDownMode = thermalMode;
+        _lowEndMargins = config.LowEndCullMargins;
         _getThermalPressure = getThermalPressure;
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
 
@@ -153,7 +155,8 @@ public static class ParticleBudgetPatch
             Console.WriteLine(
                 $"[MobilePerfParticle] Active: dustCull={(needDustCull ? "on" : "off")}, " +
                 $"goreCull={(needGoreCull ? "on" : "off")}, dustBudget={config.MaxActiveDustBudget}, " +
-                $"thermalStep={(config.ThermalAutoStepDown ? "on" : "off")}.");
+                $"lowEndMargins={(config.LowEndCullMargins ? "on" : "off")}, " +
+                $"thermalStep={thermalMode}.");
             return created;
         }
         catch
@@ -171,14 +174,36 @@ public static class ParticleBudgetPatch
     internal static int ComputeEffectiveDustBudget(
         int configuredBudget,
         bool thermalAutoStepDown,
+        AndroidThermalPressure pressure) =>
+        ComputeEffectiveDustBudget(
+            configuredBudget,
+            thermalAutoStepDown ? PerfConfig.ThermalModeOn : PerfConfig.ThermalModeOff,
+            pressure);
+
+    internal static int ComputeEffectiveDustBudget(
+        int configuredBudget,
+        string thermalStepDownMode,
         AndroidThermalPressure pressure)
     {
         int effective = configuredBudget > 0
             ? Math.Clamp(configuredBudget, PerfConfig.MinDustBudget, PerfConfig.MaxDustBudget)
             : 0;
 
-        if (!thermalAutoStepDown)
+        if (string.Equals(thermalStepDownMode, PerfConfig.ThermalModeOff, StringComparison.Ordinal))
         {
+            return effective;
+        }
+
+        if (string.Equals(thermalStepDownMode, PerfConfig.ThermalModeLight, StringComparison.Ordinal))
+        {
+            // Light mode ignores Warm and applies a gentle 75% dust step-down only when Throttling.
+            if (pressure >= AndroidThermalPressure.Throttling)
+            {
+                return effective > 0
+                    ? Math.Max(PerfConfig.MinDustBudget, (effective * 3) / 4)
+                    : ThermalWarmDustBudget;
+            }
+
             return effective;
         }
 
@@ -275,7 +300,7 @@ public static class ParticleBudgetPatch
         if (!Main.dedServ)
         {
             AndroidThermalPressure pressure = _getThermalPressure?.Invoke() ?? AndroidThermalPressure.Normal;
-            int effective = ComputeEffectiveDustBudget(_configuredDustBudget, _thermalAutoStepDown, pressure);
+            int effective = ComputeEffectiveDustBudget(_configuredDustBudget, _thermalStepDownMode, pressure);
             if (effective > 0)
             {
                 if (_savedVanillaMaxDustToDraw <= 0 || Main.maxDustToDraw != _lastAppliedDustCap)
@@ -297,7 +322,8 @@ public static class ParticleBudgetPatch
                 _lastAppliedDustCap = 0;
             }
 
-            if (_thermalAutoStepDown && pressure != _lastLoggedThermalPressure)
+            if (!string.Equals(_thermalStepDownMode, PerfConfig.ThermalModeOff, StringComparison.Ordinal) &&
+                pressure != _lastLoggedThermalPressure)
             {
                 _lastLoggedThermalPressure = pressure;
                 Console.WriteLine($"[MobilePerfParticle] Thermal pressure={pressure}; effectiveDustBudget={effective}.");
@@ -528,7 +554,7 @@ public static class ParticleBudgetPatch
         _configuredDustBudget = 0;
         _savedVanillaMaxDustToDraw = 0;
         _lastAppliedDustCap = 0;
-        _thermalAutoStepDown = false;
+        _thermalStepDownMode = PerfConfig.ThermalModeOff;
         _lowEndMargins = false;
         _getThermalPressure = null;
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;

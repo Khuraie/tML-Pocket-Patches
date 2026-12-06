@@ -19,9 +19,15 @@ public sealed class PerfConfig
     public const int MaxDustBudget = 6000;
     public const int MinLightingCadence = 1;
     public const int MaxLightingCadence = 4;
+    public const int LowDustBudget = 600;
     public const int RecommendedDustBudget = 2000;
+    public const int HighDustBudget = 3500;
+    public const int FlagshipDustBudget = 6000;
     public const int RecommendedLightingCadence = 1;
     public const string RecommendedPresetName = "recommended";
+    public const string ThermalModeOff = "off";
+    public const string ThermalModeLight = "light";
+    public const string ThermalModeOn = "on";
 
     private static readonly JsonSerializerOptions WriteOptions = new()
     {
@@ -52,9 +58,35 @@ public sealed class PerfConfig
 
     public bool OffscreenVisualDrawCulling { get; init; }
 
+    public bool LowEndCullMargins { get; init; }
+
     public bool ThermalAutoStepDown { get; init; }
 
+    public string ThermalStepDownMode { get; init; } = ThermalModeOff;
+
+    public string EffectiveThermalStepDownMode =>
+        NormalizeThermalMode(ThermalStepDownMode, ThermalAutoStepDown ? ThermalModeOn : ThermalModeOff);
+
     public static PerfConfig CreateDefault() => new();
+
+    public static PerfConfig CreateLowPreset() => new()
+    {
+        GcSustainedLowLatency = true,
+        OffscreenDustCulling = true,
+        OffscreenGoreCulling = true,
+        MaxActiveDustBudget = LowDustBudget,
+        LightingUpdateBudget = 2,
+        TileBatching = true,
+        SpriteBatchFastPath = false,
+        HotLoopPooling = true,
+        SimdLightBlur = true,
+        BigLittleParallelTuning = true,
+        AssetLookupCache = true,
+        OffscreenVisualDrawCulling = true,
+        LowEndCullMargins = true,
+        ThermalAutoStepDown = true,
+        ThermalStepDownMode = ThermalModeOn,
+    };
 
     /// <summary>
     /// Returns the verified daily-driver optimization preset activated when <c>mobile-perf</c>
@@ -75,7 +107,47 @@ public sealed class PerfConfig
         BigLittleParallelTuning = true,
         AssetLookupCache = true,
         OffscreenVisualDrawCulling = true,
+        LowEndCullMargins = false,
         ThermalAutoStepDown = true,
+        ThermalStepDownMode = ThermalModeOn,
+    };
+
+    public static PerfConfig CreateHighPreset() => new()
+    {
+        GcSustainedLowLatency = true,
+        OffscreenDustCulling = true,
+        OffscreenGoreCulling = true,
+        MaxActiveDustBudget = HighDustBudget,
+        LightingUpdateBudget = RecommendedLightingCadence,
+        TileBatching = true,
+        SpriteBatchFastPath = false,
+        HotLoopPooling = true,
+        SimdLightBlur = true,
+        BigLittleParallelTuning = true,
+        AssetLookupCache = true,
+        OffscreenVisualDrawCulling = true,
+        LowEndCullMargins = false,
+        ThermalAutoStepDown = true,
+        ThermalStepDownMode = ThermalModeLight,
+    };
+
+    public static PerfConfig CreateFlagshipPreset() => new()
+    {
+        GcSustainedLowLatency = true,
+        OffscreenDustCulling = false,
+        OffscreenGoreCulling = false,
+        MaxActiveDustBudget = FlagshipDustBudget,
+        LightingUpdateBudget = RecommendedLightingCadence,
+        TileBatching = true,
+        SpriteBatchFastPath = false,
+        HotLoopPooling = true,
+        SimdLightBlur = true,
+        BigLittleParallelTuning = true,
+        AssetLookupCache = true,
+        OffscreenVisualDrawCulling = true,
+        LowEndCullMargins = false,
+        ThermalAutoStepDown = false,
+        ThermalStepDownMode = ThermalModeOff,
     };
 
     public static string ResolveUserDataDirectory(IAndroidBridge? bridge, string? savePathOverride = null)
@@ -162,6 +234,7 @@ public sealed class PerfConfig
             }
 
             PerfConfig baseline = ResolvePresetBaseline(fields);
+            string thermalMode = ReadThermalStepDownMode(fields, baseline.EffectiveThermalStepDownMode);
 
             return new PerfConfig
             {
@@ -177,7 +250,9 @@ public sealed class PerfConfig
                 BigLittleParallelTuning = ReadBool(fields, nameof(BigLittleParallelTuning), baseline.BigLittleParallelTuning),
                 AssetLookupCache = ReadBool(fields, nameof(AssetLookupCache), baseline.AssetLookupCache),
                 OffscreenVisualDrawCulling = ReadBool(fields, nameof(OffscreenVisualDrawCulling), baseline.OffscreenVisualDrawCulling),
-                ThermalAutoStepDown = ReadBool(fields, nameof(ThermalAutoStepDown), baseline.ThermalAutoStepDown),
+                LowEndCullMargins = ReadBool(fields, nameof(LowEndCullMargins), baseline.LowEndCullMargins),
+                ThermalAutoStepDown = !string.Equals(thermalMode, ThermalModeOff, StringComparison.Ordinal),
+                ThermalStepDownMode = thermalMode,
             };
         }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or NotSupportedException)
@@ -200,7 +275,89 @@ public sealed class PerfConfig
         $"parallelTune={OnOff(BigLittleParallelTuning)}, " +
         $"assetCache={OnOff(AssetLookupCache)}, " +
         $"visualDrawCull={OnOff(OffscreenVisualDrawCulling)}, " +
-        $"thermalStep={OnOff(ThermalAutoStepDown)}";
+        $"lowEndMargins={OnOff(LowEndCullMargins)}, " +
+        $"thermalStep={EffectiveThermalStepDownMode}";
+
+    public static string NormalizeThermalMode(string? raw, string fallback = ThermalModeOff)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return fallback;
+        }
+
+        string trimmed = raw.Trim();
+        if (string.Equals(trimmed, ThermalModeOn, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase))
+        {
+            return ThermalModeOn;
+        }
+
+        if (string.Equals(trimmed, ThermalModeLight, StringComparison.OrdinalIgnoreCase))
+        {
+            return ThermalModeLight;
+        }
+
+        if (string.Equals(trimmed, ThermalModeOff, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "false", StringComparison.OrdinalIgnoreCase))
+        {
+            return ThermalModeOff;
+        }
+
+        return fallback;
+    }
+
+    private static string ReadThermalStepDownMode(Dictionary<string, JsonElement> fields, string defaultMode)
+    {
+        if (fields.TryGetValue(nameof(ThermalStepDownMode), out JsonElement modeElement))
+        {
+            if (modeElement.ValueKind == JsonValueKind.String)
+            {
+                string parsed = NormalizeThermalMode(modeElement.GetString(), string.Empty);
+                if (parsed.Length > 0)
+                {
+                    return parsed;
+                }
+            }
+            else if (modeElement.ValueKind == JsonValueKind.True)
+            {
+                return ThermalModeOn;
+            }
+            else if (modeElement.ValueKind == JsonValueKind.False)
+            {
+                return ThermalModeOff;
+            }
+
+            Console.WriteLine($"[MobilePerfConfig] Invalid thermal mode for '{nameof(ThermalStepDownMode)}'; using {defaultMode}.");
+            return defaultMode;
+        }
+
+        if (fields.TryGetValue(nameof(ThermalAutoStepDown), out JsonElement legacyElement))
+        {
+            if (legacyElement.ValueKind == JsonValueKind.True)
+            {
+                return ThermalModeOn;
+            }
+
+            if (legacyElement.ValueKind == JsonValueKind.False)
+            {
+                return ThermalModeOff;
+            }
+
+            if (legacyElement.ValueKind == JsonValueKind.String)
+            {
+                string parsed = NormalizeThermalMode(legacyElement.GetString(), string.Empty);
+                if (parsed.Length > 0)
+                {
+                    return parsed;
+                }
+            }
+
+            Console.WriteLine($"[MobilePerfConfig] Invalid value for '{nameof(ThermalAutoStepDown)}'; using {defaultMode}.");
+            return defaultMode;
+        }
+
+        return defaultMode;
+    }
 
     private static string OnOff(bool value) => value ? "on" : "off";
 
@@ -277,10 +434,27 @@ public sealed class PerfConfig
         }
 
         string preset = (presetElement.GetString() ?? string.Empty).Trim();
+        if (string.Equals(preset, "low", StringComparison.OrdinalIgnoreCase))
+        {
+            return CreateLowPreset();
+        }
+
         if (string.Equals(preset, RecommendedPresetName, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(preset, "mid", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(preset, "mobile-perf", StringComparison.OrdinalIgnoreCase))
         {
             return CreateRecommendedPreset();
+        }
+
+        if (string.Equals(preset, "high", StringComparison.OrdinalIgnoreCase))
+        {
+            return CreateHighPreset();
+        }
+
+        if (string.Equals(preset, "flagship", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(preset, "max", StringComparison.OrdinalIgnoreCase))
+        {
+            return CreateFlagshipPreset();
         }
 
         if (preset.Length == 0 ||

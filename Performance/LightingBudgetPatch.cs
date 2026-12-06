@@ -40,14 +40,16 @@ public static class LightingBudgetPatch
         ArgumentNullException.ThrowIfNull(getThermalPressure);
 
         var created = new List<IDisposable>();
-        if (config.LightingUpdateBudget <= 0 && !config.ThermalAutoStepDown)
+        // Light thermal mode preserves lighting cadence and only softens dust budget.
+        bool thermalLightingStep = string.Equals(config.EffectiveThermalStepDownMode, PerfConfig.ThermalModeOn, StringComparison.Ordinal);
+        if (config.LightingUpdateBudget <= 0 && !thermalLightingStep)
         {
             ResetState();
             return created;
         }
 
         _configuredLightingBudget = config.LightingUpdateBudget;
-        _thermalAutoStepDown = config.ThermalAutoStepDown;
+        _thermalAutoStepDown = thermalLightingStep;
         _getThermalPressure = getThermalPressure;
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
         _simTickCounter = 0;
@@ -73,7 +75,7 @@ public static class LightingBudgetPatch
 
             Console.WriteLine(
                 $"[MobilePerfLighting] Active: lightingBudget={config.LightingUpdateBudget}, " +
-                $"thermalStep={(config.ThermalAutoStepDown ? "on" : "off")}.");
+                $"thermalStep={config.EffectiveThermalStepDownMode}.");
             return created;
         }
         catch
