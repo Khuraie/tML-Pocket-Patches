@@ -30,14 +30,18 @@ public static class Patcher
     private delegate bool UnloadHook(UnloadOrig orig);
     private static readonly List<IDisposable> hooks = new();
     private static readonly FramePacer pacer = new(120);
+    private static readonly FramePacer stockPacer = new(60);
+    private static int foregroundFrameCap = 120;
     private static ILHook? timingHook;
     private static IAndroidBridge? bridge;
     private static int lastNativeTargetFps;
     internal static string? LastError { get; private set; }
 
-    internal static void AttachBridge(IAndroidBridge? androidBridge)
+    internal static void AttachBridge(IAndroidBridge? androidBridge, int frameCap = 120)
     {
         bridge = androidBridge;
+        foregroundFrameCap = frameCap;
+        stockPacer.Reset();
         lastNativeTargetFps = 0;
     }
 
@@ -71,14 +75,24 @@ public static class Patcher
 
     private static bool IsForeground => !Main.dedServ && Main.instance?.IsActive == true;
 
-    internal static int ActiveTargetFps => timingHook != null && IsForeground ? 120 : 60;
+    internal static int ActiveTargetFps => timingHook != null && IsForeground ? foregroundFrameCap : 60;
+
+    private static bool UseNativePacing => foregroundFrameCap != 0 && IsNativeFramePacingActive();
+
+    internal static void PaceStockFrames(IAndroidBridge androidBridge)
+    {
+        if (timingHook == null && IsForeground)
+            stockPacer.WaitForNextFrame(androidBridge.IsFramePacingActive);
+        else
+            stockPacer.Reset();
+    }
 
     private static bool IsNativeFramePacingActive() => bridge?.IsFramePacingActive == true;
 
     private static void SyncNativeTargetFps(int fps)
     {
         var currentBridge = bridge;
-        if (currentBridge == null || lastNativeTargetFps == fps) return;
+        if (currentBridge == null || fps == 0 || lastNativeTargetFps == fps) return;
         lastNativeTargetFps = fps;
         currentBridge.SetTargetFrameRate(fps);
     }
@@ -93,12 +107,13 @@ public static class Patcher
         {
             timingHook = new ILHook(Method(typeof(Main), "DoUpdate", typeof(GameTime).MakeByRefType()), UseNativeAccumulator);
             SyncNativeTargetFps(ActiveTargetFps);
-            bool nativePacing = IsNativeFramePacingActive();
-            Console.WriteLine($"[TModLoaderFrameRatePatch] Ready: foreground render cap=120 FPS, native simulation=60 Hz, pacing={(nativePacing ? "swappy" : "cpu-fallback")}; tML MVID={typeof(Main).Module.ModuleVersionId}.");
+            string capLabel = foregroundFrameCap == 0 ? "unlimited" : $"{foregroundFrameCap} FPS";
+            string pacingLabel = foregroundFrameCap == 0 ? "uncapped" : (UseNativePacing ? "swappy" : "cpu-fallback");
+            Console.WriteLine($"[TModLoaderFrameRatePatch] Ready: foreground render cap={capLabel}, native simulation=60 Hz, pacing={pacingLabel}; tML MVID={typeof(Main).Module.ModuleVersionId}.");
             Main.QueueMainThreadAction(() =>
             {
                 if (timingHook == null || Main.graphics == null) return;
-                Main.graphics.SynchronizeWithVerticalRetrace = IsNativeFramePacingActive();
+                Main.graphics.SynchronizeWithVerticalRetrace = UseNativePacing;
                 Main.graphics.ApplyChanges();
             });
         }
@@ -152,7 +167,8 @@ public static class Patcher
         SyncNativeTargetFps(ActiveTargetFps);
         if (timingHook != null && game is Main && IsForeground)
         {
-            pacer.WaitForNextFrame(IsNativeFramePacingActive());
+            if (foregroundFrameCap != 0)
+                pacer.WaitForNextFrame(IsNativeFramePacingActive());
             game.IsFixedTimeStep = false;
         }
         else pacer.Reset();
@@ -164,14 +180,14 @@ public static class Patcher
         orig(manager, sender, args);
         if (timingHook != null && !Main.dedServ)
             args.GraphicsDeviceInformation.PresentationParameters.PresentationInterval =
-                IsNativeFramePacingActive() ? PresentInterval.One : PresentInterval.Immediate;
+                UseNativePacing ? PresentInterval.One : PresentInterval.Immediate;
     }
 
     private static void Reset(ResetOrig orig, GraphicsDevice device, PresentationParameters parameters, GraphicsAdapter adapter)
     {
         if (timingHook != null && !Main.dedServ)
             parameters.PresentationInterval =
-                IsNativeFramePacingActive() ? PresentInterval.One : PresentInterval.Immediate;
+                UseNativePacing ? PresentInterval.One : PresentInterval.Immediate;
         orig(device, parameters, adapter);
     }
 
@@ -181,6 +197,7 @@ public static class Patcher
         foreach (var hook in hooks.AsEnumerable().Reverse()) hook.Dispose();
         hooks.Clear();
         pacer.Reset();
+        stockPacer.Reset();
         bridge = null;
         lastNativeTargetFps = 0;
     }

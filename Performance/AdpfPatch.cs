@@ -162,6 +162,7 @@ public static class AdpfPatch
         // Report every 4th frame (window peak) or immediately on a spike (>=85% of budget, capped at 14 ms)
         // so ADPF PowerHAL boosts promptly instead of under-clocking on multi-update frames.
         int targetFps = FrameRate.Patcher.ActiveTargetFps;
+        if (targetFps == 0) targetFps = 120; // Retain high-refresh CPU work budget for uncapped rendering.
         long targetNanos = (1_000_000_000L + targetFps / 2) / targetFps;
         long spikeThresholdNanos = Math.Min(SpikeThresholdNanos, targetNanos * 85 / 100);
         if (++_framesSinceReport < ReportCadenceFrames && _windowMaxNanos < spikeThresholdNanos)

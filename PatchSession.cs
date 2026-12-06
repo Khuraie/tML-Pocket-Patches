@@ -29,9 +29,16 @@ public sealed class PatchSession : IDisposable
             // The frame timing lifecycle must wrap hosting's lifecycle during reloads.
             if (Hosting.Patcher.Initialize(IntPtr.Zero, 0) != 0)
                 bridge.ShowToast("联机托管补丁安装失败，已回退为普通客户端");
+            int frameRateCap = Environment.GetEnvironmentVariable("TML_GAME_FRAME_RATE_CAP") switch
+            {
+                "0" => 0,
+                "120" => 120,
+                null when enabled.Contains("mobile-framerate") => 120,
+                _ => 60,
+            };
             bridge.SetTargetFrameRate(60);
-            FrameRate.Patcher.AttachBridge(bridge);
-            if (enabled.Contains("mobile-framerate") && FrameRate.Patcher.Initialize(IntPtr.Zero, 0) != 0)
+            FrameRate.Patcher.AttachBridge(bridge, frameRateCap);
+            if (frameRateCap != 60 && FrameRate.Patcher.Initialize(IntPtr.Zero, 0) != 0)
                 bridge.ShowToast("高帧率补丁安装失败，已回退为原生帧率");
             bool enableGcTuning = enabled.Contains("mobile-perf-gc") || IsTruthyEnv("TML_PERF_GC_TUNING");
             if (enableGcTuning && Performance.GcTuningPatch.Initialize() != 0)
@@ -78,6 +85,7 @@ public sealed class PatchSession : IDisposable
             }
             if (presented)
             {
+                FrameRate.Patcher.PaceStockFrames(bridge);
                 FrameStatistics.AfterPresent(reportFrameRate);
                 firstFrame.AfterPresent(() => null);
             }

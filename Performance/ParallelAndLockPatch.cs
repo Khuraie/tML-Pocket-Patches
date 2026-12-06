@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.ExceptionServices;
@@ -48,9 +50,13 @@ namespace MobileLauncher.Patches.Performance;
 /// </summary>
 public static class ParallelAndLockPatch
 {
-    // Keep per-frame lighting/metaball/particle loops inline on the prime core to avoid LITTLE-core barrier stalls.
+    // Keep per-frame lighting/metaball/particle loops inline on big.LITTLE SoCs to avoid LITTLE-core barrier stalls;
+    // all-big SoCs (Snapdragon 8 Elite, Dimensity 9300/9400) have no slow LITTLE cluster so smaller slices scale cleanly.
     internal const int MinItemsPerWorker = 4096;
+    internal const int AllBigMinItemsPerWorker = 48;
     internal const int MaxBigLittleWorkers = 3;
+    internal const int MaxAllBigWorkers = 4;
+    private static readonly bool IsAllBigSoc = DetectAllBigTopology();
     internal const int DefaultVanillaProjFluff = 480;
     internal const int OffscreenVisualDrawMargin = 400;
     internal const float SpecialDustDrawMargin = 1050f;
@@ -571,9 +577,11 @@ public static class ParallelAndLockPatch
             }
 
             created.Insert(0, new StateResetDisposable());
+            int effectiveMinItems = IsAllBigSoc ? AllBigMinItemsPerWorker : MinItemsPerWorker;
+            int effectiveMaxWorkers = IsAllBigSoc ? MaxAllBigWorkers : MaxBigLittleWorkers;
             Console.WriteLine(
                 $"[MobilePerfParallelLock] Active: parallelTune={(needParallel ? "on" : "off")} " +
-                $"(maxWorkers={ComputeTunedWorkerCount(MinItemsPerWorker * MaxBigLittleWorkers, Environment.ProcessorCount, false)}, minItems={MinItemsPerWorker}), " +
+                $"(topology={(IsAllBigSoc ? "all-big" : "big.LITTLE")}, maxWorkers={ComputeTunedWorkerCount(effectiveMinItems * effectiveMaxWorkers, Environment.ProcessorCount, false)}, minItems={effectiveMinItems}), " +
                 $"assetCache={(needAssetCache ? "on" : "off")}, " +
                 $"visualDrawCull={(needVisualCull ? $"on(hooks={visualHooks},margin={OffscreenVisualDrawMargin}px)" : "off")}.");
             return created;
@@ -608,17 +616,64 @@ public static class ParallelAndLockPatch
             return 1;
         }
 
+        int maxCoreWorkers = IsAllBigSoc ? MaxAllBigWorkers : MaxBigLittleWorkers;
+        int minItems = IsAllBigSoc ? AllBigMinItemsPerWorker : MinItemsPerWorker;
         int maxByCores = processorCount >= 6
-            ? MaxBigLittleWorkers
+            ? maxCoreWorkers
             : processorCount >= 4 ? 2 : 1;
 
-        int maxByWork = range / MinItemsPerWorker;
+        int maxByWork = range / minItems;
         if (maxByWork <= 1)
         {
             return 1;
         }
 
         return Math.Min(maxByCores, Math.Min(maxByWork, range));
+    }
+
+    private static bool DetectAllBigTopology()
+    {
+        try
+        {
+            if (!OperatingSystem.IsLinux())
+            {
+                return false;
+            }
+
+            return HasAllBigScores("cpu_capacity") || HasAllBigScores("cpufreq/cpuinfo_max_freq");
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool HasAllBigScores(string attribute)
+    {
+        int minScore = int.MaxValue;
+        int maxScore = 0;
+        int count = 0;
+        int limit = Math.Clamp(Environment.ProcessorCount, 0, 32);
+        for (int cpu = 0; cpu < limit; cpu++)
+        {
+            string path = $"/sys/devices/system/cpu/cpu{cpu}/{attribute}";
+            if (!File.Exists(path))
+            {
+                return false;
+            }
+
+            if (!int.TryParse(File.ReadAllText(path).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int score) || score <= 0)
+            {
+                return false;
+            }
+
+            if (score < minScore) minScore = score;
+            if (score > maxScore) maxScore = score;
+            count++;
+        }
+
+        // All-big SoCs keep every core >= 55% of peak core capacity/clock (no Cortex-A5xx LITTLE cluster).
+        return count >= 4 && maxScore > 0 && (long)minScore * 100L >= (long)maxScore * 55L;
     }
 
     internal static void ExecuteTunedParallelFor(
@@ -647,7 +702,7 @@ public static class ParallelAndLockPatch
         int remainder = range % workerCount;
         int queuedCount = workerCount - 1;
 
-        ParallelBatch batch = Interlocked.Exchange(ref _pooledBatch, null) ?? new ParallelBatch(MaxBigLittleWorkers - 1);
+        ParallelBatch batch = Interlocked.Exchange(ref _pooledBatch, null) ?? new ParallelBatch(Math.Max(MaxBigLittleWorkers, MaxAllBigWorkers) - 1);
         batch.Reset(queuedCount);
 
         int cursor = toExclusive;

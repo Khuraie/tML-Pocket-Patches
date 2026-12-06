@@ -6,6 +6,7 @@ using MobileLauncher.Bootstrap.Platform;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.Graphics.Light;
+using Terraria.ModLoader;
 
 namespace MobileLauncher.Patches.Performance;
 
@@ -46,6 +47,13 @@ public static class LightingBudgetPatch
         if (config.LightingUpdateBudget <= 1 && !thermalLightingStep)
         {
             ResetState();
+            return created;
+        }
+
+        if (DetectHighFpsSupportMod())
+        {
+            ResetState();
+            Console.WriteLine("[MobilePerfLighting] HighFPSSupport detected; skipping DoLightTiles throttle hook.");
             return created;
         }
 
@@ -241,6 +249,18 @@ public static class LightingBudgetPatch
         _hasLastLightState = false;
         _lastLightScreenPos = Vector2.Zero;
         _lastLightMode = default;
+    }
+
+    private static bool DetectHighFpsSupportMod()
+    {
+        try
+        {
+            return ModLoader.HasMod("HighFPSSupport");
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private sealed class StateResetDisposable : IDisposable

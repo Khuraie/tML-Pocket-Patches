@@ -86,7 +86,7 @@ internal static class FrameStatistics
                 : "n/a";
             Console.WriteLine(string.Create(
                 CultureInfo.InvariantCulture,
-                $"[MobilePerfStats] state={state} fps={sample.Fps:0.0} avg={sample.MeanMs:0.1}ms p95={sample.P95Ms:0.1}ms 1%low={sample.LowFps:0.0} max={sample.WorstMs:0.1}ms | heap={heapMiB}MiB gc=+{d0}/+{d1}/+{d2} | thermal={AdpfPatch.CurrentThermalPressure}({headroomText}) | dustCap={Main.maxDustToDraw}"));
+                $"[MobilePerfStats] state={state} fps={sample.Fps:0.0} avg={sample.MeanMs:0.0}ms p95={sample.P95Ms:0.0}ms 1%low={sample.LowFps:0.0} max={sample.WorstMs:0.0}ms | heap={heapMiB}MiB gc=+{d0}/+{d1}/+{d2} | thermal={AdpfPatch.CurrentThermalPressure}({headroomText}) | dustCap={Main.maxDustToDraw}"));
         }
     }
 }
