@@ -1,0 +1,19 @@
+{
+  "format": 2,
+  "apiVersion": 1,
+  "id": "example.lifecycle",
+  "name": "Patch lifecycle",
+  "version": "1.0.0",
+  "description": "Log when the feature loads and unloads.",
+  "scope": "game",
+  "sources": ["Lifecycle.cs"],
+  "patches": [
+    {
+      "id": "main",
+      "entryPoint": "Example.Lifecycle",
+      "settings": [
+        { "key": "logLoad", "label": "Log loading", "type": "boolean", "default": true }
+      ]
+    }
+  ]
+}

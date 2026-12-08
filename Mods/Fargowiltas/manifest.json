@@ -1,0 +1,11 @@
+[
+  {
+    "id": "touch-fargowiltas",
+    "scope": "mod",
+    "name": "Fargowiltas",
+    "description": "统计面板的触屏布局",
+    "version": "1",
+    "targetMod": "Fargowiltas",
+    "required": true
+  }
+]

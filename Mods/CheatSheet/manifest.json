@@ -1,0 +1,20 @@
+[
+  {
+    "id": "touch-cheatsheet",
+    "scope": "mod",
+    "name": "CheatSheet",
+    "description": "工具面板适配",
+    "version": "1",
+    "targetMod": "CheatSheet",
+    "required": true,
+    "settings": [
+      {
+        "key": "scrollClip",
+        "label": "修正滚动区域裁剪",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "workshopPreview": "https://images.steamusercontent.com/ugc/1922491743305380384/D2517593F554264FB44E97B322DE52B1581E8F2C/?imw=128&imh=128&ima=fit"
+  }
+]

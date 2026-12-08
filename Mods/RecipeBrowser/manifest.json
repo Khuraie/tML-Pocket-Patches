@@ -1,0 +1,22 @@
+[
+  {
+    "id": "touch-recipebrowser",
+    "scope": "mod",
+    "name": "RecipeBrowser",
+    "description": "配方查询和界面布局",
+    "version": "1",
+    "targetMod": "RecipeBrowser",
+    "required": true,
+    "settings": [
+      {
+        "key": "queryRadius",
+        "label": "拖放查询的吸附范围",
+        "type": "integer",
+        "default": 16,
+        "min": 0,
+        "max": 64
+      }
+    ],
+    "workshopPreview": "https://images.steamusercontent.com/ugc/1853809508481651551/19816B6CFAF6626FFD879C40DB8F00B6BB7A0B3B/?imw=128&imh=128&ima=fit"
+  }
+]

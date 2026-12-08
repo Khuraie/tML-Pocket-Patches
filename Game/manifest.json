@@ -1,0 +1,91 @@
+[
+  {
+    "id": "mobile-base",
+    "scope": "game",
+    "name": "资源与平台兼容",
+    "description": "资源校验、离线创意工坊、日志与 Android 系统服务。复用启动器兼容层。",
+    "version": "1.2.0",
+    "required": true,
+    "settings": [
+      {
+        "key": "logPlatform",
+        "label": "启动时记录平台与目录信息",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  {
+    "id": "mobile-touch",
+    "scope": "game",
+    "name": "MobileJoystick 触摸适配",
+    "description": "连接 FNA 原生多点触摸，并加载双摇杆、触屏背包、菜单和自定义界面布局。",
+    "version": "1.0.14",
+    "required": true
+  },
+  {
+    "id": "mobile-fullscreen",
+    "scope": "game",
+    "name": "全屏显示",
+    "description": "按实际 Surface 同步显示与全屏呈现，适配系统栏和窗口重建。",
+    "version": "1.1.2",
+    "required": true,
+    "settings": [
+      {
+        "key": "sampleMs",
+        "label": "帧统计采样周期（毫秒）",
+        "type": "integer",
+        "default": 1000,
+        "min": 250,
+        "max": 2000
+      }
+    ]
+  },
+  {
+    "id": "mobile-console",
+    "scope": "game",
+    "name": "控制台兼容",
+    "description": "适配 Android 不支持的桌面控制台操作；日志由启动器管理。",
+    "version": "1.0.3",
+    "required": true,
+    "settings": [
+      {
+        "key": "readKey",
+        "label": "控制台读取按键时返回",
+        "type": "choice",
+        "default": "Enter",
+        "choices": [
+          "Enter",
+          "Space",
+          "Escape"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "mobile-framerate",
+    "scope": "game",
+    "name": "游戏帧率上限",
+    "description": "保持 60 Hz 游戏逻辑，提高前台绘制上限；不支持的时序会自动回退。",
+    "version": "0.2.0",
+    "required": true
+  },
+  {
+    "id": "mobile-perf",
+    "scope": "game",
+    "name": "性能优化套件",
+    "description": "启用后自动应用已验证的移动端优化预设（低延迟 GC、合批与绘制快路径、大小核并行、资源缓存、屏外粒子剔除与温控预算），可在 userdata/PerfConfig.json 中按项微调。",
+    "version": "0.2.0",
+    "required": false,
+    "configFile": "userdata/PerfConfig.json"
+  },
+  {
+    "id": "mobile-hosting",
+    "scope": "game",
+    "name": "轻量联机（实验性）",
+    "description": "在游戏进程内开服，可大幅降低内存（RAM）占用，但可能导致房主游戏卡死等问题。关闭时使用原版独立服务器。",
+    "version": "0.1.0",
+    "required": false,
+    "targetVersion": "2026.09.3.1 / 2026.10.3.1"
+  }
+]

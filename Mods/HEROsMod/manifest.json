@@ -1,0 +1,20 @@
+[
+  {
+    "id": "touch-herosmod",
+    "scope": "mod",
+    "name": "HEROsMod",
+    "description": "工具栏与搜索框",
+    "version": "1",
+    "targetMod": "HEROsMod",
+    "required": true,
+    "settings": [
+      {
+        "key": "searchKeyboard",
+        "label": "搜索时打开系统键盘",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "workshopPreview": "https://images.steamusercontent.com/ugc/1853809508481403058/5F530AF8BCA56415523B1321C4926BBECBCD141B/?imw=128&imh=128&ima=fit"
+  }
+]

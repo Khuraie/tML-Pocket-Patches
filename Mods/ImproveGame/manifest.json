@@ -1,0 +1,20 @@
+[
+  {
+    "id": "touch-improvegame",
+    "scope": "mod",
+    "name": "ImproveGame",
+    "description": "背包、快捷键和面板布局",
+    "version": "1",
+    "targetMod": "ImproveGame",
+    "required": true,
+    "settings": [
+      {
+        "key": "mobileTrash",
+        "label": "启用触屏自动垃圾箱面板",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "workshopPreview": "https://images.steamusercontent.com/ugc/12345016607019128760/A8C708C5A120C94DD99A67B553EBA32FC32A1421/?imw=128&imh=128&ima=fit"
+  }
+]

@@ -1,0 +1,20 @@
+[
+  {
+    "id": "touch-fargowiltassouls",
+    "scope": "mod",
+    "name": "FargowiltasSouls",
+    "description": "饰品栏与技能布局",
+    "version": "1",
+    "targetMod": "FargowiltasSouls",
+    "required": true,
+    "settings": [
+      {
+        "key": "skillButton",
+        "label": "显示背包技能按钮",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "workshopPreview": "https://images.steamusercontent.com/ugc/16331880864756590462/9C4A8E1A39F9B8B249D97E82D972EFA8221420F9/?imw=128&imh=128&ima=fit"
+  }
+]

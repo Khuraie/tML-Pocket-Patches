@@ -1,0 +1,41 @@
+[
+  {
+    "id": "touch-calamitymod",
+    "scope": "mod",
+    "name": "CalamityMod",
+    "description": "仪表、冲刺和机器槽位触控",
+    "version": "1",
+    "targetMod": "CalamityMod",
+    "required": true,
+    "settings": [
+      {
+        "key": "touchDash",
+        "label": "触控冲刺",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "workshopPreview": "https://images.steamusercontent.com/ugc/18354810480491550448/8159A1EAB947FEB7CB222CE4AC6075AD5020B25E/?imw=128&imh=128&ima=fit"
+  },
+  {
+    "id": "calamity-mech-input",
+    "scope": "mod",
+    "version": "1",
+    "description": "拖动机甲面板并处理交互键。",
+    "targetMod": "CalamityMod",
+    "name": "机甲面板触控",
+    "required": false,
+    "defaultEnabled": true,
+    "gameplaySystem": "MobileJoystick.MobileCalamityMechInput",
+    "settings": [
+      {
+        "key": "hitPadding",
+        "label": "机甲面板触摸边距",
+        "type": "integer",
+        "default": 10,
+        "min": 0,
+        "max": 40
+      }
+    ]
+  }
+]

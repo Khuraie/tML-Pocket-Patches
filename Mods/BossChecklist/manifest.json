@@ -1,0 +1,20 @@
+[
+  {
+    "id": "touch-bosschecklist",
+    "scope": "mod",
+    "name": "BossChecklist",
+    "description": "首领日志布局",
+    "version": "1",
+    "targetMod": "BossChecklist",
+    "required": true,
+    "settings": [
+      {
+        "key": "layout",
+        "label": "允许调整首领日志按钮布局",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "workshopPreview": "https://images.steamusercontent.com/ugc/2279448478986310855/161BFEA65680B162E5F5C8B987591901CB882670/?imw=128&imh=128&ima=fit"
+  }
+]

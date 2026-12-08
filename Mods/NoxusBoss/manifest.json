@@ -1,0 +1,45 @@
+[
+  {
+    "id": "touch-noxusboss",
+    "scope": "mod",
+    "name": "观星场景触控",
+    "description": "观星场景触控",
+    "version": "1",
+    "targetMod": "NoxusBoss",
+    "required": false,
+    "defaultEnabled": true,
+    "gameplaySystem": "MobileJoystick.StargazingTouch",
+    "settings": [
+      {
+        "key": "panPercent",
+        "label": "观星拖动灵敏度（%）",
+        "type": "integer",
+        "default": 100,
+        "min": 25,
+        "max": 300
+      }
+    ],
+    "workshopPreview": "https://images.steamusercontent.com/ugc/16606389823926347013/BFC7EE535D701DFE3FB3A188DE266DE1EEDD3685/?imw=128&imh=128&ima=fit"
+  },
+  {
+    "id": "noxus-particle-indices",
+    "scope": "mod",
+    "name": "虚无化身粒子索引缓存",
+    "description": "复用 Wrath of the Gods 快速粒子绘制的三角形索引，减少每帧的 CPU 重复计算。",
+    "version": "1.0.0",
+    "targetMod": "NoxusBoss",
+    "targetModVersion": "1.2.31",
+    "entryPoint": "MobileLauncher.Patches.ModTargets.NoxusParticleIndices",
+    "required": false,
+    "settings": [
+      {
+        "key": "maxCacheKiB",
+        "label": "索引缓存上限（KiB）",
+        "type": "integer",
+        "default": 4096,
+        "min": 64,
+        "max": 16384
+      }
+    ]
+  }
+]

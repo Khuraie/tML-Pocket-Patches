@@ -1,0 +1,20 @@
+[
+  {
+    "id": "touch-silkyuiframework",
+    "scope": "mod",
+    "name": "SilkyUIFramework",
+    "description": "面板布局与触摸",
+    "version": "1",
+    "targetMod": "SilkyUIFramework",
+    "required": true,
+    "settings": [
+      {
+        "key": "panelInput",
+        "label": "适配面板布局与触摸",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "workshopPreview": "https://images.steamusercontent.com/ugc/12851848606638231159/73E25251134A6A9757ACAD7573AB3FDAA4F1FA3C/?imw=128&imh=128&ima=fit"
+  }
+]

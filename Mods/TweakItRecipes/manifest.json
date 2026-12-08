@@ -1,0 +1,14 @@
+[
+  {
+    "id": "touch-tweakitrecipes",
+    "scope": "mod",
+    "name": "触屏配方查询",
+    "description": "触屏配方查询",
+    "version": "1",
+    "targetMod": "TweakItRecipes",
+    "required": false,
+    "defaultEnabled": true,
+    "gameplaySystem": "MobileJoystick.TouchRecipeLookup",
+    "workshopPreview": "https://images.steamusercontent.com/ugc/12201282583896757201/2FD0B34B68930BF6E03A0B7490941F918DAEAA21/?imw=128&imh=128&ima=fit"
+  }
+]

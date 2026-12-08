@@ -1,0 +1,20 @@
+[
+  {
+    "id": "touch-bosscursor",
+    "scope": "mod",
+    "name": "BossCursor",
+    "description": "光标覆盖层触摸穿透",
+    "version": "1",
+    "targetMod": "BossCursor",
+    "required": true,
+    "settings": [
+      {
+        "key": "passThrough",
+        "label": "允许触摸穿过光标箭头",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "workshopPreview": "https://images.steamusercontent.com/ugc/18106448550429051490/333A6E9A052C8F9D05ED66B0E8753D01E471ED44/?imw=128&imh=128&ima=fit"
+  }
+]

@@ -1,0 +1,14 @@
+[
+  {
+    "id": "touch-serouscommonlib",
+    "scope": "mod",
+    "name": "原生文本输入",
+    "description": "文本框输入",
+    "version": "1",
+    "targetMod": "SerousCommonLib",
+    "required": false,
+    "defaultEnabled": true,
+    "gameplaySystem": "MobileJoystick.SerousTextInput",
+    "workshopPreview": "https://images.steamusercontent.com/ugc/9280042966961771794/7C1C369F5C8913A588B45A73CFF97DBE7F9F438D/?imw=128&imh=128&ima=fit"
+  }
+]

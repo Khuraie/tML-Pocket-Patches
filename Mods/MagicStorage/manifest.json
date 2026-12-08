@@ -1,0 +1,20 @@
+[
+  {
+    "id": "touch-magicstorage",
+    "scope": "mod",
+    "name": "MagicStorage",
+    "description": "储存界面、搜索框和物品拖放",
+    "version": "1",
+    "targetMod": "MagicStorage",
+    "required": true,
+    "settings": [
+      {
+        "key": "searchKeyboard",
+        "label": "搜索时打开系统键盘",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "workshopPreview": "https://images.steamusercontent.com/ugc/12174576115002990045/0E0480EF57D34751B7BAA6863DE8304FAB99CB23/?imw=128&imh=128&ima=fit"
+  }
+]
