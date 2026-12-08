@@ -1046,6 +1046,15 @@ internal static partial class EngineFastPathPatch
             return false;
         }
 
+        if (RenderTargetCachePatch.TryGetCachedViewportHasLiquid(drawArea, out bool cachedHasLiquid) &&
+            !cachedHasLiquid)
+        {
+            _lastLiquidDrawArea = drawArea;
+            _lastLiquidScanTick = tick;
+            _hasLiquidScanCache = true;
+            return false;
+        }
+
         int x0 = Math.Max(0, drawArea.X - 2);
         int y0 = Math.Max(0, drawArea.Y - 2);
         int x1 = Math.Min(Main.maxTilesX, drawArea.X + drawArea.Width + 2);

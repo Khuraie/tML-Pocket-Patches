@@ -14,7 +14,10 @@ namespace MobileLauncher.Patches.Performance;
 /// <summary>
 /// Eliminates repeated <see cref="ILightingEngine"/> interface dispatch, rectangle containment
 /// checks, and multi-lookup overhead in <see cref="Lighting.GetCornerColors"/>,
-/// <see cref="Lighting.GetColor(int, int)"/>, <see cref="Lighting.GetColor9Slice"/>, and
+/// <see cref="Lighting.GetColor(int, int)"/>, <see cref="Lighting.GetColor(int, int, Color)"/>,
+/// <see cref="Lighting.GetColorClamped"/>, <see cref="Lighting.GetColor(Point)"/>,
+/// <see cref="Lighting.GetColor(Point, Color)"/>, <see cref="Lighting.Brightness"/>,
+/// <see cref="Lighting.GetSubLight"/>, <see cref="Lighting.GetColor9Slice"/>, and
 /// <see cref="Lighting.GetColor4Slice"/> when running the vanilla <see cref="LightingEngine"/>.
 /// Uses JIT-inlined <see cref="UnsafeAccessorAttribute"/> field reads to stay live across
 /// double-buffer <c>Present()</c> swaps and automatically falls back if any mod hooks
@@ -28,6 +31,21 @@ internal static class LightingFastColorPatch
 
     private delegate Color GetColorOrig(int x, int y);
     private delegate Color GetColorHook(GetColorOrig orig, int x, int y);
+
+    private delegate Color GetColorTintOrig(int x, int y, Color oldColor);
+    private delegate Color GetColorTintHook(GetColorTintOrig orig, int x, int y, Color oldColor);
+
+    private delegate Color GetColorPointOrig(Point tileCoords);
+    private delegate Color GetColorPointHook(GetColorPointOrig orig, Point tileCoords);
+
+    private delegate Color GetColorPointTintOrig(Point tileCoords, Color originalColor);
+    private delegate Color GetColorPointTintHook(GetColorPointTintOrig orig, Point tileCoords, Color originalColor);
+
+    private delegate float BrightnessOrig(int x, int y);
+    private delegate float BrightnessHook(BrightnessOrig orig, int x, int y);
+
+    private delegate Vector3 GetSubLightOrig(Vector2 position);
+    private delegate Vector3 GetSubLightHook(GetSubLightOrig orig, Vector2 position);
 
     private delegate void GetCornerColorsOrig(int centerX, int centerY, out VertexColors vertices, float scale);
     private delegate void GetCornerColorsHook(GetCornerColorsOrig orig, int centerX, int centerY, out VertexColors vertices, float scale);
@@ -114,6 +132,60 @@ internal static class LightingFastColorPatch
 
             if (TryInstallHook(
                     created,
+                    typeof(Lighting).GetMethod(nameof(Lighting.GetColor), AnyFlags, null, new[] { typeof(int), typeof(int), typeof(Color) }, null),
+                    (GetColorTintHook)OnGetColorWithTint,
+                    hookOrder))
+            {
+                installed++;
+            }
+
+            if (TryInstallHook(
+                    created,
+                    typeof(Lighting).GetMethod(nameof(Lighting.GetColorClamped), AnyFlags, null, new[] { typeof(int), typeof(int), typeof(Color) }, null),
+                    (GetColorTintHook)OnGetColorClamped,
+                    hookOrder))
+            {
+                installed++;
+            }
+
+            if (TryInstallHook(
+                    created,
+                    typeof(Lighting).GetMethod(nameof(Lighting.GetColor), AnyFlags, null, new[] { typeof(Point) }, null),
+                    (GetColorPointHook)OnGetColorPoint,
+                    hookOrder))
+            {
+                installed++;
+            }
+
+            if (TryInstallHook(
+                    created,
+                    typeof(Lighting).GetMethod(nameof(Lighting.GetColor), AnyFlags, null, new[] { typeof(Point), typeof(Color) }, null),
+                    (GetColorPointTintHook)OnGetColorPointWithTint,
+                    hookOrder))
+            {
+                installed++;
+            }
+
+            if (TryInstallHook(
+                    created,
+                    typeof(Lighting).GetMethod(nameof(Lighting.Brightness), AnyFlags, null, new[] { typeof(int), typeof(int) }, null),
+                    (BrightnessHook)OnBrightness,
+                    hookOrder))
+            {
+                installed++;
+            }
+
+            if (TryInstallHook(
+                    created,
+                    typeof(Lighting).GetMethod(nameof(Lighting.GetSubLight), AnyFlags, null, new[] { typeof(Vector2) }, null),
+                    (GetSubLightHook)OnGetSubLight,
+                    hookOrder))
+            {
+                installed++;
+            }
+
+            if (TryInstallHook(
+                    created,
                     typeof(Lighting).GetMethod(nameof(Lighting.GetColor9Slice), AnyFlags, null, new[] { typeof(int), typeof(int), typeof(Color[]).MakeByRefType() }, null),
                     (GetColor9SliceColorHook)OnGetColor9SliceColor,
                     hookOrder))
@@ -151,7 +223,7 @@ internal static class LightingFastColorPatch
             if (installed > 0)
             {
                 created.Insert(0, new StateResetDisposable());
-                Console.WriteLine($"[MobilePerfLightLookup] Active: direct LightMap lookup hooks={installed}/6.");
+                Console.WriteLine($"[MobilePerfLightLookup] Active: direct LightMap lookup hooks={installed}/12.");
             }
             else
             {
@@ -299,6 +371,163 @@ internal static class LightingFastColorPatch
         Color result = default;
         result.PackedValue = PackColor(c.X * scale, c.Y * scale, c.Z * scale);
         return result;
+    }
+
+    private static Color OnGetColorWithTint(GetColorTintOrig orig, int x, int y, Color oldColor)
+    {
+        if (Main.gameMenu)
+        {
+            return oldColor;
+        }
+
+        if (!TryGetActiveLightGrid(out Vector3[] colors, out int areaX, out int areaY, out int areaW, out int areaH, out int mapH))
+        {
+            return orig(x, y, oldColor);
+        }
+
+        int dx = x - areaX;
+        int dy = y - areaY;
+        if ((uint)dx >= (uint)areaW || (uint)dy >= (uint)areaH)
+        {
+            return new Color(0, 0, 0, 255);
+        }
+
+        // Matches vanilla Lighting.GetColor(x, y, oldColor): no GlobalBrightness scaling.
+        ref Vector3 c = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(colors), dx * mapH + dy);
+        Color result = default;
+        result.PackedValue = PackColor(c.X * oldColor.R, c.Y * oldColor.G, c.Z * oldColor.B);
+        return result;
+    }
+
+    private static Color OnGetColorClamped(GetColorTintOrig orig, int x, int y, Color oldColor)
+    {
+        if (Main.gameMenu)
+        {
+            return oldColor;
+        }
+
+        if (!TryGetActiveLightGrid(out Vector3[] colors, out int areaX, out int areaY, out int areaW, out int areaH, out int mapH))
+        {
+            return orig(x, y, oldColor);
+        }
+
+        int dx = x - areaX;
+        int dy = y - areaY;
+        if ((uint)dx >= (uint)areaW || (uint)dy >= (uint)areaH)
+        {
+            return new Color(0, 0, 0, 255);
+        }
+
+        ref Vector3 c = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(colors), dx * mapH + dy);
+        float rx = c.X < 1f ? c.X : 1f;
+        float ry = c.Y < 1f ? c.Y : 1f;
+        float rz = c.Z < 1f ? c.Z : 1f;
+        Color result = default;
+        result.PackedValue = PackColor(rx * oldColor.R, ry * oldColor.G, rz * oldColor.B);
+        return result;
+    }
+
+    private static Color OnGetColorPoint(GetColorPointOrig orig, Point tileCoords)
+    {
+        if (Main.gameMenu)
+        {
+            return Color.White;
+        }
+
+        if (!TryGetActiveLightGrid(out Vector3[] colors, out int areaX, out int areaY, out int areaW, out int areaH, out int mapH))
+        {
+            return orig(tileCoords);
+        }
+
+        int dx = tileCoords.X - areaX;
+        int dy = tileCoords.Y - areaY;
+        if ((uint)dx >= (uint)areaW || (uint)dy >= (uint)areaH)
+        {
+            return new Color(0, 0, 0, 255);
+        }
+
+        ref Vector3 c = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(colors), dx * mapH + dy);
+        float scale = Lighting.GlobalBrightness * 255f;
+        Color result = default;
+        result.PackedValue = PackColor(c.X * scale, c.Y * scale, c.Z * scale);
+        return result;
+    }
+
+    private static Color OnGetColorPointWithTint(GetColorPointTintOrig orig, Point tileCoords, Color originalColor)
+    {
+        if (Main.gameMenu)
+        {
+            return originalColor;
+        }
+
+        if (!TryGetActiveLightGrid(out Vector3[] colors, out int areaX, out int areaY, out int areaW, out int areaH, out int mapH))
+        {
+            return orig(tileCoords, originalColor);
+        }
+
+        int dx = tileCoords.X - areaX;
+        int dy = tileCoords.Y - areaY;
+        if ((uint)dx >= (uint)areaW || (uint)dy >= (uint)areaH)
+        {
+            return new Color(0, 0, 0, 255);
+        }
+
+        ref Vector3 c = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(colors), dx * mapH + dy);
+        Color result = default;
+        result.PackedValue = PackColor(c.X * originalColor.R, c.Y * originalColor.G, c.Z * originalColor.B);
+        return result;
+    }
+
+    private static float OnBrightness(BrightnessOrig orig, int x, int y)
+    {
+        if (!TryGetActiveLightGrid(out Vector3[] colors, out int areaX, out int areaY, out int areaW, out int areaH, out int mapH))
+        {
+            return orig(x, y);
+        }
+
+        int dx = x - areaX;
+        int dy = y - areaY;
+        if ((uint)dx >= (uint)areaW || (uint)dy >= (uint)areaH)
+        {
+            return 0f;
+        }
+
+        ref Vector3 c = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(colors), dx * mapH + dy);
+        return Lighting.GlobalBrightness * (c.X + c.Y + c.Z) / 3f;
+    }
+
+    private static Vector3 OnGetSubLight(GetSubLightOrig orig, Vector2 position)
+    {
+        if (!TryGetActiveLightGrid(out Vector3[] colors, out int areaX, out int areaY, out int areaW, out int areaH, out int mapH) ||
+            areaW < 2 ||
+            areaH < 2)
+        {
+            return orig(position);
+        }
+
+        float vx = position.X * (1f / 16f) - 0.5f;
+        float vy = position.Y * (1f / 16f) - 0.5f;
+        int tileX = (int)vx;
+        int tileY = (int)vy;
+        int dx = tileX - areaX;
+        int dy = tileY - areaY;
+        if ((uint)dx >= (uint)(areaW - 1) || (uint)dy >= (uint)(areaH - 1))
+        {
+            return orig(position);
+        }
+
+        float fx = vx % 1f;
+        float fy = vy % 1f;
+        int idx = dx * mapH + dy;
+        ref Vector3 baseRef = ref MemoryMarshal.GetArrayDataReference(colors);
+        ref Vector3 c00 = ref Unsafe.Add(ref baseRef, idx);
+        ref Vector3 c01 = ref Unsafe.Add(ref c00, 1);
+        ref Vector3 c10 = ref Unsafe.Add(ref baseRef, idx + mapH);
+        ref Vector3 c11 = ref Unsafe.Add(ref c10, 1);
+
+        Vector3 top = Vector3.Lerp(c00, c10, fx);
+        Vector3 bot = Vector3.Lerp(c01, c11, fx);
+        return Vector3.Lerp(top, bot, fy);
     }
 
     private static void OnGetCornerColors(GetCornerColorsOrig orig, int centerX, int centerY, out VertexColors vertices, float scale)

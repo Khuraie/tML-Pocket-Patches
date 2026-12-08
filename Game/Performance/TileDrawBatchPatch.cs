@@ -5,8 +5,10 @@ using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
+using Mono.Cecil;
 using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
+using Terraria;
 using Terraria.DataStructures;
 using Terraria.GameContent.Drawing;
 using Terraria.Graphics;
@@ -18,10 +20,11 @@ using EmitOpCodes = System.Reflection.Emit.OpCodes;
 namespace MobileLauncher.Patches.Performance;
 
 /// <summary>
-/// Eliminates per-draw allocations and empty draw passes in tile/wall hot paths:
-/// avoids <see cref="GraphicsDevice.GetVertexBuffers"/> array allocation inside
-/// <see cref="TileBatch"/> flush loops by reading the device's bound slot 0 directly,
-/// skips empty <c>SpriteSortMode.Immediate</c> / deferred passes in <see cref="TileDrawing"/>,
+/// Eliminates per-draw allocations, redundant dynamic-buffer stalls, and empty draw passes in
+/// tile/wall/scene hot paths: avoids <see cref="GraphicsDevice.GetVertexBuffers"/> array allocation
+/// inside <see cref="TileBatch"/> flush loops, upgrades <see cref="TileBatch"/> sorted buffer uploads
+/// to <see cref="SetDataOptions.Discard"/>, skips empty <c>SpriteSortMode.Immediate</c> / deferred
+/// passes in <see cref="TileDrawing"/>, guards <see cref="SceneMetrics"/> music-box dictionary probes,
 /// and bypasses unhooked tile/wall loader callbacks (all IL edits guarded by
 /// <see cref="IlConflictGuard"/>).
 /// </summary>
@@ -47,9 +50,12 @@ public static class TileDrawBatchPatch
     private static bool[] _tilePostDrawMask = Array.Empty<bool>();
     private static bool[] _tileDrawEffectsMask = Array.Empty<bool>();
     private static bool[] _tileModifyLightMask = Array.Empty<bool>();
+    private static bool[] _tileNearbyEffectsMask = Array.Empty<bool>();
     private static bool[] _wallPreDrawMask = Array.Empty<bool>();
     private static bool[] _wallPostDrawMask = Array.Empty<bool>();
     private static bool[] _wallModifyLightMask = Array.Empty<bool>();
+    private static bool[] _modMusicBoxMask = Array.Empty<bool>();
+    private static bool _hasModMusicBoxes;
 
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
@@ -68,6 +74,7 @@ public static class TileDrawBatchPatch
         {
             var hookOrder = new DetourConfig("app.com.tmlpocket.perf.tilebatch", priority: 900);
             int vbHooks = 0;
+            int discardHooks = 0;
             int tileDrawingHooks = 0;
 
             if (TryEnsureTileBatchAccessors())
@@ -93,6 +100,28 @@ public static class TileDrawBatchPatch
                     created.Add(sortedDrawBatchResult.Hook);
                     vbHooks++;
                 }
+            }
+
+            GuardedHookResult sortedVbDiscardResult = IlConflictGuard.TryInstallILHook(
+                "TileBatch.SortedDrawBatchDiscard",
+                PerfPatchManager.Method(typeof(TileBatch), "SortedDrawBatch"),
+                TryApplySortedVertexBufferDiscard,
+                config: hookOrder);
+            if (sortedVbDiscardResult.Hook is not null)
+            {
+                created.Add(sortedVbDiscardResult.Hook);
+                discardHooks++;
+            }
+
+            GuardedHookResult sortedIbDiscardResult = IlConflictGuard.TryInstallILHook(
+                "TileBatch.SortAndApplyIndexDataDiscard",
+                typeof(TileBatch).GetMethod("SortAndApplyIndexData", AnyFlags),
+                TryApplySortedIndexBufferDiscard,
+                config: hookOrder);
+            if (sortedIbDiscardResult.Hook is not null)
+            {
+                created.Add(sortedIbDiscardResult.Hook);
+                discardHooks++;
             }
 
             if (TryEnsureTileDrawingAccessors())
@@ -138,11 +167,13 @@ public static class TileDrawBatchPatch
             }
 
             int loaderMasks = InstallLoaderDrawHookBitmasks(created, hookOrder);
+            bool musicMaskActive = TryInstallSceneMetricsMusicGuard(created, hookOrder);
 
             created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
-                $"[MobilePerfTileBatch] Active: zeroAllocVb={vbHooks}/2, " +
-                $"emptyPassGuards={tileDrawingHooks}/3, loaderBitmasks={loaderMasks}/7.");
+                $"[MobilePerfTileBatch] Active: zeroAllocVb={vbHooks}/2, sortedDiscard={discardHooks}/2, " +
+                $"emptyPassGuards={tileDrawingHooks}/3, loaderBitmasks={loaderMasks}/8, " +
+                $"musicBoxGuard={(musicMaskActive ? "on" : "off")}.");
             return created;
         }
         catch
@@ -240,6 +271,58 @@ public static class TileDrawBatchPatch
     {
         bool[] mask = _wallModifyLightMask;
         return (uint)type >= (uint)mask.Length || mask[type];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool HasTileNearbyEffects(int type)
+    {
+        bool[] mask = _tileNearbyEffectsMask;
+        return (uint)type >= (uint)mask.Length || mask[type];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsPotentialModMusicBox(Tile tile)
+    {
+        if (!_hasModMusicBoxes || tile.TileFrameX != 36)
+        {
+            return false;
+        }
+
+        bool[] mask = _modMusicBoxMask;
+        ushort type = tile.TileType;
+        return (uint)type < (uint)mask.Length && mask[type];
+    }
+
+    internal static void SetVertexDataDiscard(
+        VertexBuffer buffer,
+        VertexPositionColorTexture[] data,
+        int startIndex,
+        int elementCount)
+    {
+        if (buffer is DynamicVertexBuffer dynamicBuffer)
+        {
+            dynamicBuffer.SetData(data, startIndex, elementCount, SetDataOptions.Discard);
+        }
+        else
+        {
+            buffer.SetData(data, startIndex, elementCount);
+        }
+    }
+
+    internal static void SetIndexDataDiscard(
+        IndexBuffer buffer,
+        short[] data,
+        int startIndex,
+        int elementCount)
+    {
+        if (buffer is DynamicIndexBuffer dynamicBuffer)
+        {
+            dynamicBuffer.SetData(data, startIndex, elementCount, SetDataOptions.Discard);
+        }
+        else
+        {
+            buffer.SetData(data, startIndex, elementCount);
+        }
     }
 
     private static int InstallLoaderDrawHookBitmasks(List<IDisposable> created, DetourConfig order)
@@ -359,7 +442,92 @@ public static class TileDrawBatchPatch
             installed++;
         }
 
+        if (TryInstallTileLoaderBitmask(
+                created,
+                order,
+                "TileLoader.NearbyEffectsBitmask",
+                nameof(TileLoader.NearbyEffects),
+                new[] { typeof(int), typeof(int), typeof(int), typeof(bool) },
+                "HookNearbyEffects",
+                nameof(ModTile.NearbyEffects),
+                new[] { typeof(int), typeof(int), typeof(bool) },
+                nameof(HasTileNearbyEffects),
+                returnsTrueOnSkip: false,
+                ref _tileNearbyEffectsMask))
+        {
+            installed++;
+        }
+
         return installed;
+    }
+
+    private static bool TryInstallSceneMetricsMusicGuard(List<IDisposable> created, DetourConfig order)
+    {
+        try
+        {
+            FieldInfo? musicField = typeof(MusicLoader).GetField("tileToMusic", AnyFlags);
+            if (musicField?.GetValue(null) is not Dictionary<int, Dictionary<int, int>> tileToMusic)
+            {
+                return false;
+            }
+
+            int maxTileType = Math.Max(TileLoader.TileCount, TileID.Count);
+            bool hasEntries = false;
+            foreach (int tileType in tileToMusic.Keys)
+            {
+                if (tileType >= 0)
+                {
+                    hasEntries = true;
+                    if (tileType + 1 > maxTileType)
+                    {
+                        maxTileType = tileType + 1;
+                    }
+                }
+            }
+
+            bool[] mask = hasEntries ? new bool[maxTileType] : Array.Empty<bool>();
+            if (hasEntries)
+            {
+                foreach (int tileType in tileToMusic.Keys)
+                {
+                    if ((uint)tileType < (uint)mask.Length)
+                    {
+                        mask[tileType] = true;
+                    }
+                }
+            }
+
+            _modMusicBoxMask = mask;
+            _hasModMusicBoxes = hasEntries;
+
+            MethodInfo? scanMethod = typeof(SceneMetrics).GetMethod(
+                nameof(SceneMetrics.ScanAndExportToMain),
+                AnyFlags,
+                null,
+                new[] { typeof(SceneMetricsScanSettings) },
+                null);
+            GuardedHookResult result = IlConflictGuard.TryInstallILHook(
+                "SceneMetrics.ModMusicBoxGuard",
+                scanMethod,
+                TryApplySceneMetricsMusicGuard,
+                config: order);
+            if (result.Hook is null)
+            {
+                _modMusicBoxMask = Array.Empty<bool>();
+                _hasModMusicBoxes = false;
+                return false;
+            }
+
+            created.Add(result.Hook);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _modMusicBoxMask = Array.Empty<bool>();
+            _hasModMusicBoxes = false;
+            Console.WriteLine($"[MobilePerfTileBatch] Skipped SceneMetrics.ModMusicBoxGuard ({ex.Message}).");
+            return false;
+        }
     }
 
     private static bool TryInstallTileLoaderBitmask(
@@ -634,6 +802,140 @@ public static class TileDrawBatchPatch
         return true;
     }
 
+    internal static bool TryApplySortedVertexBufferDiscard(ILContext il) =>
+        TryReplaceBufferSetData3Arg(
+            il,
+            expectedTypeName: typeof(VertexBuffer).FullName!,
+            altTypeName: typeof(DynamicVertexBuffer).FullName!,
+            replacement: PerfPatchManager.Method(
+                typeof(TileDrawBatchPatch),
+                nameof(SetVertexDataDiscard),
+                typeof(VertexBuffer),
+                typeof(VertexPositionColorTexture[]),
+                typeof(int),
+                typeof(int)));
+
+    internal static bool TryApplySortedIndexBufferDiscard(ILContext il) =>
+        TryReplaceBufferSetData3Arg(
+            il,
+            expectedTypeName: typeof(IndexBuffer).FullName!,
+            altTypeName: typeof(DynamicIndexBuffer).FullName!,
+            replacement: PerfPatchManager.Method(
+                typeof(TileDrawBatchPatch),
+                nameof(SetIndexDataDiscard),
+                typeof(IndexBuffer),
+                typeof(short[]),
+                typeof(int),
+                typeof(int)));
+
+    private static bool TryReplaceBufferSetData3Arg(
+        ILContext il,
+        string expectedTypeName,
+        string altTypeName,
+        MethodInfo replacement)
+    {
+        var cursor = new ILCursor(il);
+        if (!cursor.TryGotoNext(
+                MoveType.Before,
+                instr => instr.OpCode == CecilOpCodes.Callvirt &&
+                    instr.Operand is MethodReference mr &&
+                    string.Equals(mr.Name, "SetData", StringComparison.Ordinal) &&
+                    mr.Parameters.Count == 3 &&
+                    mr.DeclaringType is not null &&
+                    (string.Equals(mr.DeclaringType.FullName, expectedTypeName, StringComparison.Ordinal) ||
+                     string.Equals(mr.DeclaringType.FullName, altTypeName, StringComparison.Ordinal))))
+        {
+            return false;
+        }
+
+        cursor.Next!.OpCode = CecilOpCodes.Call;
+        cursor.Next.Operand = il.Import(replacement);
+        return true;
+    }
+
+    internal static bool TryApplySceneMetricsMusicGuard(ILContext il)
+    {
+        var cursor = new ILCursor(il);
+        if (!cursor.TryGotoNext(
+                MoveType.Before,
+                i => i.MatchLdsfld(typeof(MusicLoader), "tileToMusic")))
+        {
+            return false;
+        }
+
+        int ldsfldIdx = cursor.Index;
+        if (ldsfldIdx + 3 >= il.Instrs.Count)
+        {
+            return false;
+        }
+
+        Mono.Cecil.Cil.Instruction nextInstr = il.Instrs[ldsfldIdx + 1];
+        if ((nextInstr.OpCode != CecilOpCodes.Ldloca && nextInstr.OpCode != CecilOpCodes.Ldloca_S) ||
+            nextInstr.Operand is not Mono.Cecil.Cil.VariableDefinition tileVar ||
+            !string.Equals(tileVar.VariableType.FullName, typeof(Tile).FullName, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Locate the ContainsKey(...) + brfalse sequence immediately following ldsfld tileToMusic.
+        int scanEnd = Math.Min(ldsfldIdx + 8, il.Instrs.Count - 1);
+        Mono.Cecil.Cil.Instruction? branchInstr = null;
+        for (int k = ldsfldIdx + 2; k < scanEnd; k++)
+        {
+            Mono.Cecil.Cil.Instruction cur = il.Instrs[k];
+            if (cur.OpCode == CecilOpCodes.Callvirt &&
+                cur.Operand is MethodReference mr &&
+                string.Equals(mr.Name, "ContainsKey", StringComparison.Ordinal))
+            {
+                Mono.Cecil.Cil.Instruction maybeBranch = il.Instrs[k + 1];
+                if (maybeBranch.OpCode == CecilOpCodes.Brfalse || maybeBranch.OpCode == CecilOpCodes.Brfalse_S)
+                {
+                    branchInstr = maybeBranch;
+                    break;
+                }
+            }
+        }
+
+        if (branchInstr is null)
+        {
+            return false;
+        }
+
+        ILLabel skipLabel;
+        if (branchInstr.Operand is ILLabel existingLabel)
+        {
+            skipLabel = existingLabel;
+        }
+        else if (branchInstr.Operand is Mono.Cecil.Cil.Instruction targetInstr)
+        {
+            var targetCursor = new ILCursor(il);
+            targetCursor.Goto(targetInstr);
+            skipLabel = targetCursor.MarkLabel();
+        }
+        else
+        {
+            return false;
+        }
+
+        // Mutate the ldsfld instruction in place so every incoming switch break label lands
+        // on our fast guard before touching MusicLoader.tileToMusic.
+        cursor.Index = ldsfldIdx;
+        if (cursor.Next?.Operand is not FieldReference ldsfldField)
+        {
+            return false;
+        }
+
+        cursor.Next.OpCode = CecilOpCodes.Ldloc;
+        cursor.Next.Operand = tileVar;
+        cursor.Index++;
+        cursor.Emit(
+            CecilOpCodes.Call,
+            il.Import(PerfPatchManager.Method(typeof(TileDrawBatchPatch), nameof(IsPotentialModMusicBox), typeof(Tile))));
+        cursor.Emit(CecilOpCodes.Brfalse, skipLabel);
+        cursor.Emit(CecilOpCodes.Ldsfld, ldsfldField);
+        return true;
+    }
+
     internal static bool TryApplySkipEmptyHatRacks(ILContext il) =>
         TryEmitEmptyGuardAtEntry(
             il,
@@ -792,9 +1094,12 @@ public static class TileDrawBatchPatch
         _tilePostDrawMask = Array.Empty<bool>();
         _tileDrawEffectsMask = Array.Empty<bool>();
         _tileModifyLightMask = Array.Empty<bool>();
+        _tileNearbyEffectsMask = Array.Empty<bool>();
         _wallPreDrawMask = Array.Empty<bool>();
         _wallPostDrawMask = Array.Empty<bool>();
         _wallModifyLightMask = Array.Empty<bool>();
+        _modMusicBoxMask = Array.Empty<bool>();
+        _hasModMusicBoxes = false;
     }
 
     private sealed class StateResetDisposable : IDisposable

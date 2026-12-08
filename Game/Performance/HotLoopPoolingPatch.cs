@@ -44,6 +44,8 @@ public static class HotLoopPoolingPatch
     private delegate object? StaticObjHook(StaticObjOrig orig);
     private delegate void DrawFpsOrig(Main main);
     private delegate void DrawFpsHook(DrawFpsOrig orig, Main main);
+    private delegate void DrawRainOrig(Main main);
+    private delegate void DrawRainHook(DrawRainOrig orig, Main main);
     private delegate void LightMapClearOrig(LightMap self);
     private delegate void LightMapClearHook(LightMapClearOrig orig, LightMap self);
     private delegate void BlurPassOrig(LightMap self);
@@ -75,6 +77,7 @@ public static class HotLoopPoolingPatch
 
     private static readonly Stopwatch TileDrawStopwatch = new();
     private static readonly Stopwatch WallDrawStopwatch = new();
+    private static readonly Stopwatch DrawBlackStopwatch = new();
 
     private static long _uiTextureAvailableExpiresAt;
     private static bool _uiTextureAvailableCached;
@@ -155,6 +158,17 @@ public static class HotLoopPoolingPatch
                     ilOptimizations++;
                 }
 
+                GuardedHookResult drawBlackSwResult = IlConflictGuard.TryInstallILHook(
+                    "HotLoopPooling.DrawBlackStopwatch",
+                    typeof(Main).GetMethod("DrawBlack", AnyFlags, null, new[] { typeof(bool) }, null),
+                    TryApplyDrawBlackStopwatchPool,
+                    config: hookOrder);
+                if (drawBlackSwResult.Hook is not null)
+                {
+                    created.Add(drawBlackSwResult.Hook);
+                    ilOptimizations++;
+                }
+
                 GuardedHookResult renderWallsDepthResult = IlConflictGuard.TryInstallILHook(
                     "HotLoopPooling.RenderWallsDepthState",
                     PerfPatchManager.Method(typeof(Main), "RenderWalls"),
@@ -181,6 +195,17 @@ public static class HotLoopPoolingPatch
                     PerfPatchManager.Method(typeof(Main), "DrawFPS"),
                     (DrawFpsHook)OnDrawFPS,
                     hookOrder));
+
+                MethodInfo? drawRainMethod = typeof(Main).GetMethod("DrawRain", AnyFlags, null, Type.EmptyTypes, null);
+                if (drawRainMethod is not null)
+                {
+                    IlInspectionResult rainInspection = IlConflictGuard.Inspect(drawRainMethod);
+                    if (!rainInspection.HasExternalILHooks && !rainInspection.HasExternalDetours)
+                    {
+                        created.Add(new Hook(drawRainMethod, (DrawRainHook)OnDrawRain, hookOrder));
+                        ilOptimizations++;
+                    }
+                }
             }
 
             if (config.SimdLightBlur && TryEnsureLightMapAccessors())
@@ -225,6 +250,12 @@ public static class HotLoopPoolingPatch
     {
         WallDrawStopwatch.Reset();
         return WallDrawStopwatch;
+    }
+
+    internal static Stopwatch GetDrawBlackStopwatch()
+    {
+        DrawBlackStopwatch.Reset();
+        return DrawBlackStopwatch;
     }
 
     internal static DepthStencilState GetDepthEnabledState() => DepthStencilState.Default;
@@ -289,6 +320,72 @@ public static class HotLoopPoolingPatch
 
     internal static bool TryApplyWallDrawStopwatchPool(ILContext il) =>
         TryReplaceStopwatchCtor(il, PerfPatchManager.Method(typeof(HotLoopPoolingPatch), nameof(GetWallDrawStopwatch)));
+
+    internal static bool TryApplyDrawBlackStopwatchPool(ILContext il) =>
+        TryReplaceStopwatchCtor(il, PerfPatchManager.Method(typeof(HotLoopPoolingPatch), nameof(GetDrawBlackStopwatch)));
+
+    private static void OnDrawRain(DrawRainOrig orig, Main main)
+    {
+        bool shouldUpdate = main.IsActive || Main.netMode == 1;
+        Rain[]? rains = Main.rain;
+        Texture2D? rainTexture = TextureAssets.Rain?.Value;
+        SpriteBatch? sb = Main.spriteBatch;
+        if (rains is null || rainTexture is null || sb is null)
+        {
+            orig(main);
+            return;
+        }
+
+        int count = Math.Min(Main.maxRain, rains.Length);
+        Vector2 screenPos = Main.screenPosition;
+        Vector2 zoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
+        float padX = (zoom.X > 0.05f && zoom.X < 1f)
+            ? (Main.screenWidth * (1f / zoom.X - 1f) * 0.5f + 64f)
+            : 64f;
+        float padY = (zoom.Y > 0.05f && zoom.Y < 1f)
+            ? (Main.screenHeight * (1f / zoom.Y - 1f) * 0.5f + 64f)
+            : 64f;
+        float minX = screenPos.X - padX;
+        float maxX = screenPos.X + Main.screenWidth + padX;
+        float minY = screenPos.Y - padY;
+        float maxY = screenPos.Y + Main.screenHeight + padY;
+
+        float shimmer = Main.shimmerAlpha;
+        bool hasShimmer = shimmer > 0f;
+        float shimmerScale = 1f - shimmer;
+        Rectangle source = new Rectangle(0, 0, 2, 40);
+        Vector2 zero = Vector2.Zero;
+
+        for (int i = 0; i < count; i++)
+        {
+            Rain rain = rains[i];
+            if (!rain.active)
+            {
+                continue;
+            }
+
+            float rx = rain.position.X;
+            float ry = rain.position.Y;
+            if (rx >= minX && rx <= maxX && ry >= minY && ry <= maxY)
+            {
+                source.X = rain.type * 4;
+                Color color = Lighting.GetColor((int)(rx + 4f) >> 4, (int)(ry + 4f) >> 4) * 0.85f;
+                if (hasShimmer)
+                {
+                    color *= shimmerScale;
+                }
+
+                sb.Draw(rainTexture, rain.position - screenPos, source, color, rain.rotation, zero, rain.scale, SpriteEffects.None, 0f);
+            }
+
+            if (shouldUpdate)
+            {
+                rain.Update();
+            }
+        }
+
+        TimeLogger.DetailedDrawTime(23);
+    }
 
     internal static bool TryApplyRenderWallsDepthStateCache(ILContext il)
     {

@@ -461,6 +461,32 @@ public static class RenderTargetCachePatch
         return _cachedScan;
     }
 
+    internal static bool TryGetCachedViewportHasLiquid(Rectangle drawArea, out bool hasLiquid)
+    {
+        if (!_hasTileRectCache || _worldDirty || Liquid.numLiquid != 0 || _lastScanFrameId != _scanFrameId)
+        {
+            hasLiquid = true;
+            return false;
+        }
+
+        int reqFirstX = Math.Max(0, drawArea.X - 2);
+        int reqFirstY = Math.Max(0, drawArea.Y - 2);
+        int reqLastX = Math.Min(Main.maxTilesX - 1, drawArea.X + drawArea.Width + 1);
+        int reqLastY = Math.Min(Main.maxTilesY - 1, drawArea.Y + drawArea.Height + 1);
+
+        if (_cachedFirstX <= reqFirstX &&
+            _cachedLastX >= reqLastX &&
+            _cachedFirstY <= reqFirstY &&
+            _cachedLastY >= reqLastY)
+        {
+            hasLiquid = _cachedScan.HasLiquid;
+            return true;
+        }
+
+        hasLiquid = true;
+        return false;
+    }
+
     private static void ClearEmptyFlags()
     {
         _waterCleanEmpty = false;

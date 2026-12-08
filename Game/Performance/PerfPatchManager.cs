@@ -266,6 +266,21 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
+        foreach (IDisposable hook in MinimapExportFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in TilePaintFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in CollisionFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
         // Keep native FNA3D TileBatch.Begin and SpriteBatch state setup on both GLES and Vulkan:
         // managed effect/empty-flush elision can leave stale GPU state across render targets,
         // device resets, and custom mod shaders, while FNA3D already deduplicates state natively.
