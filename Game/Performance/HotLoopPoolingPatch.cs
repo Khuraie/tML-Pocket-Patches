@@ -56,6 +56,10 @@ public static class HotLoopPoolingPatch
         public int Width;
         public int Height;
         public int NonVisiblePadding;
+        public float AirDecayScalar;
+        public float SolidDecayScalar;
+        public Vector3 WaterDecayScalar;
+        public Vector3 HoneyDecayScalar;
         public Vector128<float> AirDecay;
         public Vector128<float> SolidDecay;
         public Vector128<float> WaterDecay;
@@ -67,7 +71,6 @@ public static class HotLoopPoolingPatch
     private static readonly ParallelForAction BlurColumnsAction = BlurColumnsRange;
     private static readonly ParallelForAction BlurRowsAction = BlurRowsRange;
 
-    private static readonly Vector128<float> RgbLaneMask = Vector128.Create(~0u, ~0u, ~0u, 0u).AsSingle();
     private static readonly Vector128<float> MinLightVec = Vector128.Create(LightBlurThreshold);
 
     private static readonly Stopwatch TileDrawStopwatch = new();
@@ -326,9 +329,10 @@ public static class HotLoopPoolingPatch
         int lastSafeSimdIndex = colors.Length - 2;
 
         Vector128<float> light = Vector128<float>.Zero;
-        Vector128<float> active = RgbLaneMask;
         int stopIndex = endIndex + stride;
 
+        // Branchless ARM64-friendly recurrence (no ExtractMostSignificantBits NEON->GPR stalls):
+        // inactive lanes are zeroed immediately so 0 * decay stays 0 without tracking an active mask.
         for (int i = startIndex; i != stopIndex; i += stride)
         {
             ref Vector3 col = ref Unsafe.Add(ref colorsRef, i);
@@ -336,46 +340,167 @@ public static class HotLoopPoolingPatch
                 ? Unsafe.As<Vector3, Vector128<float>>(ref col)
                 : Vector128.Create(col.X, col.Y, col.Z, 0f);
 
-            Vector128<float> takeTile = Vector128.BitwiseAnd(Vector128.LessThan(light, tileColor), RgbLaneMask);
+            Vector128<float> takeTile = Vector128.LessThan(light, tileColor);
             light = Vector128.ConditionalSelect(takeTile, tileColor, light);
-            active = Vector128.BitwiseOr(active, takeTile);
+            Vector128<float> keep = Vector128.BitwiseOr(takeTile, Vector128.GreaterThanOrEqual(light, MinLightVec));
+            Vector128<float> updated = Vector128.ConditionalSelect(keep, light, tileColor);
 
-            Vector128<float> elseActive = Vector128.AndNot(active, takeTile);
-            Vector128<float> belowMin = Vector128.LessThan(light, MinLightVec);
-            active = Vector128.AndNot(active, Vector128.BitwiseAnd(elseActive, belowMin));
+            Unsafe.As<Vector3, Vector64<float>>(ref col) = updated.GetLower();
+            col.Z = updated.GetElement(2);
 
-            Vector128<float> writeBack = Vector128.AndNot(elseActive, belowMin);
-            if (writeBack.ExtractMostSignificantBits() != 0)
-            {
-                Vector128<float> updated = Vector128.ConditionalSelect(writeBack, light, tileColor);
-                Unsafe.As<Vector3, Vector64<float>>(ref col) = updated.GetLower();
-                col.Z = updated.GetElement(2);
-            }
-
-            if (active.ExtractMostSignificantBits() == 0)
-            {
-                continue;
-            }
+            light = Vector128.BitwiseAnd(light, keep);
 
             switch (Unsafe.Add(ref maskRef, i))
             {
                 case LightMaskMode.None:
-                    light = Vector128.ConditionalSelect(active, Vector128.Multiply(light, airVec), light);
+                    light = Vector128.Multiply(light, airVec);
                     break;
                 case LightMaskMode.Solid:
-                    light = Vector128.ConditionalSelect(active, Vector128.Multiply(light, solidVec), light);
+                    light = Vector128.Multiply(light, solidVec);
                     break;
                 case LightMaskMode.Water:
                     {
                         float shimmer = random.WithModifier((ulong)i).Next(98, 100) / 100f;
-                        Vector128<float> waterStep = Vector128.Multiply(waterVec, Vector128.Create(shimmer));
-                        light = Vector128.ConditionalSelect(active, Vector128.Multiply(light, waterStep), light);
+                        light = Vector128.Multiply(light, Vector128.Multiply(waterVec, Vector128.Create(shimmer)));
                         break;
                     }
                 case LightMaskMode.Honey:
-                    light = Vector128.ConditionalSelect(active, Vector128.Multiply(light, honeyVec), light);
+                    light = Vector128.Multiply(light, honeyVec);
                     break;
             }
+        }
+    }
+
+    internal static void BlurFourRowsSimd(
+        Vector3[] colors,
+        LightMaskMode[] mask,
+        int startIndex,
+        int endIndex,
+        int stride,
+        Vector128<float> airVec,
+        Vector128<float> solidVec,
+        float airScalar,
+        float solidScalar,
+        Vector3 waterScalar,
+        Vector3 honeyScalar,
+        FastRandom random)
+    {
+        ref Vector3 colorsRef = ref MemoryMarshal.GetArrayDataReference(colors);
+        ref LightMaskMode maskRef = ref MemoryMarshal.GetArrayDataReference(mask);
+
+        Vector128<float> lightR = Vector128<float>.Zero;
+        Vector128<float> lightG = Vector128<float>.Zero;
+        Vector128<float> lightB = Vector128<float>.Zero;
+        int stopIndex = endIndex + stride;
+
+        // LightMap is column-major (idx = x * height + y), so 4 adjacent rows at column x
+        // occupy 48 contiguous bytes (a single L1 cache line) and fill all 4 NEON lanes.
+        for (int idx = startIndex; idx != stopIndex; idx += stride)
+        {
+            ref Vector3 c0 = ref Unsafe.Add(ref colorsRef, idx);
+            ref Vector3 c1 = ref Unsafe.Add(ref c0, 1);
+            ref Vector3 c2 = ref Unsafe.Add(ref c0, 2);
+            ref Vector3 c3 = ref Unsafe.Add(ref c0, 3);
+
+            Vector128<float> tileR = Vector128.Create(c0.X, c1.X, c2.X, c3.X);
+            Vector128<float> tileG = Vector128.Create(c0.Y, c1.Y, c2.Y, c3.Y);
+            Vector128<float> tileB = Vector128.Create(c0.Z, c1.Z, c2.Z, c3.Z);
+
+            Vector128<float> takeR = Vector128.LessThan(lightR, tileR);
+            lightR = Vector128.ConditionalSelect(takeR, tileR, lightR);
+            Vector128<float> keepR = Vector128.BitwiseOr(takeR, Vector128.GreaterThanOrEqual(lightR, MinLightVec));
+            Vector128<float> outR = Vector128.ConditionalSelect(keepR, lightR, tileR);
+            lightR = Vector128.BitwiseAnd(lightR, keepR);
+
+            Vector128<float> takeG = Vector128.LessThan(lightG, tileG);
+            lightG = Vector128.ConditionalSelect(takeG, tileG, lightG);
+            Vector128<float> keepG = Vector128.BitwiseOr(takeG, Vector128.GreaterThanOrEqual(lightG, MinLightVec));
+            Vector128<float> outG = Vector128.ConditionalSelect(keepG, lightG, tileG);
+            lightG = Vector128.BitwiseAnd(lightG, keepG);
+
+            Vector128<float> takeB = Vector128.LessThan(lightB, tileB);
+            lightB = Vector128.ConditionalSelect(takeB, tileB, lightB);
+            Vector128<float> keepB = Vector128.BitwiseOr(takeB, Vector128.GreaterThanOrEqual(lightB, MinLightVec));
+            Vector128<float> outB = Vector128.ConditionalSelect(keepB, lightB, tileB);
+            lightB = Vector128.BitwiseAnd(lightB, keepB);
+
+            c0.X = outR.GetElement(0);
+            c0.Y = outG.GetElement(0);
+            c0.Z = outB.GetElement(0);
+            c1.X = outR.GetElement(1);
+            c1.Y = outG.GetElement(1);
+            c1.Z = outB.GetElement(1);
+            c2.X = outR.GetElement(2);
+            c2.Y = outG.GetElement(2);
+            c2.Z = outB.GetElement(2);
+            c3.X = outR.GetElement(3);
+            c3.Y = outG.GetElement(3);
+            c3.Z = outB.GetElement(3);
+
+            ref LightMaskMode m0 = ref Unsafe.Add(ref maskRef, idx);
+            uint mask4 = Unsafe.As<LightMaskMode, uint>(ref m0);
+            if (mask4 == 0u)
+            {
+                lightR = Vector128.Multiply(lightR, airVec);
+                lightG = Vector128.Multiply(lightG, airVec);
+                lightB = Vector128.Multiply(lightB, airVec);
+            }
+            else if (mask4 == 0x01010101u)
+            {
+                lightR = Vector128.Multiply(lightR, solidVec);
+                lightG = Vector128.Multiply(lightG, solidVec);
+                lightB = Vector128.Multiply(lightB, solidVec);
+            }
+            else
+            {
+                ResolveRowMaskDecay(m0, idx, airScalar, solidScalar, waterScalar, honeyScalar, random, out float dR0, out float dG0, out float dB0);
+                ResolveRowMaskDecay(Unsafe.Add(ref m0, 1), idx + 1, airScalar, solidScalar, waterScalar, honeyScalar, random, out float dR1, out float dG1, out float dB1);
+                ResolveRowMaskDecay(Unsafe.Add(ref m0, 2), idx + 2, airScalar, solidScalar, waterScalar, honeyScalar, random, out float dR2, out float dG2, out float dB2);
+                ResolveRowMaskDecay(Unsafe.Add(ref m0, 3), idx + 3, airScalar, solidScalar, waterScalar, honeyScalar, random, out float dR3, out float dG3, out float dB3);
+                lightR = Vector128.Multiply(lightR, Vector128.Create(dR0, dR1, dR2, dR3));
+                lightG = Vector128.Multiply(lightG, Vector128.Create(dG0, dG1, dG2, dG3));
+                lightB = Vector128.Multiply(lightB, Vector128.Create(dB0, dB1, dB2, dB3));
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ResolveRowMaskDecay(
+        LightMaskMode mode,
+        int index,
+        float airScalar,
+        float solidScalar,
+        Vector3 waterScalar,
+        Vector3 honeyScalar,
+        FastRandom random,
+        out float r,
+        out float g,
+        out float b)
+    {
+        switch (mode)
+        {
+            case LightMaskMode.None:
+                r = g = b = airScalar;
+                return;
+            case LightMaskMode.Solid:
+                r = g = b = solidScalar;
+                return;
+            case LightMaskMode.Water:
+                {
+                    float shimmer = random.WithModifier((ulong)index).Next(98, 100) / 100f;
+                    r = waterScalar.X * shimmer;
+                    g = waterScalar.Y * shimmer;
+                    b = waterScalar.Z * shimmer;
+                    return;
+                }
+            case LightMaskMode.Honey:
+                r = honeyScalar.X;
+                g = honeyScalar.Y;
+                b = honeyScalar.Z;
+                return;
+            default:
+                r = g = b = 1f;
+                return;
         }
     }
 
@@ -425,7 +550,39 @@ public static class HotLoopPoolingPatch
         int reverseStartCol = (width - 1) * height;
         int reverseEndCol = pad * height;
 
-        for (int y = start; y < end; y++)
+        int y = start;
+        // Strictly stay within [start, end) so parallel worker slices never overlap on all-big SoCs.
+        for (; y <= end - 4; y += 4)
+        {
+            BlurFourRowsSimd(
+                work.Colors,
+                work.Mask,
+                y,
+                forwardEndCol + y,
+                height,
+                work.AirDecay,
+                work.SolidDecay,
+                work.AirDecayScalar,
+                work.SolidDecayScalar,
+                work.WaterDecayScalar,
+                work.HoneyDecayScalar,
+                work.Random);
+            BlurFourRowsSimd(
+                work.Colors,
+                work.Mask,
+                reverseStartCol + y,
+                reverseEndCol + y,
+                -height,
+                work.AirDecay,
+                work.SolidDecay,
+                work.AirDecayScalar,
+                work.SolidDecayScalar,
+                work.WaterDecayScalar,
+                work.HoneyDecayScalar,
+                work.Random);
+        }
+
+        for (; y < end; y++)
         {
             BlurLineSimd(
                 work.Colors,
@@ -538,6 +695,8 @@ public static class HotLoopPoolingPatch
             return;
         }
 
+        float air = self.LightDecayThroughAir;
+        float solid = self.LightDecayThroughSolid;
         Vector3 water = self.LightDecayThroughWater;
         Vector3 honey = self.LightDecayThroughHoney;
         BlurPassWork work = SharedBlurWork;
@@ -546,8 +705,12 @@ public static class HotLoopPoolingPatch
         work.Width = width;
         work.Height = height;
         work.NonVisiblePadding = pad;
-        work.AirDecay = Vector128.Create(self.LightDecayThroughAir);
-        work.SolidDecay = Vector128.Create(self.LightDecayThroughSolid);
+        work.AirDecayScalar = air;
+        work.SolidDecayScalar = solid;
+        work.WaterDecayScalar = water;
+        work.HoneyDecayScalar = honey;
+        work.AirDecay = Vector128.Create(air);
+        work.SolidDecay = Vector128.Create(solid);
         work.WaterDecay = Vector128.Create(water.X, water.Y, water.Z, 0f);
         work.HoneyDecay = Vector128.Create(honey.X, honey.Y, honey.Z, 0f);
         work.Random = _getLightRandom(self);
