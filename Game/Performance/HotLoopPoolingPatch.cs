@@ -6,6 +6,7 @@ using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil;
@@ -437,9 +438,8 @@ public static class HotLoopPoolingPatch
                 ? Unsafe.As<Vector3, Vector128<float>>(ref col)
                 : Vector128.Create(col.X, col.Y, col.Z, 0f);
 
-            Vector128<float> takeTile = Vector128.LessThan(light, tileColor);
-            light = Vector128.ConditionalSelect(takeTile, tileColor, light);
-            Vector128<float> keep = Vector128.BitwiseOr(takeTile, Vector128.GreaterThanOrEqual(light, MinLightVec));
+            light = Vector128.Max(light, tileColor);
+            Vector128<float> keep = Vector128.GreaterThanOrEqual(light, MinLightVec);
             Vector128<float> updated = Vector128.ConditionalSelect(keep, light, tileColor);
 
             Unsafe.As<Vector3, Vector64<float>>(ref col) = updated.GetLower();
@@ -492,6 +492,66 @@ public static class HotLoopPoolingPatch
 
         // LightMap is column-major (idx = x * height + y), so 4 adjacent rows at column x
         // occupy 48 contiguous bytes (a single L1 cache line) and fill all 4 NEON lanes.
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            unsafe
+            {
+                fixed (Vector3* pColors = colors)
+                {
+                    for (int idx = startIndex; idx != stopIndex; idx += stride)
+                    {
+                        float* p = (float*)(pColors + idx);
+                        (Vector128<float> tileR, Vector128<float> tileG, Vector128<float> tileB) =
+                            AdvSimd.Arm64.Load3xVector128AndUnzip(p);
+
+                        lightR = Vector128.Max(lightR, tileR);
+                        Vector128<float> keepR = Vector128.GreaterThanOrEqual(lightR, MinLightVec);
+                        Vector128<float> outR = Vector128.ConditionalSelect(keepR, lightR, tileR);
+                        lightR = Vector128.BitwiseAnd(lightR, keepR);
+
+                        lightG = Vector128.Max(lightG, tileG);
+                        Vector128<float> keepG = Vector128.GreaterThanOrEqual(lightG, MinLightVec);
+                        Vector128<float> outG = Vector128.ConditionalSelect(keepG, lightG, tileG);
+                        lightG = Vector128.BitwiseAnd(lightG, keepG);
+
+                        lightB = Vector128.Max(lightB, tileB);
+                        Vector128<float> keepB = Vector128.GreaterThanOrEqual(lightB, MinLightVec);
+                        Vector128<float> outB = Vector128.ConditionalSelect(keepB, lightB, tileB);
+                        lightB = Vector128.BitwiseAnd(lightB, keepB);
+
+                        AdvSimd.Arm64.StoreVectorAndZip(p, (outR, outG, outB));
+
+                        ref LightMaskMode m0 = ref Unsafe.Add(ref maskRef, idx);
+                        uint mask4 = Unsafe.As<LightMaskMode, uint>(ref m0);
+                        if (mask4 == 0u)
+                        {
+                            lightR = Vector128.Multiply(lightR, airVec);
+                            lightG = Vector128.Multiply(lightG, airVec);
+                            lightB = Vector128.Multiply(lightB, airVec);
+                        }
+                        else if (mask4 == 0x01010101u)
+                        {
+                            lightR = Vector128.Multiply(lightR, solidVec);
+                            lightG = Vector128.Multiply(lightG, solidVec);
+                            lightB = Vector128.Multiply(lightB, solidVec);
+                        }
+                        else
+                        {
+                            ResolveRowMaskDecay(m0, idx, airScalar, solidScalar, waterScalar, honeyScalar, random, out float dR0, out float dG0, out float dB0);
+                            ResolveRowMaskDecay(Unsafe.Add(ref m0, 1), idx + 1, airScalar, solidScalar, waterScalar, honeyScalar, random, out float dR1, out float dG1, out float dB1);
+                            ResolveRowMaskDecay(Unsafe.Add(ref m0, 2), idx + 2, airScalar, solidScalar, waterScalar, honeyScalar, random, out float dR2, out float dG2, out float dB2);
+                            ResolveRowMaskDecay(Unsafe.Add(ref m0, 3), idx + 3, airScalar, solidScalar, waterScalar, honeyScalar, random, out float dR3, out float dG3, out float dB3);
+                            lightR = Vector128.Multiply(lightR, Vector128.Create(dR0, dR1, dR2, dR3));
+                            lightG = Vector128.Multiply(lightG, Vector128.Create(dG0, dG1, dG2, dG3));
+                            lightB = Vector128.Multiply(lightB, Vector128.Create(dB0, dB1, dB2, dB3));
+                        }
+                    }
+                }
+            }
+
+            return;
+        }
+
         for (int idx = startIndex; idx != stopIndex; idx += stride)
         {
             ref Vector3 c0 = ref Unsafe.Add(ref colorsRef, idx);
@@ -503,21 +563,18 @@ public static class HotLoopPoolingPatch
             Vector128<float> tileG = Vector128.Create(c0.Y, c1.Y, c2.Y, c3.Y);
             Vector128<float> tileB = Vector128.Create(c0.Z, c1.Z, c2.Z, c3.Z);
 
-            Vector128<float> takeR = Vector128.LessThan(lightR, tileR);
-            lightR = Vector128.ConditionalSelect(takeR, tileR, lightR);
-            Vector128<float> keepR = Vector128.BitwiseOr(takeR, Vector128.GreaterThanOrEqual(lightR, MinLightVec));
+            lightR = Vector128.Max(lightR, tileR);
+            Vector128<float> keepR = Vector128.GreaterThanOrEqual(lightR, MinLightVec);
             Vector128<float> outR = Vector128.ConditionalSelect(keepR, lightR, tileR);
             lightR = Vector128.BitwiseAnd(lightR, keepR);
 
-            Vector128<float> takeG = Vector128.LessThan(lightG, tileG);
-            lightG = Vector128.ConditionalSelect(takeG, tileG, lightG);
-            Vector128<float> keepG = Vector128.BitwiseOr(takeG, Vector128.GreaterThanOrEqual(lightG, MinLightVec));
+            lightG = Vector128.Max(lightG, tileG);
+            Vector128<float> keepG = Vector128.GreaterThanOrEqual(lightG, MinLightVec);
             Vector128<float> outG = Vector128.ConditionalSelect(keepG, lightG, tileG);
             lightG = Vector128.BitwiseAnd(lightG, keepG);
 
-            Vector128<float> takeB = Vector128.LessThan(lightB, tileB);
-            lightB = Vector128.ConditionalSelect(takeB, tileB, lightB);
-            Vector128<float> keepB = Vector128.BitwiseOr(takeB, Vector128.GreaterThanOrEqual(lightB, MinLightVec));
+            lightB = Vector128.Max(lightB, tileB);
+            Vector128<float> keepB = Vector128.GreaterThanOrEqual(lightB, MinLightVec);
             Vector128<float> outB = Vector128.ConditionalSelect(keepB, lightB, tileB);
             lightB = Vector128.BitwiseAnd(lightB, keepB);
 

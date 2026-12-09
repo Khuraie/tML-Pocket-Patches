@@ -71,6 +71,8 @@ internal static class AsyncAudioDecodePatch
     private static readonly object ActiveListLock = new();
     private static readonly List<TrackDecodeState> ActiveTracks = new();
     private static ConditionalWeakTable<OGGAudioTrack, TrackDecodeState> _trackStates = new();
+    private static OGGAudioTrack? _lastTrack;
+    private static TrackDecodeState? _lastTrackState;
 
     private static Action<OGGAudioTrack>? _prepareBufferToSubmit;
     private static Func<ASoundEffectBasedAudioTrack, byte[]?>? _getBufferToSubmit;
@@ -149,8 +151,18 @@ internal static class AsyncAudioDecodePatch
         return (Func<TOwner, TField>)dm.CreateDelegate(typeof(Func<TOwner, TField>));
     }
 
-    private static TrackDecodeState GetOrCreateState(OGGAudioTrack track) =>
-        _trackStates.GetValue(track, static t => new TrackDecodeState(t));
+    private static TrackDecodeState GetOrCreateState(OGGAudioTrack track)
+    {
+        if (ReferenceEquals(_lastTrack, track) && _lastTrackState is { } cached)
+        {
+            return cached;
+        }
+
+        TrackDecodeState state = _trackStates.GetValue(track, static t => new TrackDecodeState(t));
+        _lastTrack = track;
+        _lastTrackState = state;
+        return state;
+    }
 
     private static void RegisterActive(TrackDecodeState state)
     {
@@ -410,13 +422,7 @@ internal static class AsyncAudioDecodePatch
             submitted++;
         }
 
-        int remaining;
-        lock (state.RingLock)
-        {
-            remaining = state.Count;
-        }
-
-        if (remaining < LowWaterMark)
+        if (Volatile.Read(ref state.Count) < LowWaterMark)
         {
             TrySignalWake(_wakeEvent);
         }
@@ -504,6 +510,12 @@ internal static class AsyncAudioDecodePatch
 
     private static void OnDispose(OggVoidOrig orig, OGGAudioTrack self)
     {
+        if (ReferenceEquals(_lastTrack, self))
+        {
+            _lastTrack = null;
+            _lastTrackState = null;
+        }
+
         if (_trackStates.TryGetValue(self, out TrackDecodeState? state))
         {
             state.Disposed = true;
@@ -560,6 +572,8 @@ internal static class AsyncAudioDecodePatch
         }
 
         _trackStates = new ConditionalWeakTable<OGGAudioTrack, TrackDecodeState>();
+        _lastTrack = null;
+        _lastTrackState = null;
         _prepareBufferToSubmit = null;
         _getBufferToSubmit = null;
         _getSoundEffectInstance = null;

@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -74,6 +75,7 @@ internal static class ModLoadFastPathPatch
     private static readonly List<string> PerfLogLines = new();
 
     private static FieldInfo? _modLoaderIsLoadingField;
+    private static Func<bool>? _getModLoaderIsLoading;
     private static FieldInfo? _mainGameContentLoadProcessField;
     private static FieldInfo? _mainIsAsyncLoadCompleteField;
     private static FieldInfo? _mainQuickSplashField;
@@ -100,6 +102,12 @@ internal static class ModLoadFastPathPatch
         if (_activeModLoading)
         {
             return true;
+        }
+
+        Func<bool>? getter = _getModLoaderIsLoading;
+        if (getter != null)
+        {
+            return getter();
         }
 
         FieldInfo? field = _modLoaderIsLoadingField;
@@ -197,6 +205,7 @@ internal static class ModLoadFastPathPatch
         const BindingFlags anyInstance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
         _modLoaderIsLoadingField = typeof(ModLoader).GetField("isLoading", anyStatic);
+        _getModLoaderIsLoading = CreateStaticBoolFieldGetter(_modLoaderIsLoadingField);
         _mainGameContentLoadProcessField = typeof(Main).GetField("_gameContentLoadProcess", anyInstance);
         _mainIsAsyncLoadCompleteField = typeof(Main).GetField("_isAsyncLoadComplete", anyStatic);
         _mainQuickSplashField = typeof(Main).GetField("quickSplash", anyInstance);
@@ -972,6 +981,32 @@ internal static class ModLoadFastPathPatch
             args,
             null)
         ?? throw new MissingMethodException(type.FullName, name);
+
+    private static Func<bool>? CreateStaticBoolFieldGetter(FieldInfo? field)
+    {
+        if (field == null || field.FieldType != typeof(bool) || !field.IsStatic)
+        {
+            return null;
+        }
+
+        try
+        {
+            var dm = new DynamicMethod(
+                $"ModLoadFastPath_Get_{field.DeclaringType?.Name}_{field.Name}",
+                typeof(bool),
+                Type.EmptyTypes,
+                typeof(ModLoadFastPathPatch),
+                skipVisibility: true);
+            ILGenerator il = dm.GetILGenerator();
+            il.Emit(OpCodes.Ldsfld, field);
+            il.Emit(OpCodes.Ret);
+            return (Func<bool>)dm.CreateDelegate(typeof(Func<bool>));
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     private static bool IsDisabledByEnv(string name)
     {

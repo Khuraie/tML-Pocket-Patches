@@ -94,6 +94,29 @@ public static class ParallelAndLockPatch
         public int WorldSurface;
         public int UnderworldLayer;
         public bool DrawInvisibleWalls;
+        public float SurfR;
+        public float SurfG;
+        public float SurfB;
+        public float SurfAvg;
+        public float ShimmerMul;
+        public float SkyR;
+        public float SkyG;
+        public float SkyB;
+        public float LiquidAlpha13;
+        public float DiscoR;
+        public float DiscoG;
+        public float DiscoB;
+        public float HellR;
+        public float HellG;
+        public float HellB;
+        public float LavaLight;
+        public float LavaG;
+        public float LavaB;
+        public float Shimmer1;
+        public float Shimmer2;
+        public float ShimmerR;
+        public float ShimmerG;
+        public float ShimmerB;
     }
 
     private static readonly object RepoRegistryLock = new();
@@ -193,40 +216,55 @@ public static class ParallelAndLockPatch
 
         public override Asset<T> Request<T>(string assetName, AssetRequestMode mode = AssetRequestMode.AsyncLoad)
         {
-            string? cleanName = !string.IsNullOrEmpty(assetName) ? AssetPathHelper.CleanPath(assetName) : null;
             if (_cacheEnabled &&
                 Volatile.Read(ref _reloading) == 0 &&
                 !IsDisposed &&
-                !string.IsNullOrEmpty(cleanName) &&
-                _loadedCache.TryGetValue(cleanName, out IAsset? cached) &&
-                cached is Asset<T> typed &&
-                typed.State == AssetState.Loaded &&
-                !typed.IsDisposed)
+                !string.IsNullOrEmpty(assetName))
             {
-                CacheHits++;
-                return typed;
+                if (_loadedCache.TryGetValue(assetName, out IAsset? directCached) &&
+                    directCached is Asset<T> directTyped &&
+                    directTyped.State == AssetState.Loaded &&
+                    !directTyped.IsDisposed)
+                {
+                    CacheHits++;
+                    return directTyped;
+                }
+
+                string cleanName = AssetPathHelper.CleanPath(assetName);
+                if (!ReferenceEquals(cleanName, assetName) &&
+                    !string.IsNullOrEmpty(cleanName) &&
+                    _loadedCache.TryGetValue(cleanName, out IAsset? cached) &&
+                    cached is Asset<T> typed &&
+                    typed.State == AssetState.Loaded &&
+                    !typed.IsDisposed)
+                {
+                    CacheHits++;
+                    return typed;
+                }
+
+                Asset<T> asset = base.Request<T>(assetName, mode);
+                if (_cacheEnabled &&
+                    Volatile.Read(ref _reloading) == 0 &&
+                    !IsDisposed &&
+                    !string.IsNullOrEmpty(cleanName) &&
+                    asset.State == AssetState.Loaded &&
+                    !asset.IsDisposed &&
+                    (Volatile.Read(ref _cachedCount) < MaxCachedAssetsPerRepo || _loadedCache.ContainsKey(cleanName)))
+                {
+                    if (_loadedCache.TryAdd(cleanName, asset))
+                    {
+                        Interlocked.Increment(ref _cachedCount);
+                    }
+                    else
+                    {
+                        _loadedCache[cleanName] = asset;
+                    }
+                }
+
+                return asset;
             }
 
-            Asset<T> asset = base.Request<T>(assetName, mode);
-            if (_cacheEnabled &&
-                Volatile.Read(ref _reloading) == 0 &&
-                !IsDisposed &&
-                !string.IsNullOrEmpty(cleanName) &&
-                asset.State == AssetState.Loaded &&
-                !asset.IsDisposed &&
-                (Volatile.Read(ref _cachedCount) < MaxCachedAssetsPerRepo || _loadedCache.ContainsKey(cleanName)))
-            {
-                if (_loadedCache.TryAdd(cleanName, asset))
-                {
-                    Interlocked.Increment(ref _cachedCount);
-                }
-                else
-                {
-                    _loadedCache[cleanName] = asset;
-                }
-            }
-
-            return asset;
+            return base.Request<T>(assetName, mode);
         }
 
         public override void SetSources(IEnumerable<IContentSource> sources, AssetRequestMode mode = AssetRequestMode.ImmediateLoad)
@@ -1626,6 +1664,46 @@ public static class ParallelAndLockPatch
         ctx.UnderworldLayer = Main.UnderworldLayer;
         ctx.DrawInvisibleWalls = options.DrawInvisibleWalls;
 
+        // Hoist per-frame lighting invariants once per ExportTo instead of recomputing divisions/Math.Sin per tile.
+        Color tileColor = Main.tileColor;
+        float surfR = (float)tileColor.R / 255f;
+        float surfG = (float)tileColor.G / 255f;
+        float surfB = (float)tileColor.B / 255f;
+        float shimmerMul = 1f - Main.shimmerDarken;
+        const float discoWeight = 0.2f;
+        const float discoBase = 0.7f - discoWeight;
+        ctx.SurfR = surfR;
+        ctx.SurfG = surfG;
+        ctx.SurfB = surfB;
+        ctx.SurfAvg = (surfR + surfG + surfB) / 3f;
+        ctx.ShimmerMul = shimmerMul;
+        ctx.SkyR = surfR * shimmerMul;
+        ctx.SkyG = surfG * shimmerMul;
+        ctx.SkyB = surfB * shimmerMul;
+        float[]? liquidAlpha = Main.liquidAlpha;
+        ctx.LiquidAlpha13 = liquidAlpha is not null && liquidAlpha.Length > 13 ? liquidAlpha[13] : 0f;
+        ctx.DiscoR = discoBase + (float)Main.DiscoR / 255f * discoWeight;
+        ctx.DiscoG = discoBase + (float)Main.DiscoG / 255f * discoWeight;
+        ctx.DiscoB = discoBase + (float)Main.DiscoB / 255f * discoWeight;
+
+        float hellR = 0.55f + (float)Math.Sin((double)(Main.GlobalTimeWrappedHourly * 2f)) * 0.08f;
+        ctx.HellR = hellR;
+        ctx.HellG = hellR * 0.6f;
+        ctx.HellB = hellR * 0.2f;
+
+        int mouseDelta = 270 - Main.mouseTextColor;
+        float lavaLight = 0.55f + (float)mouseDelta / 900f;
+        float shimmer1 = 0.7f + (float)mouseDelta / 900f;
+        float shimmer2 = 0.7f + (float)mouseDelta / 125f;
+        ctx.LavaLight = lavaLight;
+        ctx.LavaG = lavaLight * 0.6f;
+        ctx.LavaB = lavaLight * 0.2f;
+        ctx.Shimmer1 = shimmer1;
+        ctx.Shimmer2 = shimmer2;
+        ctx.ShimmerR = shimmer1 * 0.6f;
+        ctx.ShimmerG = shimmer2 * 0.25f;
+        ctx.ShimmerB = shimmer1 * 0.9f;
+
         try
         {
             For(area.Left, area.Right, ExportTileLightSliceDelegate, ctx);
@@ -1672,6 +1750,31 @@ public static class ParallelAndLockPatch
         bool[] tileNoSunLight = Main.tileNoSunLight;
         bool[] wallLight = Main.wallLight;
         bool[]? allowLightInWater = TileID.Sets.AllowLightInWater;
+        bool wall0AllowsLight = wallLight.Length > 0 && wallLight[0];
+
+        float surfR = ctx.SurfR;
+        float surfG = ctx.SurfG;
+        float surfB = ctx.SurfB;
+        float surfAvg = ctx.SurfAvg;
+        float shimmerMul = ctx.ShimmerMul;
+        float skyR = ctx.SkyR;
+        float skyG = ctx.SkyG;
+        float skyB = ctx.SkyB;
+        float liquidAlpha13 = ctx.LiquidAlpha13;
+        float discoR = ctx.DiscoR;
+        float discoG = ctx.DiscoG;
+        float discoB = ctx.DiscoB;
+        float hellR = ctx.HellR;
+        float hellG = ctx.HellG;
+        float hellB = ctx.HellB;
+        float lavaLight = ctx.LavaLight;
+        float lavaG = ctx.LavaG;
+        float lavaB = ctx.LavaB;
+        float shimmer1 = ctx.Shimmer1;
+        float shimmer2 = ctx.Shimmer2;
+        float shimmerR = ctx.ShimmerR;
+        float shimmerG = ctx.ShimmerG;
+        float shimmerB = ctx.ShimmerB;
 
         ref Vector3 colorsRef = ref MemoryMarshal.GetArrayDataReference(colors);
         ref LightMaskMode masksRef = ref MemoryMarshal.GetArrayDataReference(masks);
@@ -1733,55 +1836,184 @@ public static class ParallelAndLockPatch
 
                 if (j <= worldSurface)
                 {
-                    bool callSurface = !skipSurface;
-                    if (!callSurface)
-                    {
-                        bool wallAllowsSun = wallType == 0 ||
-                            ((uint)wallType < (uint)wallLight.Length && wallLight[wallType]) ||
-                            wallType == 73 ||
-                            wallType == 227 ||
-                            (wallType >= 88 && wallType <= 93) ||
-                            wallType == 241 ||
-                            (tile.IsWallInvisible && !drawInvisibleWalls);
-                        if (wallAllowsSun)
-                        {
-                            callSurface = !hasTile ||
-                                (uint)tileType >= (uint)tileNoSunLight.Length ||
-                                !tileNoSunLight[tileType] ||
-                                tile.Slope != SlopeType.Solid ||
-                                tile.IsHalfBlock ||
-                                (tile.IsTileInvisible && !drawInvisibleWalls) ||
-                                (allowLightInWater is not null && (uint)tileType < (uint)allowLightInWater.Length && allowLightInWater[tileType]);
-                        }
-                    }
-
-                    if (callSurface)
+                    if (!skipSurface)
                     {
                         applySurface(scanner, tile, i, j, ref outputColor);
+                    }
+                    else if (!hasTile && wallType == 0 && liquidAmount < 200 && wall0AllowsLight)
+                    {
+                        if (0f < surfAvg)
+                        {
+                            if (0f < skyR) outputColor.X = skyR;
+                            if (0f < skyG) outputColor.Y = skyG;
+                            if (0f < skyB) outputColor.Z = skyB;
+                        }
+                    }
+                    else
+                    {
+                        float r = 0f;
+                        float g = 0f;
+                        float b = 0f;
+                        bool allowWater = hasTile && allowLightInWater is not null &&
+                            (uint)tileType < (uint)allowLightInWater.Length && allowLightInWater[tileType];
+                        if (allowWater)
+                        {
+                            if (0f < surfAvg &&
+                                (((uint)wallType < (uint)wallLight.Length && wallLight[wallType]) ||
+                                 wallType == 73 || wallType == 227 ||
+                                 (tile.IsWallInvisible && !drawInvisibleWalls)))
+                            {
+                                r = surfR;
+                                g = surfG;
+                                b = surfB;
+                            }
+                        }
+                        else
+                        {
+                            bool blocked = false;
+                            if (hasTile && (uint)tileType < (uint)tileNoSunLight.Length && tileNoSunLight[tileType])
+                            {
+                                if (tile.Slope != SlopeType.Solid || tile.IsHalfBlock || (tile.IsTileInvisible && !drawInvisibleWalls))
+                                {
+                                    if (tilemap[i, j - 1].LiquidAmount != 0 ||
+                                        tilemap[i, j + 1].LiquidAmount != 0 ||
+                                        tilemap[i - 1, j].LiquidAmount != 0 ||
+                                        tilemap[i + 1, j].LiquidAmount != 0)
+                                    {
+                                        blocked = true;
+                                    }
+                                }
+                                else
+                                {
+                                    blocked = true;
+                                }
+                            }
+
+                            if (!blocked && 0f < surfAvg &&
+                                (((uint)wallType < (uint)wallLight.Length && wallLight[wallType]) ||
+                                 wallType == 73 || wallType == 227 ||
+                                 (tile.IsWallInvisible && !drawInvisibleWalls)))
+                            {
+                                if (liquidAmount < 200)
+                                {
+                                    if (!tile.IsHalfBlock || tilemap[i, j - 1].LiquidAmount < 200)
+                                    {
+                                        r = surfR;
+                                        g = surfG;
+                                        b = surfB;
+                                    }
+                                }
+                                else if (liquidAlpha13 > 0f)
+                                {
+                                    if (Main.rand is null)
+                                    {
+                                        Main.rand = new UnifiedRandom();
+                                    }
+
+                                    b = surfB * 0.175f * (1f + Main.rand.NextFloat() * 0.13f) * liquidAlpha13;
+                                }
+                            }
+                        }
+
+                        if ((!hasTile || tile.IsHalfBlock || (uint)tileType >= (uint)tileNoSunLight.Length || !tileNoSunLight[tileType]) &&
+                            ((wallType >= 88 && wallType <= 93) || wallType == 241) &&
+                            liquidAmount < byte.MaxValue)
+                        {
+                            r = surfR;
+                            g = surfG;
+                            b = surfB;
+                            int glassIdx = wallType == 241 ? 6 : wallType - 88;
+                            switch (glassIdx)
+                            {
+                                case 0: r *= 0.9f; g *= 0.15f; b *= 0.9f; break;
+                                case 1: r *= 0.9f; g *= 0.9f; b *= 0.15f; break;
+                                case 2: r *= 0.15f; g *= 0.15f; b *= 0.9f; break;
+                                case 3: r *= 0.15f; g *= 0.9f; b *= 0.15f; break;
+                                case 4: r *= 0.9f; g *= 0.15f; b *= 0.15f; break;
+                                case 5: r *= discoR; g *= discoG; b *= discoB; break;
+                                case 6: r *= 0.9f; g *= 0.5f; b *= 0f; break;
+                            }
+                        }
+
+                        r *= shimmerMul;
+                        g *= shimmerMul;
+                        b *= shimmerMul;
+                        if (0f < r) outputColor.X = r;
+                        if (0f < g) outputColor.Y = g;
+                        if (0f < b) outputColor.Z = b;
                     }
                 }
                 else if (j > underworldLayer)
                 {
-                    bool callHell = !skipHell;
-                    if (!callHell && liquidAmount < byte.MaxValue)
-                    {
-                        bool wallAllowsHell = ((uint)wallType < (uint)wallLight.Length && wallLight[wallType]) ||
-                            wallType == 73 ||
-                            wallType == 227 ||
-                            (wallType >= 88 && wallType <= 93);
-                        if (wallAllowsHell)
-                        {
-                            callHell = !hasTile ||
-                                (uint)tileType >= (uint)tileNoSunLight.Length ||
-                                !tileNoSunLight[tileType] ||
-                                tile.Slope != SlopeType.Solid ||
-                                tile.IsHalfBlock;
-                        }
-                    }
-
-                    if (callHell)
+                    if (!skipHell)
                     {
                         applyHell(scanner, tile, i, j, ref outputColor);
+                    }
+                    else if (!hasTile && wallType == 0 && liquidAmount < 200 && wall0AllowsLight)
+                    {
+                        if (0f < hellR)
+                        {
+                            outputColor.X = hellR;
+                            outputColor.Y = hellG;
+                            outputColor.Z = hellB;
+                        }
+                    }
+                    else if (liquidAmount < byte.MaxValue)
+                    {
+                        float r = 0f;
+                        float g = 0f;
+                        float b = 0f;
+                        bool blocked = false;
+                        if (hasTile && (uint)tileType < (uint)tileNoSunLight.Length && tileNoSunLight[tileType])
+                        {
+                            if (tile.Slope != SlopeType.Solid || tile.IsHalfBlock)
+                            {
+                                if (tilemap[i, j - 1].LiquidAmount != 0 ||
+                                    tilemap[i, j + 1].LiquidAmount != 0 ||
+                                    tilemap[i - 1, j].LiquidAmount != 0 ||
+                                    tilemap[i + 1, j].LiquidAmount != 0)
+                                {
+                                    blocked = true;
+                                }
+                            }
+                            else
+                            {
+                                blocked = true;
+                            }
+                        }
+
+                        if (!blocked && 0f < hellR &&
+                            (((uint)wallType < (uint)wallLight.Length && wallLight[wallType]) ||
+                             wallType == 73 || wallType == 227 ||
+                             (tile.IsWallInvisible && !drawInvisibleWalls)) &&
+                            liquidAmount < 200 &&
+                            (!tile.IsHalfBlock || tilemap[i, j - 1].LiquidAmount < 200))
+                        {
+                            r = hellR;
+                            g = hellG;
+                            b = hellB;
+                        }
+
+                        if ((!hasTile || tile.IsHalfBlock || (uint)tileType >= (uint)tileNoSunLight.Length || !tileNoSunLight[tileType]) &&
+                            wallType >= 88 && wallType <= 93)
+                        {
+                            r = hellR;
+                            g = hellG;
+                            b = hellB;
+                            switch (wallType - 88)
+                            {
+                                case 0: r *= 0.9f; g *= 0.15f; b *= 0.9f; break;
+                                case 1: r *= 0.9f; g *= 0.9f; b *= 0.15f; break;
+                                case 2: r *= 0.15f; g *= 0.15f; b *= 0.9f; break;
+                                case 3: r *= 0.15f; g *= 0.9f; b *= 0.15f; break;
+                                case 4: r *= 0.9f; g *= 0.15f; b *= 0.15f; break;
+                                case 5: r *= discoR; g *= discoG; b *= discoB; break;
+                            }
+                        }
+
+                        if (0f < r) outputColor.X = r;
+                        if (0f < g) outputColor.Y = g;
+                        if (0f < b) outputColor.Z = b;
                     }
                 }
 
@@ -1802,9 +2034,25 @@ public static class ParallelAndLockPatch
                     }
                 }
 
-                if (!skipLiquid || (liquidAmount > 0 && (tile.LiquidType == LiquidID.Lava || tile.LiquidType == LiquidID.Shimmer)))
+                if (!skipLiquid)
                 {
                     applyLiquid(scanner, tile, ref outputColor);
+                }
+                else if (liquidAmount > 0)
+                {
+                    int liquidType = tile.LiquidType;
+                    if (liquidType == LiquidID.Lava)
+                    {
+                        if (outputColor.X < lavaLight) outputColor.X = lavaLight;
+                        if (outputColor.Y < lavaLight) outputColor.Y = lavaG;
+                        if (outputColor.Z < lavaLight) outputColor.Z = lavaB;
+                    }
+                    else if (liquidType == LiquidID.Shimmer)
+                    {
+                        if (outputColor.X < shimmer1) outputColor.X = shimmerR;
+                        if (outputColor.Y < shimmer2) outputColor.Y = shimmerG;
+                        if (outputColor.Z < shimmer1) outputColor.Z = shimmerB;
+                    }
                 }
 
                 Unsafe.Add(ref colorsRef, idx) = outputColor;
