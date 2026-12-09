@@ -165,9 +165,12 @@ public partial class MobileInventorySystem
 		Recipe.FindRecipes();
 	}
 
-	private bool TryTrashDrop(Point point, InventoryGestureSlot source)
+	[DropTarget("ImproveGame", 60, clearSplit: false)]
+	private bool TryTrashDrop(Vector2 position)
 	{
-		if (!TrashPanelVisible || inventoryToolsOpen || !TrashPanelBounds.Contains(point)) return false;
+		Point point = position.ToPoint();
+		if (!TrashPanelVisible || inventoryToolsOpen || !TrashPanelBounds.Contains(point) || MobileExternalUiSystem.BlocksInventory(position)) return false;
+		var source = dragSource.Value;
 		trashDropConsumed = true;
 		if (trashPage != 0 || source.Locked || !ReferenceEquals(source.Items, Main.LocalPlayer.inventory) || source.Index >= 58
 			|| source.Item.IsAir || source.Item.favorited || !Main.mouseItem.IsAir || Main.LocalPlayer.ItemAnimationActive) return true;
@@ -183,7 +186,8 @@ public partial class MobileInventorySystem
 
 	private void DrawTrashDropPreview()
 	{
-		if (!TrashPanelVisible || inventoryToolsOpen || trashPage != 0 || dragSource.Value.Item.favorited) return;
+		if (!TrashPanelVisible || inventoryToolsOpen || trashPage != 0 || dragSource.Value.Item.favorited
+			|| MobileExternalUiSystem.BlocksInventory(pointer)) return;
 		for (int i = 0; i < TrashPageSize; i++) {
 			var bounds = TrashCell(i);
 			if (bounds.Contains(pointer.ToPoint())) Border(bounds, Color.OrangeRed);

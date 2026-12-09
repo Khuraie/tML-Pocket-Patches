@@ -1,7 +1,6 @@
 using System;
 using System.Reflection;
 using Microsoft.Xna.Framework;
-using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.GameInput;
 using Terraria.ModLoader;
@@ -11,11 +10,10 @@ namespace MobileJoystick;
 
 public partial class MobileInventorySystem
 {
-    private Hook statsUpdateHook;
     private PropertyInfo statsRoot, statsButton, statsWindow;
     internal const string StatsToggleId = "ImproveGame.PlayerStatsToggle";
     internal const string StatsWindowId = "ImproveGame.PlayerStatsWindow";
-    private FieldInfo statsDragging, statsImageScale;
+    private FieldInfo statsImageScale;
     private UIElement resizedToggle, previewWindow, previewRoot;
     private StyleDimension originalWidth, originalHeight;
     private float originalImageScale;
@@ -52,11 +50,8 @@ public partial class MobileInventorySystem
         var type = mod.Code.GetType("ImproveGame.UI.PlayerStats.PlayerStatsGUI");
         statsRoot = type?.GetProperty("Instance"); statsButton = type?.GetProperty("ControllerSwitch"); statsWindow = type?.GetProperty("Window");
         var toggleType = mod.Code.GetType("ImproveGame.UI.PlayerStats.StatsToggle");
-        statsDragging = toggleType?.GetField("Dragging", BindingFlags.NonPublic | BindingFlags.Instance);
         statsImageScale = toggleType?.GetField("ImageScale", BindingFlags.Public | BindingFlags.Instance);
-        var update = mod.Code.GetType("ImproveGame.UIFramework.EventTriggerManager")?.GetMethod("UpdateUI", new[]{typeof(GameTime)});
-        if (statsRoot == null || statsButton == null || statsWindow == null || update?.IsStatic != true) return;
-        statsUpdateHook = new Hook(update, (Action<Action<GameTime>,GameTime>)((orig,time) => { PlaceStatsUI(); orig(time); PlaceStatsUI(); }));
+        if (statsRoot == null || statsButton == null || statsWindow == null) { statsRoot = null; return; }
         Register(StatsToggleId, "ImproveGamePlayerStatsToggle", statsButton, statsImageScale?.FieldType == typeof(float));
         Register(StatsWindowId, "ImproveGamePlayerStatsWindow", statsWindow, true);
 
@@ -70,7 +65,7 @@ public partial class MobileInventorySystem
     }
     internal static void UpdateStatsPreview() {
         var system = Instance;
-        if (system.statsUpdateHook == null) return;
+        if (system.statsRoot == null) return;
         if (!MobileMenuSystem.EditingMod("ImproveGame")) { system.CloseStatsPreview(); return; }
         if (system.statsRoot.GetValue(null) is not UIElement root || system.statsWindow.GetValue(root) is not UIElement window) return;
         if (system.previewRoot != root) system.CloseStatsPreview();
@@ -89,7 +84,11 @@ public partial class MobileInventorySystem
 
     private void UnloadStatsLayout() {
         CloseStatsPreview();
-        statsUpdateHook?.Dispose(); statsUpdateHook = null; windowAnchor.Restore(); buttonAnchor.Restore(); windowScale.Restore(); RestoreStatsToggleSize();
+        windowAnchor.Restore(); buttonAnchor.Restore(); windowScale.Restore(); RestoreStatsToggleSize();
+        ExternalUiLayoutRegistry.Remove(StatsToggleId);
+        ExternalUiLayoutRegistry.Remove(StatsWindowId);
+        statsRoot = statsButton = statsWindow = null;
+        statsImageScale = null;
     }
     private void RestoreStatsToggleSize() {
         if (resizedToggle == null) return;
@@ -118,7 +117,7 @@ public partial class MobileInventorySystem
 
     internal static void PlaceDrawnStats(UIElement root) {
         var system = Instance;
-        if (system.statsUpdateHook != null && root.GetType() == system.statsRoot.DeclaringType) system.PlaceStatsUI();
+        if (root.GetType() == system.statsRoot?.DeclaringType) system.PlaceStatsUI();
     }
 
     private void PlaceStatsUI() {
@@ -147,7 +146,6 @@ public partial class MobileInventorySystem
             float y = Math.Clamp(ammo.Bottom + Math.Max(2, ammo.Height / 7), safe.Top, Math.Max(safe.Top, safe.Bottom - buttonSize.Y));
             buttonAnchor.Set(button, new Vector2(x, y), scale);
         } else buttonAnchor.Restore();
-        if ((anchorInventory || toggleLayout != null) && statsDragging?.GetValue(button) is true) statsDragging.SetValue(button, false);
         if (statsWindow.GetValue(root) is UIElement window && window.Parent == root && (windowLayout != null || anchorInventory)) {
             windowScale.Set(window, windowLayout?.Scale ?? 1f);
             var dimensions = window.GetDimensions();

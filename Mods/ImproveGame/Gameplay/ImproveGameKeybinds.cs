@@ -5,7 +5,7 @@ namespace MobileJoystick;
 
 internal static class ImproveGameKeybinds
 {
-    private const string MasterControl = "ImproveGame/MasterControl";
+    internal const string MasterControl = "ImproveGame/MasterControl";
 
     internal static bool HasTouchMasterControl(MobileCustomPreset preset)
     {
@@ -48,10 +48,5 @@ internal static class ImproveGameKeybinds
         control.RadialActions = Enumerable.Repeat(MobileControlAction.ModKeybind, improveGameRadial.Length).ToList();
         control.RadialModKeybinds = improveGameRadial.ToList();
         control.RadialAdditionalModKeybinds = null;
-    }
-
-    internal static void OnTouchPress(string binding)
-    {
-        if (binding == "ImproveGame/MasterControl") MobileExternalUiSystem.PinTouchMasterControl();
     }
 }

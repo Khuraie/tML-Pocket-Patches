@@ -94,6 +94,8 @@ public sealed partial class MobileExternalUiSystem
 
 	private static void UnloadSilkyPanels()
 	{
+		silkyInputHook?.Dispose();
+		silkyInputHook = null;
 		UnloadSilkyLayout();
 		silkyLayerType = null;
 		silkyOwners.Clear();
@@ -159,9 +161,23 @@ public sealed partial class MobileExternalUiSystem
 		}
 	}
 
-	private static bool HitsSilkyPanel(List<(object Ui, float Scale, string Name)> panels, Vector2 point)
+	private static bool HitsSilkyPanel(List<(object Ui, float Scale, string Name)> panels, Vector2 point, int minLayer = -1)
+		=> HitSilkyUi(panels, point, ref minLayer) != null;
+
+	internal static object FrontmostSilkyUi(Vector2 point)
 	{
-		foreach (var (ui, scale, _) in panels) {
+		if (drawingSilkyPanels.Count == 0 && visibleSilkyPanels.Count == 0) return null;
+		int order = -1;
+		var previous = HitSilkyUi(visibleSilkyPanels, point, ref order);
+		var top = HitSilkyUi(drawingSilkyPanels, point, ref order) ?? previous;
+		return top != null && !HitsLegacyView(point, order) && FrontmostModRoot(point) == null ? top : null;
+	}
+
+	private static object HitSilkyUi(List<(object Ui, float Scale, string Name)> panels, Vector2 point, ref int minLayer)
+	{
+		object top = null;
+		foreach (var (ui, scale, name) in panels) {
+			if (!layerOrder.TryGetValue(name, out int order) || order < minLayer || panels == visibleSilkyPanels && finishedLayers.Contains(name)) continue;
 			object root = silkyRoot?.Invoke(ui);
 			if (root != null && silkyEnabled?.Invoke(root) == true && silkyInteractable?.Invoke(root) == true
 				&& silkyGetElement?.Invoke(root, SilkyLocalPoint(ui, point / scale)) is object hit) {
@@ -171,9 +187,10 @@ public sealed partial class MobileExternalUiSystem
 					if (CoversViewport(ScreenBounds(box.X, box.Y, box.Z, box.W, scale), new Rectangle(0, 0,
 						Terraria.GameInput.PlayerInput.RealScreenWidth, Terraria.GameInput.PlayerInput.RealScreenHeight))) continue;
 				}
-				return true;
+				top = ui;
+				minLayer = order;
 			}
 		}
-		return false;
+		return top;
 	}
 }

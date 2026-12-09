@@ -15,6 +15,7 @@ namespace MobileJoystick;
 
 public sealed partial class MobileExternalUiSystem
 {
+	private static Hook silkyInputHook;
 	private static readonly List<IDisposable> silkyLayoutHooks = new();
 	private static readonly Dictionary<string, SilkyPlacement> silkyPlacements = new(StringComparer.Ordinal);
 	private static readonly Dictionary<object, SilkyPlacement> silkyByUi = new(ReferenceEqualityComparer.Instance);
@@ -103,6 +104,16 @@ public sealed partial class MobileExternalUiSystem
 
 	private static void LoadSilkyLayout(Mod mod, Type ui, Type root)
 	{
+		// Silky dispatches its events before Main.UpdateUIStates calls the mod UI update loop.
+		// Share that tick's pointer sample across hit testing, event callbacks and element updates.
+		var manager = mod.Code.GetType("SilkyUIFramework.SilkyUIManager");
+		try {
+			if (manager?.GetMethod("Update", [typeof(GameTime)]) is { IsStatic: false } update && update.ReturnType == typeof(void)) {
+				var callback = typeof(MobileExternalUiSystem).GetMethod(nameof(UpdateSilkyManager), Flags).MakeGenericMethod(manager);
+				var original = typeof(Action<,>).MakeGenericType(manager, typeof(GameTime));
+				silkyInputHook = new Hook(update, callback.CreateDelegate(typeof(Action<,,>).MakeGenericType(original, manager, typeof(GameTime))));
+			}
+		} catch (Exception error) { MobileControlsSession.Logger.Warn("Could not bind SilkyUI input", error); }
 		try {
 			Type view = mod.Code.GetType("SilkyUIFramework.Elements.UIView", true);
 			var mouseEvent = mod.Code.GetType("SilkyUIFramework.UIMouseEvent", true);
@@ -181,8 +192,17 @@ public sealed partial class MobileExternalUiSystem
 		Main.lastMouseY = (int)MathF.Round((Main.lastMouseY - t.Offset.Y) / t.Scale);
 	}
 
+	private static void UpdateSilkyManager<T>(Action<T, GameTime> next, T manager, GameTime time) where T : class
+	{
+		using var scale = new MobileUiScale.ModScope(MobileModPopupTouch.Current.HasValue);
+		using var pointer = new MobileModPopupTouch.PointerScope(true, Main.UIScale, customPanel: true, silky: true);
+		next(manager, time);
+	}
+
 	private static void DrawSilkyUi<T>(Action<T, GameTime, SpriteBatch> next, T ui, GameTime time, SpriteBatch batch) where T : class
 	{
+		bool owner = ReferenceEquals(MobileModPopupTouch.Current?.SilkyUi, ui);
+		using var pointer = new MobileModPopupTouch.PointerScope(true, Main.UIScale, customPanel: owner, silky: true);
 		if (SilkyTransform(ui) == LegacyUiTransform.Identity) { next(ui, time, batch); return; }
 		int x = Main.mouseX, y = Main.mouseY, lastX = Main.lastMouseX, lastY = Main.lastMouseY;
 		try { next(ui, time, batch); }

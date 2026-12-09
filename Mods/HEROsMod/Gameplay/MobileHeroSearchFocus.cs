@@ -1,7 +1,7 @@
 using System;
-using System.Collections;
-using System.Reflection;
-using System.Runtime.InteropServices;
+using Microsoft.Xna.Framework.Graphics;
+using Microsoft.Xna.Framework.Input;
+using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.ModLoader;
 
@@ -9,84 +9,55 @@ namespace MobileJoystick;
 
 public sealed partial class MobileExternalUiSystem
 {
-    private static FieldInfo heroRoot, heroChildren, heroSearch;
-    private static PropertyInfo heroFocused;
-    private static EventInfo heroClick;
-    private static object heroField;
-    private static uint heroRetry;
-    private static int heroFocusChecksRemaining;
+    private static Hook heroTextboxClick, heroTextboxDraw;
+    private static Func<object, bool> heroFocused;
+    private static System.Reflection.FieldInfo heroEnter;
+    private static System.Reflection.MethodInfo heroUnfocus;
+    private static object heroClickedField;
 
     private static void LoadHeroSearchFocus(Mod hero)
     {
-        var view = hero.Code.GetType("HEROsMod.UIKit.UIView");
         var box = hero.Code.GetType("HEROsMod.UIKit.UITextbox");
-        heroRoot = hero.Code.GetType("HEROsMod.UIKit.MasterView")?.GetField("masterView", Flags);
-        heroChildren = view?.GetField("children");
-        heroSearch = hero.Code.GetType("HEROsMod.UIKit.UIComponents.ItemBrowser")?.GetField("SearchBox");
-        heroFocused = box?.GetProperty("HadFocus");
-        heroClick = view?.GetEvent("onLeftClick");
-        if (heroChildren == null || heroSearch == null || heroFocused?.PropertyType != typeof(bool) || heroClick?.EventHandlerType != typeof(EventHandler)) heroRoot = null;
+        var click = box?.GetMethod("UITextbox_onLeftClick", Flags, null, new[] { typeof(object), typeof(EventArgs) }, null);
+        var draw = box?.GetMethod("Draw", Flags, null, new[] { typeof(SpriteBatch) }, null);
+        heroFocused = CompilePropertyGetter<bool>(box?.GetProperty("HadFocus"));
+        heroEnter = box?.GetField("OnEnterPress", Flags);
+        heroUnfocus = box?.GetMethod("Unfocus", Flags, null, Type.EmptyTypes, null);
+        if (click == null || draw == null || heroFocused == null || heroUnfocus == null || heroEnter?.FieldType != typeof(EventHandler)) return;
+        heroTextboxClick = new Hook(click, (Action<Action<object, object, EventArgs>, object, object, EventArgs>)HeroTextboxClicked);
+        heroTextboxDraw = new Hook(draw, (Action<Action<object, SpriteBatch>, object, SpriteBatch>)DrawHeroTextbox);
     }
 
-    private static void UpdateHeroSearchFocus()
+    private static void HeroTextboxClicked(Action<object, object, EventArgs> orig, object box, object sender, EventArgs args)
     {
-        if (heroRoot == null) return;
-        if (Main.gameMenu) {
-            SetHeroSearchField(null);
-            heroRetry = 0;
-            return;
+        orig(box, sender, args);
+        if (!Main.gameMenu && !MobileMenuSystem.DrawingEditorScene && MobileTextInputSystem.AutoInput && heroFocused(box)) {
+            heroClickedField = box;
+            MobileTextInputSystem.FocusNativeField(default);
         }
-
-        // Check the current field before acting on a queued click, even between discovery passes.
-        if (heroRetry++ % 15 == 0 || heroFocusChecksRemaining > 0)
-            SetHeroSearchField(FindHeroSearch(heroRoot.GetValue(null)));
-
-        if (heroFocusChecksRemaining == 0) return;
-        if (!CanRequestHeroKeyboard()) {
-            heroFocusChecksRemaining = 0;
-            return;
-        }
-        heroFocusChecksRemaining--;
-        if (heroFocused.GetValue(heroField) is not true) return;
-        heroFocusChecksRemaining = 0;
-        MobileTextInputSystem.FocusNativeField(default);
     }
 
-    private static void SetHeroSearchField(object field)
+    private static void DrawHeroTextbox(Action<object, SpriteBatch> orig, object box, SpriteBatch batch)
     {
-        if (ReferenceEquals(field, heroField)) return;
-        heroFocusChecksRemaining = 0;
-        if (heroField != null) heroClick.RemoveEventHandler(heroField, (EventHandler)HeroSearchClicked);
-        heroField = field;
-        if (field == null) return;
-        heroClick.AddEventHandler(field, (EventHandler)HeroSearchClicked);
-        MobileControlsSession.Logger.Info("HERO item search click handler attached");
-    }
-
-    private static bool CanRequestHeroKeyboard() => !Main.gameMenu && Main.hasFocus
-        && MobileTextInputSystem.AutoImeEnabled && MobileJoystickConfig.Instance?.EnableMobileControls == true;
-
-    private static object FindHeroSearch(object view)
-    {
-        if (view == null) return null;
-        if (heroSearch.DeclaringType.IsInstanceOfType(view)) return heroSearch.GetValue(view);
-        if (heroChildren.GetValue(view) is IEnumerable children)
-            foreach (var child in children) if (FindHeroSearch(child) is object field) return field;
-        return null;
-    }
-
-    private static void HeroSearchClicked(object sender, EventArgs args)
-    {
-        if (heroField != null && ReferenceEquals(sender, heroField) && CanRequestHeroKeyboard())
-            heroFocusChecksRemaining = 3;
+        bool editing = ReferenceEquals(box, heroClickedField) && heroFocused(box) && MobileTextInputSystem.AutoInput;
+        orig(box, batch);
+        if (!editing || !heroFocused(box) || !(Main.inputTextEnter || Main.inputTextEscape)) return;
+        heroClickedField = null;
+        // HERO has already applied GetInputText and notified KeyPressed. It calls
+        // OnEnterPress itself for a physical edge, but misses queued IME Enter.
+        if (Main.inputTextEnter && !(Main.keyState.IsKeyDown(Keys.Enter) && !Main.oldInputText.IsKeyDown(Keys.Enter)))
+            (heroEnter.GetValue(box) as EventHandler)?.Invoke(box, EventArgs.Empty);
+        heroUnfocus.Invoke(box, null);
     }
 
     private static void UnbindHeroSearch()
     {
-        SetHeroSearchField(null);
-        heroRoot = heroChildren = heroSearch = null;
-        heroClick = null;
+        heroTextboxDraw?.Dispose();
+        heroTextboxClick?.Dispose();
+        heroTextboxDraw = heroTextboxClick = null;
+        heroClickedField = null;
         heroFocused = null;
-        heroRetry = 0;
+        heroEnter = null;
+        heroUnfocus = null;
     }
 }

@@ -1,34 +1,74 @@
 using System;
 using System.Reflection;
 using Microsoft.Xna.Framework;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+using MonoMod.Cil;
+using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.GameInput;
+using Terraria.ModLoader;
 using Terraria.UI;
 
 namespace MobileJoystick;
 
 public sealed partial class MobileExternalUiSystem
 {
-	private static Type fisherType, fisherSlotType;
-	private static FieldInfo masterPinned, masterOpened;
+	private static ILHook burstMenuHook;
+	private delegate void AdjustMenuCenter(ref int x, ref int y);
+	private static Type fisherType;
 	private static FieldInfo fisherPanel;
 	private static Func<bool> masterHintVisible;
 	private static Action<bool> setMasterHintVisible;
 
-	private static void LoadImproveGame(Assembly assembly)
+	private static void FindImproveGameLayout()
 	{
-		LoadImproveTouch(assembly);
+		if (!ModLoader.TryGetMod("ImproveGame", out var mod)) return;
+		MobileModKeybinds.HoldableRadialKeys.Add(ImproveGameKeybinds.MasterControl);
+		var assembly = mod.Code;
+		var open = assembly.GetType("ImproveGame.UI.BurstGUI")?.GetMethod("Open", Flags, Type.EmptyTypes);
+		if (open != null) {
+			try { burstMenuHook = new ILHook(open, PatchBurstMenuCenter); }
+			catch (Exception error) { MobileControlsSession.Logger.Warn("Could not center the ImproveGame wand menu on the touch cursor.", error); }
+		}
 		fisherType = assembly.GetType("ImproveGame.UI.Autofisher.AutofisherGUI");
 		fisherPanel = fisherType?.GetField("basePanel", Flags);
-		fisherSlotType = assembly.GetType("ImproveGame.UIFramework.UIElements.ModItemSlot");
-		var master = assembly.GetType("ImproveGame.UI.MasterControl.MasterControlGUI");
-		masterPinned = master?.GetField("Pinned", BindingFlags.Public | BindingFlags.Static);
-		masterOpened = master?.GetField("Opened", BindingFlags.Public | BindingFlags.Static);
+		RegisterBagStorage(fisherType, assembly.GetType("ImproveGame.UIFramework.UIElements.ModItemSlot"), wholeBagStack: true, returnOverflow: false);
+		RegisterBagStorage(assembly.GetType("ImproveGame.UI.BigBagGUI"), assembly.GetType("ImproveGame.UIFramework.SUIElements.BigBagItemSlot"), wholeBagStack: false, returnOverflow: true);
+		RegisterItemSearch(assembly);
 		var hint = assembly.GetType("ImproveGame.UI.MasterControl.PopupPanel")?.GetProperty("Visible", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
 		if (hint?.PropertyType == typeof(bool) && hint.GetMethod != null && hint.SetMethod != null) {
 			masterHintVisible = hint.GetMethod.CreateDelegate<Func<bool>>();
 			setMasterHintVisible = hint.SetMethod.CreateDelegate<Action<bool>>();
 		}
+	}
+
+	private static void PatchBurstMenuCenter(ILContext il)
+	{
+		var cursor = new ILCursor(il);
+		int x = -1, y = -1;
+		if (!cursor.TryGotoNext(MoveType.After, i => i.MatchLdloca(out x), i => i.MatchLdloca(out y),
+			i => i.OpCode == OpCodes.Call && i.Operand is MethodReference { Name: "TransformToUIPosition" } method
+				&& method.Parameters.Count == 2 && method.Parameters[0].ParameterType.FullName == "System.Int32&"
+				&& method.Parameters[1].ParameterType.FullName == "System.Int32&")) {
+			MobileControlsSession.Logger.Warn("Could not locate the ImproveGame wand menu center.");
+			return;
+		}
+		cursor.Emit(OpCodes.Ldloca, il.Body.Variables[x]);
+		cursor.Emit(OpCodes.Ldloca, il.Body.Variables[y]);
+		cursor.EmitDelegate<AdjustMenuCenter>(CenterBurstMenu);
+	}
+
+	private static void CenterBurstMenu(ref int x, ref int y)
+	{
+		if (!MobileJoystickInput.EnabledThisFrame || !MobileTouchInput.UsingTouch || PlayerInput.UsingGamepad) return;
+		Vector2? screen = MobileJoystickInput.AimOnlyWorld && !MobileJoystickInput.InteractDragging ? MobileJoystickInput.AimOnlyCursor
+			: MobileJoystickInput.ShowTouchCrosshair ? MobileJoystickInput.TouchCrosshairPosition : MobileJoystickInput.DrawnCursor;
+		if (screen is not { } center) return;
+		// The HUD cursor is already in screen pixels. Only the mod layer scale applies here.
+		float scale = MobileUiScale.ModLayerScale;
+		x = (int)MathF.Round(center.X / scale);
+		y = (int)MathF.Round(center.Y / scale);
 	}
 
 	private static void DismissBoundMasterControlHint()
@@ -37,17 +77,6 @@ public sealed partial class MobileExternalUiSystem
 		if (ImproveGameKeybinds.HasTouchMasterControl(MobileJoystickLayout.GetCustomPreset(MobileJoystickConfig.Instance)))
 			setMasterHintVisible(false);
 	}
-
-	internal static void PinTouchMasterControl()
-	{
-		if (masterPinned?.FieldType != typeof(bool) || masterOpened?.FieldType != typeof(bool) || (bool)masterPinned.GetValue(null)) return;
-		// ImproveGame toggles Opened itself in ProcessTriggers, after our input pass.
-		masterOpened.SetValue(null, false);
-		masterPinned.SetValue(null, true);
-	}
-
-	internal static bool FisherOpen => fisherType != null && (drawingImprovePanels.Exists(IsFisher) || visibleImprovePanels.Exists(IsFisher));
-	private static bool IsFisher((UIElement Root, float Scale, string Name) panel) => panel.Root.GetType() == fisherType;
 
 	private static void PlaceFisherBelowBag(UIElement root)
 	{
@@ -66,30 +95,14 @@ public sealed partial class MobileExternalUiSystem
 		root.Recalculate();
 	}
 
-	internal static UIElement FisherSlotAt(Vector2 position, out Vector2 uiPosition)
-	{
-		uiPosition = default;
-		if (fisherSlotType == null) return null;
-		var panel = drawingImprovePanels.Find(IsFisher);
-		if (panel.Root == null) panel = visibleImprovePanels.Find(IsFisher);
-		if (panel.Root == null) return null;
-		uiPosition = position / panel.Scale;
-		for (var element = panel.Root.GetElementAt(uiPosition); element != null; element = element.Parent)
-			if (element.GetType() == fisherSlotType) return element;
-		return null;
-	}
-
-	internal static UIElement FisherSlotAt(Vector2 position) => FisherSlotAt(position, out _);
-
 	private static void UnloadImproveGame()
 	{
-		improveTouchHook?.Dispose();
-		improveTouchHook = null;
-		ResetImproveTouchPointer();
+		burstMenuHook?.Dispose();
+		burstMenuHook = null;
+		MobileModKeybinds.HoldableRadialKeys.Remove(ImproveGameKeybinds.MasterControl);
 		masterHintVisible = null;
 		setMasterHintVisible = null;
-		masterPinned = masterOpened = null;
 		fisherPanel = null;
-		fisherType = fisherSlotType = null;
+		fisherType = null;
 	}
 }
