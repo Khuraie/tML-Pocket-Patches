@@ -71,7 +71,6 @@ internal static class AsyncAudioDecodePatch
     private static readonly object ActiveListLock = new();
     private static readonly List<TrackDecodeState> ActiveTracks = new();
     private static ConditionalWeakTable<OGGAudioTrack, TrackDecodeState> _trackStates = new();
-    private static OGGAudioTrack? _lastTrack;
     private static TrackDecodeState? _lastTrackState;
 
     private static Action<OGGAudioTrack>? _prepareBufferToSubmit;
@@ -153,14 +152,14 @@ internal static class AsyncAudioDecodePatch
 
     private static TrackDecodeState GetOrCreateState(OGGAudioTrack track)
     {
-        if (ReferenceEquals(_lastTrack, track) && _lastTrackState is { } cached)
+        TrackDecodeState? cached = Volatile.Read(ref _lastTrackState);
+        if (cached is not null && ReferenceEquals(cached.Track, track))
         {
             return cached;
         }
 
         TrackDecodeState state = _trackStates.GetValue(track, static t => new TrackDecodeState(t));
-        _lastTrack = track;
-        _lastTrackState = state;
+        Volatile.Write(ref _lastTrackState, state);
         return state;
     }
 
@@ -510,10 +509,10 @@ internal static class AsyncAudioDecodePatch
 
     private static void OnDispose(OggVoidOrig orig, OGGAudioTrack self)
     {
-        if (ReferenceEquals(_lastTrack, self))
+        TrackDecodeState? cached = Volatile.Read(ref _lastTrackState);
+        if (cached is not null && ReferenceEquals(cached.Track, self))
         {
-            _lastTrack = null;
-            _lastTrackState = null;
+            Interlocked.CompareExchange(ref _lastTrackState, null, cached);
         }
 
         if (_trackStates.TryGetValue(self, out TrackDecodeState? state))
@@ -572,8 +571,7 @@ internal static class AsyncAudioDecodePatch
         }
 
         _trackStates = new ConditionalWeakTable<OGGAudioTrack, TrackDecodeState>();
-        _lastTrack = null;
-        _lastTrackState = null;
+        Volatile.Write(ref _lastTrackState, null);
         _prepareBufferToSubmit = null;
         _getBufferToSubmit = null;
         _getSoundEffectInstance = null;
