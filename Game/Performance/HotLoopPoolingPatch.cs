@@ -356,6 +356,7 @@ public static class HotLoopPoolingPatch
         float shimmerScale = 1f - shimmer;
         Rectangle source = new Rectangle(0, 0, 2, 40);
         Vector2 zero = Vector2.Zero;
+        WaterStylesLoader? waterStylesLoader = null;
 
         for (int i = 0; i < count; i++)
         {
@@ -369,14 +370,24 @@ public static class HotLoopPoolingPatch
             float ry = rain.position.Y;
             if (rx >= minX && rx <= maxX && ry >= minY && ry <= maxY)
             {
-                source.X = rain.type * 4;
-                Color color = Lighting.GetColor((int)(rx + 4f) >> 4, (int)(ry + 4f) >> 4) * 0.85f;
-                if (hasShimmer)
+                Texture2D? drawTexture = rainTexture;
+                if (rain.waterStyle >= 15)
                 {
-                    color *= shimmerScale;
+                    waterStylesLoader ??= LoaderManager.Get<WaterStylesLoader>();
+                    drawTexture = waterStylesLoader?.Get(rain.waterStyle)?.GetRainTexture()?.Value;
                 }
 
-                sb.Draw(rainTexture, rain.position - screenPos, source, color, rain.rotation, zero, rain.scale, SpriteEffects.None, 0f);
+                if (drawTexture is not null)
+                {
+                    source.X = rain.type * 4;
+                    Color color = Lighting.GetColor((int)(rx + 4f) >> 4, (int)(ry + 4f) >> 4) * 0.85f;
+                    if (hasShimmer)
+                    {
+                        color *= shimmerScale;
+                    }
+
+                    sb.Draw(drawTexture, rain.position - screenPos, source, color, rain.rotation, zero, rain.scale, SpriteEffects.None, 0f);
+                }
             }
 
             if (shouldUpdate)
