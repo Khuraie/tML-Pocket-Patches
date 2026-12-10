@@ -33,6 +33,7 @@ internal static class GcTuningPatch
     private static readonly List<IDisposable> Hooks = new();
     private static readonly object SyncLock = new();
     private static volatile bool _inActiveGameplay;
+    private static bool _wasInMenu = true;
     private static bool _latencyModeSupported = true;
     private static long _lastCollectTickMs;
     private static long _lastCompactCollectTickMs;
@@ -80,6 +81,7 @@ internal static class GcTuningPatch
                 Hooks.AddRange(createdHooks);
                 createdHooks.Clear();
                 _inActiveGameplay = false;
+                _wasInMenu = true;
                 _latencyModeSupported = allowSustainedLowLatency;
                 _lastCollectTickMs = 0;
                 _lastCompactCollectTickMs = 0;
@@ -111,6 +113,7 @@ internal static class GcTuningPatch
             toDispose = Hooks.AsEnumerable().Reverse().ToList();
             Hooks.Clear();
             _inActiveGameplay = false;
+            _wasInMenu = true;
         }
 
         foreach (IDisposable hook in toDispose)
@@ -167,9 +170,18 @@ internal static class GcTuningPatch
             return;
         }
 
-        bool activeGameplay = !Main.gameMenu && !Main.gamePaused;
+        bool inMenu = Main.gameMenu;
+        bool activeGameplay = !inMenu && !Main.gamePaused;
         if (activeGameplay == _inActiveGameplay)
         {
+            if (inMenu != _wasInMenu)
+            {
+                lock (SyncLock)
+                {
+                    _wasInMenu = inMenu;
+                }
+            }
+
             if (activeGameplay && ((++_pressureCheckTicks & 0xFF) == 0))
             {
                 CheckActiveGameplayMemoryPressure();
@@ -183,19 +195,29 @@ internal static class GcTuningPatch
 
         lock (SyncLock)
         {
+            bool enteredFromMenu = _wasInMenu;
+            _wasInMenu = inMenu;
             if (activeGameplay != _inActiveGameplay)
             {
                 _inActiveGameplay = activeGameplay;
                 if (activeGameplay)
                 {
+                    if (enteredFromMenu && Main.netMode == 1)
+                    {
+                        // Multiplayer client joins skip WorldGen.FinishPlayWorld; sweep load garbage before locking latency.
+                        shouldCollect = true;
+                        forceCollect = true;
+                        collectReason = "world-load";
+                    }
+
                     EnterSustainedLowLatencyLocked();
                 }
                 else
                 {
-                    RestoreInteractiveLocked(Main.gameMenu ? "menu-transition" : "pause-transition");
+                    RestoreInteractiveLocked(inMenu ? "menu-transition" : "pause-transition");
                     shouldCollect = true;
-                    forceCollect = Main.gameMenu;
-                    collectReason = Main.gameMenu ? "menu-transition" : "pause-transition";
+                    forceCollect = inMenu;
+                    collectReason = inMenu ? "menu-transition" : "pause-transition";
                 }
             }
         }
