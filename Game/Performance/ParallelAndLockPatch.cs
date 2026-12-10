@@ -1911,12 +1911,8 @@ public static class ParallelAndLockPatch
                                 }
                                 else if (liquidAlpha13 > 0f)
                                 {
-                                    if (Main.rand is null)
-                                    {
-                                        Main.rand = new UnifiedRandom();
-                                    }
-
-                                    b = surfB * 0.175f * (1f + Main.rand.NextFloat() * 0.13f) * liquidAlpha13;
+                                    // Random.Shared is lock-free and thread-safe across ExportTileLightSlice workers.
+                                    b = surfB * 0.175f * (1f + Random.Shared.NextSingle() * 0.13f) * liquidAlpha13;
                                 }
                             }
                         }

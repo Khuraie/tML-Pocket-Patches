@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil;
@@ -408,7 +409,7 @@ internal static class RenderHotPathPatch
         DrawColorCodedStringShadowStrOrig orig, SpriteBatch spriteBatch, DynamicSpriteFont font, string text,
         Vector2 position, Color baseColor, float rotation, Vector2 origin, Vector2 baseScale, float maxWidth, float spread)
     {
-        if (!_parseMessageExternallyHooked && maxWidth <= 0f && text is not null && font is not null &&
+        if (!_parseMessageExternallyHooked && maxWidth <= 0f && rotation == 0f && text is not null && font is not null &&
             text.IndexOfAny(PlainTextStopChars) < 0)
         {
             return DrawPlainShadowedString(spriteBatch, font, text, position, baseColor, new Color(0, 0, 0, baseColor.A), rotation, origin, baseScale, spread);
@@ -421,7 +422,7 @@ internal static class RenderHotPathPatch
         DrawColorCodedStringShadowStr2Orig orig, SpriteBatch spriteBatch, DynamicSpriteFont font, string text,
         Vector2 position, Color baseColor, Color shadowColor, float rotation, Vector2 origin, Vector2 baseScale, float maxWidth, float spread)
     {
-        if (!_parseMessageExternallyHooked && maxWidth <= 0f && text is not null && font is not null &&
+        if (!_parseMessageExternallyHooked && maxWidth <= 0f && rotation == 0f && text is not null && font is not null &&
             text.IndexOfAny(PlainTextStopChars) < 0)
         {
             return DrawPlainShadowedString(spriteBatch, font, text, position, baseColor, shadowColor, rotation, origin, baseScale, spread);
@@ -642,7 +643,7 @@ internal static class RenderHotPathPatch
         AsciiFontCache cache = FontCaches.GetOrCreateValue(font);
         Dictionary<char, DynamicSpriteFont.SpriteCharacterData> dict = font.SpriteCharacters;
         int dictCount = dict.Count;
-        if (cache.Count != dictCount)
+        if (Volatile.Read(ref cache.Count) != dictCount)
         {
             RebuildAsciiCache(cache, dict, dictCount);
         }
@@ -651,16 +652,26 @@ internal static class RenderHotPathPatch
 
     private static void RebuildAsciiCache(AsciiFontCache cache, Dictionary<char, DynamicSpriteFont.SpriteCharacterData> dict, int dictCount)
     {
-        Array.Clear(cache.HasGlyph, 0, 128);
-        for (int i = 0; i < 128; i++)
+        lock (cache)
         {
-            if (dict.TryGetValue((char)i, out DynamicSpriteFont.SpriteCharacterData data))
+            if (cache.Count == dictCount)
             {
-                cache.Glyphs[i] = data;
-                cache.HasGlyph[i] = true;
+                return;
             }
+            for (int i = 0; i < 128; i++)
+            {
+                if (dict.TryGetValue((char)i, out DynamicSpriteFont.SpriteCharacterData data))
+                {
+                    cache.Glyphs[i] = data;
+                    cache.HasGlyph[i] = true;
+                }
+                else
+                {
+                    cache.HasGlyph[i] = false;
+                }
+            }
+            Volatile.Write(ref cache.Count, dictCount);
         }
-        cache.Count = dictCount;
     }
 
     private static Vector2 OnMeasureString(MeasureStringOrig orig, DynamicSpriteFont self, string text)
@@ -1164,12 +1175,17 @@ internal static class RenderHotPathPatch
             }
 
             EffectPass? resolved = tech?.Passes[passName];
+            if (resolved is null)
+            {
+                orig(self);
+                return;
+            }
             cache.Shader = shader;
             cache.Technique = tech;
             cache.PassName = passName;
             cache.Pass = resolved;
             ShaderEffectPassRef(self) = resolved;
-            resolved!.Apply();
+            resolved.Apply();
             return;
         }
 
