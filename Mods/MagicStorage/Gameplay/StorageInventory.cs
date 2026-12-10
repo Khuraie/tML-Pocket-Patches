@@ -4,11 +4,13 @@ using System.Linq.Expressions;
 using System.Reflection;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
+using Microsoft.Xna.Framework.Input;
 using Microsoft.Xna.Framework.Input.Touch;
 using Mono.Cecil.Cil;
 using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
+using Terraria.GameInput;
 using Terraria.ModLoader;
 using Terraria.UI;
 
@@ -16,6 +18,7 @@ namespace MobileJoystick;
 
 public sealed partial class MobileExternalUiSystem
 {
+	private const string MagicBaseStorageStateName = "MagicStorage.UI.States.BaseStorageUI";
 	private const string MagicStorageStateName = "MagicStorage.UI.States.StorageUIState";
 	private const string MagicStoragePageName = "MagicStorage.UI.States.StorageUIState+StoragePage";
 	private const string MagicCraftingStateName = "MagicStorage.UI.States.CraftingUIState";
@@ -26,6 +29,9 @@ public sealed partial class MobileExternalUiSystem
 	private const string MagicStorageResizeName = "MagicStorage.UI.UIResizeButton";
 	private const string MagicStorageSearchBarName = "MagicStorage.UI.Input.NewUISearchBar";
 
+	private static Type magicBaseStorageUiType, magicCraftingStateBaseType;
+	private static FieldInfo storageGuiCurMouseField, storageGuiOldMouseField;
+	private static Hook magicBaseUpdateHook;
 	private static Type cachedBaseStorageUiType, cachedStoragePageType, cachedCraftingStateType, cachedCraftingPageType;
 	private static Type cachedMagicSlotType, cachedMagicScrollbarType;
 	private static FieldInfo baseCurrentPageField, storagePageSlotZoneField, storagePageTopBarField;
@@ -48,14 +54,15 @@ public sealed partial class MobileExternalUiSystem
 
 	internal static Rectangle MagicStorageDropBounds(Vector2 point)
 	{
-		if (!TryGetMagicStorageDropTarget(point, out _, out UIElement highlight, out float scale))
+		if (!TryGetMagicStorageDropTarget(point, out UIState state, out _, out UIElement highlight, out float scale))
 			return Rectangle.Empty;
 		var bounds = highlight.GetDimensions();
-		return ScreenBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height, scale);
+		return MobileSpriteLayerLayout.ScreenBounds(state, ScreenBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height, scale));
 	}
 
-	internal static bool TryGetMagicStorageDropTarget(Vector2 screenPoint, out UIElement targetSlot, out UIElement highlightElement, out float scale)
+	internal static bool TryGetMagicStorageDropTarget(Vector2 screenPoint, out UIState state, out UIElement targetSlot, out UIElement highlightElement, out float scale)
 	{
+		state = null;
 		targetSlot = null;
 		highlightElement = null;
 		scale = 1f;
@@ -66,12 +73,11 @@ public sealed partial class MobileExternalUiSystem
 			for (int i = panels.Count - 1; i >= 0; i--) {
 				var panel = panels[i];
 				if (!ReferenceEquals(panel.Interface.CurrentState, panel.State)) continue;
-				string stateName = panel.State.GetType().FullName;
-				bool isStorage = stateName == MagicStorageStateName;
-				bool isCrafting = !isStorage && stateName == MagicCraftingStateName;
+				bool isStorage = panel.State.GetType().FullName == MagicStorageStateName;
+				bool isCrafting = !isStorage && IsMagicCraftingState(panel.State);
 				if (!isStorage && !isCrafting) continue;
 
-				Vector2 uiPoint = screenPoint / panel.Scale;
+				Vector2 uiPoint = MobileSpriteLayerLayout.NativeScreenPoint(panel.State, screenPoint) / panel.Scale;
 				UIElement hit = panel.State.GetElementAt(uiPoint);
 
 				if (isStorage) {
@@ -98,15 +104,17 @@ public sealed partial class MobileExternalUiSystem
 
 					targetSlot = slot ?? FirstMagicStorageSlot(zone) ?? FirstMagicStorageSlot(currentPage);
 					if (targetSlot == null) continue;
+					state = panel.State;
 					highlightElement = zone ?? currentPage;
 					scale = panel.Scale;
 					return true;
 				}
 
-				// CraftingUIState: allow dropping on stationZone, storageZone, or resultZone (including expanded layouts).
+				// CraftingUIState / DecraftingUIState: allow dropping on stationZone, storageZone, or resultZone.
 				if (TryGetCraftingDropZone(panel.State, hit, uiPoint, out UIElement craftSlot, out UIElement craftZone)) {
 					targetSlot = craftSlot ?? FirstMagicStorageSlot(craftZone);
 					if (targetSlot == null) continue;
+					state = panel.State;
 					highlightElement = craftZone;
 					scale = panel.Scale;
 					return true;
@@ -116,8 +124,9 @@ public sealed partial class MobileExternalUiSystem
 		return false;
 	}
 
-	internal static bool TryGetMagicStorageDragSlot(Vector2 screenPoint, out UIElement targetSlot, out Item item, out float scale)
+	internal static bool TryGetMagicStorageDragSlot(Vector2 screenPoint, out UIState state, out UIElement targetSlot, out Item item, out float scale)
 	{
+		state = null;
 		targetSlot = null;
 		item = null;
 		scale = 1f;
@@ -128,12 +137,11 @@ public sealed partial class MobileExternalUiSystem
 			for (int i = panels.Count - 1; i >= 0; i--) {
 				var panel = panels[i];
 				if (!ReferenceEquals(panel.Interface.CurrentState, panel.State)) continue;
-				string stateName = panel.State.GetType().FullName;
-				bool isStorage = stateName == MagicStorageStateName;
-				bool isCrafting = !isStorage && stateName == MagicCraftingStateName;
+				bool isStorage = panel.State.GetType().FullName == MagicStorageStateName;
+				bool isCrafting = !isStorage && IsMagicCraftingState(panel.State);
 				if (!isStorage && !isCrafting) continue;
 
-				Vector2 uiPoint = screenPoint / panel.Scale;
+				Vector2 uiPoint = MobileSpriteLayerLayout.NativeScreenPoint(panel.State, screenPoint) / panel.Scale;
 				UIElement hit = panel.State.GetElementAt(uiPoint);
 				if (hit == null || hit == panel.State) continue;
 
@@ -156,6 +164,7 @@ public sealed partial class MobileExternalUiSystem
 
 				Item stored = ReadMagicSlotItem(slot);
 				if (stored == null || stored.IsAir) continue;
+				state = panel.State;
 				targetSlot = slot;
 				item = stored;
 				scale = panel.Scale;
@@ -165,8 +174,9 @@ public sealed partial class MobileExternalUiSystem
 		return false;
 	}
 
-	internal static bool TryFindMagicStorageScrollbar(Vector2 screenPoint, out UIElement scrollbar, out float scale)
+	internal static bool TryFindMagicStorageScrollbar(Vector2 screenPoint, out UIState state, out UIElement scrollbar, out float scale)
 	{
+		state = null;
 		scrollbar = null;
 		scale = 1f;
 		if (Main.gameMenu || Main.mapFullscreen || MobileJoystickConfig.Instance?.EnableMobileControls != true) return false;
@@ -176,12 +186,12 @@ public sealed partial class MobileExternalUiSystem
 			for (int i = panels.Count - 1; i >= 0; i--) {
 				var panel = panels[i];
 				if (!ReferenceEquals(panel.Interface.CurrentState, panel.State)) continue;
-				string stateName = panel.State.GetType().FullName;
-				if (stateName != MagicStorageStateName && stateName != MagicCraftingStateName) continue;
+				if (!IsMagicStorageState(panel.State)) continue;
 
-				Vector2 uiPoint = screenPoint / panel.Scale;
+				Vector2 uiPoint = MobileSpriteLayerLayout.NativeScreenPoint(panel.State, screenPoint) / panel.Scale;
 				UIElement found = FindHitScrollbar(panel.State, uiPoint);
 				if (found == null) continue;
+				state = panel.State;
 				scrollbar = found;
 				scale = panel.Scale;
 				return true;
@@ -453,7 +463,7 @@ public sealed partial class MobileExternalUiSystem
 				// A filtered or scrolled grid can detach, cover, or reuse its slot widgets.
 				for (UIElement hit = root.GetElementAt(center); hit != null; hit = hit.Parent) {
 					if (!ReferenceEquals(hit, slot)) continue;
-					bounds = ScreenBounds(d.X, d.Y, d.Width, d.Height, panel.Scale);
+					bounds = MobileSpriteLayerLayout.ScreenBounds(panel.State, ScreenBounds(d.X, d.Y, d.Width, d.Height, panel.Scale));
 					return ReadMagicSlotItem(slot);
 				}
 				return null;
@@ -487,7 +497,36 @@ public sealed partial class MobileExternalUiSystem
 
 	private static readonly System.Collections.Generic.HashSet<UIState> magicSearchRoots = new();
 
-	private static bool IsMagicStorageState(UIState state) => state.GetType().FullName is MagicStorageStateName or MagicCraftingStateName;
+	private static bool IsMagicStorageState(UIState state) => state != null && (magicBaseStorageUiType != null
+		? magicBaseStorageUiType.IsInstanceOfType(state)
+		: state.GetType().FullName is MagicStorageStateName or MagicCraftingStateName);
+
+	private static bool IsMagicCraftingState(UIState state) => state != null && (magicCraftingStateBaseType != null
+		? magicCraftingStateBaseType.IsInstanceOfType(state)
+		: state.GetType().FullName == MagicCraftingStateName);
+
+	private static void UpdateMagicBaseState(Action<UIElement, GameTime> orig, UIElement self, GameTime gameTime)
+	{
+		// MagicUI.UpdateUI reads StorageGUI.curMouse = Mouse.GetState() before uiInterface.Update
+		// enters our UIState PointerScope, while the outer ModUI scope parks ScopedUiMouse offscreen.
+		// Sync curMouse/oldMouse from the active touch PointerScope so Craft, +1/+10/+100/Max/Reset,
+		// Decraft, and sort/filter toggles see real press/hold/release edges on touch.
+		if (storageGuiCurMouseField != null && storageGuiOldMouseField != null
+			&& MobileJoystickConfig.Instance?.EnableMobileControls == true
+			&& !MobileTouchInput.UsingKeyboardMouse && !PlayerInput.UsingGamepad
+			&& MobileModPopupTouch.Current.HasValue) {
+			MouseState cur = PlayerInput.MouseInfo;
+			MouseState old = PlayerInput.MouseInfoOld;
+			int curX = (int)MathF.Round(Main.mouseX * Main.UIScale);
+			int curY = (int)MathF.Round(Main.mouseY * Main.UIScale);
+			Vector2 oldMapped = MobileSpriteLayerLayout.NativeScreenPoint(self, new Vector2(old.X, old.Y));
+			storageGuiCurMouseField.SetValue(null, new MouseState(curX, curY, cur.ScrollWheelValue,
+				cur.LeftButton, cur.MiddleButton, cur.RightButton, cur.XButton1, cur.XButton2));
+			storageGuiOldMouseField.SetValue(null, new MouseState((int)MathF.Round(oldMapped.X), (int)MathF.Round(oldMapped.Y), old.ScrollWheelValue,
+				old.LeftButton, old.MiddleButton, old.RightButton, old.XButton1, old.XButton2));
+		}
+		orig(self, gameTime);
+	}
 
 	private static void ObserveMagicSearch(UIState state)
 	{
@@ -515,6 +554,20 @@ public sealed partial class MobileExternalUiSystem
 	private static void LoadMagicStorageDragRendering()
 	{
 		if (!ModLoader.TryGetMod("MagicStorage", out var mod)) return;
+		magicBaseStorageUiType = mod.Code.GetType(MagicBaseStorageStateName);
+		magicCraftingStateBaseType = mod.Code.GetType(MagicCraftingStateName);
+		Type storageGuiType = mod.Code.GetType("MagicStorage.StorageGUI");
+		storageGuiCurMouseField = storageGuiType?.GetField("curMouse", Flags);
+		storageGuiOldMouseField = storageGuiType?.GetField("oldMouse", Flags);
+		if (magicBaseStorageUiType?.GetMethod("Update", Flags, null, new[] { typeof(GameTime) }, null) is { IsStatic: false } baseUpdate
+			&& storageGuiCurMouseField?.FieldType == typeof(MouseState)
+			&& storageGuiOldMouseField?.FieldType == typeof(MouseState)) {
+			try {
+				magicBaseUpdateHook = new Hook(baseUpdate, (Action<Action<UIElement, GameTime>, UIElement, GameTime>)UpdateMagicBaseState);
+			} catch (Exception error) {
+				MobileControlsSession.Logger.Warn("Could not enable Magic Storage touch button sync.", error);
+			}
+		}
 		if (BuiltinPatchSettings.Flag("touch-magicstorage", "searchKeyboard")) InterfaceDrawn += ObserveMagicSearch;
 		InterfacesCleared += ClearMagicSearch;
 		HandlesPanelScroll.Add(IsMagicStorageState);
@@ -540,8 +593,14 @@ public sealed partial class MobileExternalUiSystem
 		InterfacesCleared -= ClearMagicSearch;
 		HandlesPanelScroll.Remove(IsMagicStorageState);
 		ClearMagicSearch();
+		magicBaseUpdateHook?.Dispose();
+		magicBaseUpdateHook = null;
 		magicSlotRenderHook?.Dispose();
 		magicSlotRenderHook = null;
+		magicBaseStorageUiType = null;
+		magicCraftingStateBaseType = null;
+		storageGuiCurMouseField = null;
+		storageGuiOldMouseField = null;
 		cachedBaseStorageUiType = null;
 		cachedStoragePageType = null;
 		cachedCraftingStateType = null;
@@ -591,7 +650,7 @@ public partial class MobileInventorySystem
 
 	private void SelectTappedMagicSlot(Vector2 pos)
 	{
-		if (!MobileExternalUiSystem.TryGetMagicStorageDragSlot(pos, out var slot, out var current, out _)
+		if (!MobileExternalUiSystem.TryGetMagicStorageDragSlot(pos, out _, out var slot, out var current, out _)
 			|| !ReferenceEquals(slot, magicDragSlot) || current.type != magicDragPreview.type || current.prefix != magicDragPreview.prefix) return;
 		selectedMagicSlot = slot;
 		selectedMagicType = current.type;
@@ -600,6 +659,7 @@ public partial class MobileInventorySystem
 	}
 
 	private int magicDragFinger = -1;
+	private UIState magicDragState;
 	private UIElement magicDragSlot;
 	private Item magicDragPreview, magicDragStored, magicDragRemainder;
 
@@ -617,6 +677,7 @@ public partial class MobileInventorySystem
 	private void ResetMagicDrag()
 	{
 		magicDragFinger = -1;
+		magicDragState = null;
 		magicDragSlot = null;
 		magicDragStored = magicDragPreview = magicDragRemainder = null;
 		magicDragging = magicDragPendingDrop = false;
@@ -626,6 +687,7 @@ public partial class MobileInventorySystem
 	private bool magicDragging, magicDragPendingDrop;
 
 	private int magicScrollFinger = -1;
+	private UIState magicScrollState;
 	private UIElement magicScrollBar;
 	private float magicScrollScale = 1f;
 	private float magicScrollDragOffset;
@@ -649,6 +711,7 @@ public partial class MobileInventorySystem
 		if (!Active) ClearSelectedMagicItem();
 		ResetMagicDrag();
 		magicScrollFinger = -1;
+		magicScrollState = null;
 		magicScrollBar = null;
 	}
 
@@ -669,6 +732,7 @@ public partial class MobileInventorySystem
 				found = true;
 				if (touch.State is TouchLocationState.Released or TouchLocationState.Invalid || magicScrollBar?.Parent == null) {
 					magicScrollFinger = -1;
+					magicScrollState = null;
 					magicScrollBar = null;
 				} else {
 					ApplyMagicScrollbarDrag(MobileJoystickInput.ScaleTouchPosition(touch.Position));
@@ -677,19 +741,21 @@ public partial class MobileInventorySystem
 			}
 			if (!found) {
 				magicScrollFinger = -1;
+				magicScrollState = null;
 				magicScrollBar = null;
 			}
 		} else if (magicDragFinger < 0 && touchId < 0) {
 			foreach (var touch in touches) {
 				if (touch.State != TouchLocationState.Pressed || MobileJoystickInput.ButtonOwnsContact(touch.Id)) continue;
 				Vector2 pos = MobileJoystickInput.ScaleTouchPosition(touch.Position);
-				if (!MobileExternalUiSystem.TryFindMagicStorageScrollbar(pos, out UIElement bar, out float scale)) continue;
+				if (!MobileExternalUiSystem.TryFindMagicStorageScrollbar(pos, out UIState scrollState, out UIElement bar, out float scale)) continue;
 				if (!MobileExternalUiSystem.TryReadMagicScrollbarMetrics(bar, out _, out float viewSize, out float maxViewSize, out bool vertical, out Rectangle handleRect)) continue;
 				magicScrollFinger = touch.Id;
+				magicScrollState = scrollState;
 				magicScrollBar = bar;
 				magicScrollScale = scale;
 				magicScrollVertical = vertical;
-				Vector2 uiPos = pos / scale;
+				Vector2 uiPos = MobileSpriteLayerLayout.NativeScreenPoint(scrollState, pos) / scale;
 				CalculatedStyle inner = bar.GetInnerDimensions();
 				if (handleRect.Contains(new Point((int)uiPos.X, (int)uiPos.Y))) {
 					magicScrollDragOffset = vertical ? uiPos.Y - handleRect.Y : uiPos.X - handleRect.X;
@@ -752,8 +818,9 @@ public partial class MobileInventorySystem
 			foreach (var touch in touches) {
 				if (touch.State != TouchLocationState.Pressed || MobileJoystickInput.ButtonOwnsContact(touch.Id)) continue;
 				Vector2 pos = MobileJoystickInput.ScaleTouchPosition(touch.Position);
-				if (!MobileExternalUiSystem.TryGetMagicStorageDragSlot(pos, out UIElement slot, out Item stored, out float scale)) continue;
+				if (!MobileExternalUiSystem.TryGetMagicStorageDragSlot(pos, out UIState dragState, out UIElement slot, out Item stored, out float scale)) continue;
 				magicDragFinger = touch.Id;
+				magicDragState = dragState;
 				magicDragSlot = slot;
 				magicDragStored = stored;
 				magicDragPreview = stored.Clone();
@@ -777,7 +844,7 @@ public partial class MobileInventorySystem
 		CalculatedStyle inner = magicScrollBar.GetInnerDimensions();
 		float size = vertical ? inner.Height : inner.Width;
 		if (size <= 1f) return;
-		Vector2 uiPos = screenPos / magicScrollScale;
+		Vector2 uiPos = MobileSpriteLayerLayout.NativeScreenPoint(magicScrollState, screenPos) / magicScrollScale;
 		float coord = (vertical ? uiPos.Y - inner.Y : uiPos.X - inner.X) - magicScrollDragOffset;
 		float target = MathHelper.Clamp(coord / size * maxViewSize, 0f, maxViewSize - viewSize);
 		MobileExternalUiSystem.SetMagicScrollbarPosition(magicScrollBar, target);
@@ -787,6 +854,7 @@ public partial class MobileInventorySystem
 	private void CommitPendingMagicStorageDragOut(bool fresh)
 	{
 		if (!fresh || !magicDragPendingDrop) return;
+		UIState dragState = magicDragState;
 		UIElement slot = magicDragSlot;
 		Vector2 startPos = magicDragStart;
 		Vector2 dropPos = magicDragReleasePos;
@@ -813,7 +881,8 @@ public partial class MobileInventorySystem
 		try {
 			Main.cursorOverride = 0;
 			// Withdraw through Magic Storage's own LeftClick handler for stacking, sound, refresh and net sync.
-			slot.LeftClick(new UIMouseEvent(slot, startPos / scale));
+			Vector2 slotPoint = MobileSpriteLayerLayout.NativeScreenPoint(dragState, startPos) / scale;
+			slot.LeftClick(new UIMouseEvent(slot, slotPoint));
 			if (Main.mouseItem.IsAir) return;
 
 			if (targetSlot is { } target) {
@@ -831,7 +900,7 @@ public partial class MobileInventorySystem
 			if (!Main.mouseItem.IsAir)
 				Main.mouseItem = Main.LocalPlayer.GetItem(Main.myPlayer, Main.mouseItem, GetItemSettings.InventoryUIToInventorySettingsShowAsNew);
 			if (!Main.mouseItem.IsAir)
-				slot.LeftClick(new UIMouseEvent(slot, startPos / scale));
+				slot.LeftClick(new UIMouseEvent(slot, slotPoint));
 
 			Recipe.FindRecipes();
 			Main.LocalPlayer.mouseInterface = true;
@@ -847,7 +916,7 @@ public partial class MobileInventorySystem
 		if (source.Locked || source.Item.IsAir || !Main.mouseItem.IsAir
 			|| Main.LocalPlayer.itemAnimation != 0 || Main.LocalPlayer.itemTime != 0)
 			return false;
-		if (!MobileExternalUiSystem.TryGetMagicStorageDropTarget(dropPosition, out UIElement slot, out _, out float scale))
+		if (!MobileExternalUiSystem.TryGetMagicStorageDropTarget(dropPosition, out UIState dropState, out UIElement slot, out _, out float scale))
 			return false;
 
 		int previousOverride = Main.cursorOverride;
@@ -861,7 +930,7 @@ public partial class MobileInventorySystem
 			if (Main.mouseItem.IsAir) return true;
 			try {
 				// Magic Storage handles stacking, capacity checks, sound, refresh and multiplayer sync.
-				slot.LeftClick(new UIMouseEvent(slot, dropPosition / scale));
+				slot.LeftClick(new UIMouseEvent(slot, MobileSpriteLayerLayout.NativeScreenPoint(dropState, dropPosition) / scale));
 			} finally {
 				if (!Main.mouseItem.IsAir) {
 					if (source.Item.IsAir || (source.Item.type == Main.mouseItem.type && source.Item.prefix == Main.mouseItem.prefix))
