@@ -357,6 +357,8 @@ public static class HotLoopPoolingPatch
         Rectangle source = new Rectangle(0, 0, 2, 40);
         Vector2 zero = Vector2.Zero;
         WaterStylesLoader? waterStylesLoader = null;
+        int lastWaterStyle = -1;
+        Texture2D? lastModRainTexture = null;
 
         for (int i = 0; i < count; i++)
         {
@@ -373,8 +375,13 @@ public static class HotLoopPoolingPatch
                 Texture2D? drawTexture = rainTexture;
                 if (rain.waterStyle >= 15)
                 {
-                    waterStylesLoader ??= LoaderManager.Get<WaterStylesLoader>();
-                    drawTexture = waterStylesLoader?.Get(rain.waterStyle)?.GetRainTexture()?.Value;
+                    if (rain.waterStyle != lastWaterStyle)
+                    {
+                        waterStylesLoader ??= LoaderManager.Get<WaterStylesLoader>();
+                        lastWaterStyle = rain.waterStyle;
+                        lastModRainTexture = waterStylesLoader?.Get(rain.waterStyle)?.GetRainTexture()?.Value;
+                    }
+                    drawTexture = lastModRainTexture;
                 }
 
                 if (drawTexture is not null)
@@ -677,7 +684,39 @@ public static class HotLoopPoolingPatch
         int forwardEndOffset = height - 1 - pad;
         int reverseStartOffset = height - 1;
 
-        for (int x = start; x < end; x++)
+        int x = start;
+        for (; x <= end - 4; x += 4)
+        {
+            int col0 = x * height;
+            BlurFourColumnsSimd(
+                work.Colors,
+                work.Mask,
+                col0,
+                height,
+                0,
+                forwardEndOffset,
+                1,
+                work.AirDecayScalar,
+                work.SolidDecayScalar,
+                work.WaterDecayScalar,
+                work.HoneyDecayScalar,
+                work.Random);
+            BlurFourColumnsSimd(
+                work.Colors,
+                work.Mask,
+                col0,
+                height,
+                reverseStartOffset,
+                pad,
+                -1,
+                work.AirDecayScalar,
+                work.SolidDecayScalar,
+                work.WaterDecayScalar,
+                work.HoneyDecayScalar,
+                work.Random);
+        }
+
+        for (; x < end; x++)
         {
             int colBase = x * height;
             BlurLineSimd(
@@ -702,6 +741,99 @@ public static class HotLoopPoolingPatch
                 work.WaterDecay,
                 work.HoneyDecay,
                 work.Random);
+        }
+    }
+
+    private static void BlurFourColumnsSimd(
+        Vector3[] colors,
+        LightMaskMode[] mask,
+        int baseCol0,
+        int height,
+        int startY,
+        int endY,
+        int stepY,
+        float airScalar,
+        float solidScalar,
+        Vector3 waterScalar,
+        Vector3 honeyScalar,
+        FastRandom random)
+    {
+        Vector128<float> lightR = Vector128<float>.Zero;
+        Vector128<float> lightG = Vector128<float>.Zero;
+        Vector128<float> lightB = Vector128<float>.Zero;
+        Vector128<float> airVec = Vector128.Create(airScalar);
+        Vector128<float> solidVec = Vector128.Create(solidScalar);
+
+        ref Vector3 colorsRef = ref MemoryMarshal.GetArrayDataReference(colors);
+        ref LightMaskMode maskRef = ref MemoryMarshal.GetArrayDataReference(mask);
+        int c0Base = baseCol0;
+        int c1Base = baseCol0 + height;
+        int c2Base = c1Base + height;
+        int c3Base = c2Base + height;
+        int stopY = endY + stepY;
+
+        for (int y = startY; y != stopY; y += stepY)
+        {
+            int i0 = c0Base + y;
+            int i1 = c1Base + y;
+            int i2 = c2Base + y;
+            int i3 = c3Base + y;
+
+            ref Vector3 v0 = ref Unsafe.Add(ref colorsRef, i0);
+            ref Vector3 v1 = ref Unsafe.Add(ref colorsRef, i1);
+            ref Vector3 v2 = ref Unsafe.Add(ref colorsRef, i2);
+            ref Vector3 v3 = ref Unsafe.Add(ref colorsRef, i3);
+
+            Vector128<float> tileR = Vector128.Create(v0.X, v1.X, v2.X, v3.X);
+            Vector128<float> tileG = Vector128.Create(v0.Y, v1.Y, v2.Y, v3.Y);
+            Vector128<float> tileB = Vector128.Create(v0.Z, v1.Z, v2.Z, v3.Z);
+
+            lightR = Vector128.Max(lightR, tileR);
+            Vector128<float> keepR = Vector128.GreaterThanOrEqual(lightR, MinLightVec);
+            Vector128<float> outR = Vector128.ConditionalSelect(keepR, lightR, tileR);
+            lightR = Vector128.BitwiseAnd(lightR, keepR);
+
+            lightG = Vector128.Max(lightG, tileG);
+            Vector128<float> keepG = Vector128.GreaterThanOrEqual(lightG, MinLightVec);
+            Vector128<float> outG = Vector128.ConditionalSelect(keepG, lightG, tileG);
+            lightG = Vector128.BitwiseAnd(lightG, keepG);
+
+            lightB = Vector128.Max(lightB, tileB);
+            Vector128<float> keepB = Vector128.GreaterThanOrEqual(lightB, MinLightVec);
+            Vector128<float> outB = Vector128.ConditionalSelect(keepB, lightB, tileB);
+            lightB = Vector128.BitwiseAnd(lightB, keepB);
+
+            v0.X = outR.GetElement(0); v0.Y = outG.GetElement(0); v0.Z = outB.GetElement(0);
+            v1.X = outR.GetElement(1); v1.Y = outG.GetElement(1); v1.Z = outB.GetElement(1);
+            v2.X = outR.GetElement(2); v2.Y = outG.GetElement(2); v2.Z = outB.GetElement(2);
+            v3.X = outR.GetElement(3); v3.Y = outG.GetElement(3); v3.Z = outB.GetElement(3);
+
+            LightMaskMode m0 = Unsafe.Add(ref maskRef, i0);
+            LightMaskMode m1 = Unsafe.Add(ref maskRef, i1);
+            LightMaskMode m2 = Unsafe.Add(ref maskRef, i2);
+            LightMaskMode m3 = Unsafe.Add(ref maskRef, i3);
+            if (((int)m0 | (int)m1 | (int)m2 | (int)m3) == 0)
+            {
+                lightR = Vector128.Multiply(lightR, airVec);
+                lightG = Vector128.Multiply(lightG, airVec);
+                lightB = Vector128.Multiply(lightB, airVec);
+            }
+            else if (m0 == LightMaskMode.Solid && m1 == LightMaskMode.Solid && m2 == LightMaskMode.Solid && m3 == LightMaskMode.Solid)
+            {
+                lightR = Vector128.Multiply(lightR, solidVec);
+                lightG = Vector128.Multiply(lightG, solidVec);
+                lightB = Vector128.Multiply(lightB, solidVec);
+            }
+            else
+            {
+                ResolveRowMaskDecay(m0, i0, airScalar, solidScalar, waterScalar, honeyScalar, random, out float dR0, out float dG0, out float dB0);
+                ResolveRowMaskDecay(m1, i1, airScalar, solidScalar, waterScalar, honeyScalar, random, out float dR1, out float dG1, out float dB1);
+                ResolveRowMaskDecay(m2, i2, airScalar, solidScalar, waterScalar, honeyScalar, random, out float dR2, out float dG2, out float dB2);
+                ResolveRowMaskDecay(m3, i3, airScalar, solidScalar, waterScalar, honeyScalar, random, out float dR3, out float dG3, out float dB3);
+                lightR = Vector128.Multiply(lightR, Vector128.Create(dR0, dR1, dR2, dR3));
+                lightG = Vector128.Multiply(lightG, Vector128.Create(dG0, dG1, dG2, dG3));
+                lightB = Vector128.Multiply(lightB, Vector128.Create(dB0, dB1, dB2, dB3));
+            }
         }
     }
 

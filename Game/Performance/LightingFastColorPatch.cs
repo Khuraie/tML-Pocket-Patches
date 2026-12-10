@@ -335,16 +335,10 @@ internal static class LightingFastColorPatch
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint PackColor(float r, float g, float b)
     {
-        int ir = (int)r;
-        int ig = (int)g;
-        int ib = (int)b;
-        if (ir > 255) ir = 255;
-        else if (ir < 0) ir = 0;
-        if (ig > 255) ig = 255;
-        else if (ig < 0) ig = 0;
-        if (ib > 255) ib = 255;
-        else if (ib < 0) ib = 0;
-        return (uint)(ir | (ig << 8) | (ib << 16)) | 0xFF000000u;
+        uint ir = (uint)(int)Math.Clamp(r, 0f, 255f);
+        uint ig = (uint)(int)Math.Clamp(g, 0f, 255f);
+        uint ib = (uint)(int)Math.Clamp(b, 0f, 255f);
+        return ir | (ig << 8) | (ib << 16) | 0xFF000000u;
     }
 
     private static Color OnGetColor(GetColorOrig orig, int x, int y)
@@ -561,23 +555,25 @@ internal static class LightingFastColorPatch
         ref Vector3 cBR = ref Unsafe.Add(ref cRight, 1);
 
         float factor = Lighting.GlobalBrightness * scale * 63.75f;
+        float lmX = cLeft.X + cMid.X, lmY = cLeft.Y + cMid.Y, lmZ = cLeft.Z + cMid.Z;
+        float rmX = cRight.X + cMid.X, rmY = cRight.Y + cMid.Y, rmZ = cRight.Z + cMid.Z;
         vertices = default;
         vertices.TopLeftColor.PackedValue = PackColor(
-            (cUp.X + cTL.X + cLeft.X + cMid.X) * factor,
-            (cUp.Y + cTL.Y + cLeft.Y + cMid.Y) * factor,
-            (cUp.Z + cTL.Z + cLeft.Z + cMid.Z) * factor);
+            (cUp.X + cTL.X + lmX) * factor,
+            (cUp.Y + cTL.Y + lmY) * factor,
+            (cUp.Z + cTL.Z + lmZ) * factor);
         vertices.TopRightColor.PackedValue = PackColor(
-            (cUp.X + cTR.X + cRight.X + cMid.X) * factor,
-            (cUp.Y + cTR.Y + cRight.Y + cMid.Y) * factor,
-            (cUp.Z + cTR.Z + cRight.Z + cMid.Z) * factor);
+            (cUp.X + cTR.X + rmX) * factor,
+            (cUp.Y + cTR.Y + rmY) * factor,
+            (cUp.Z + cTR.Z + rmZ) * factor);
         vertices.BottomLeftColor.PackedValue = PackColor(
-            (cDown.X + cBL.X + cLeft.X + cMid.X) * factor,
-            (cDown.Y + cBL.Y + cLeft.Y + cMid.Y) * factor,
-            (cDown.Z + cBL.Z + cLeft.Z + cMid.Z) * factor);
+            (cDown.X + cBL.X + lmX) * factor,
+            (cDown.Y + cBL.Y + lmY) * factor,
+            (cDown.Z + cBL.Z + lmZ) * factor);
         vertices.BottomRightColor.PackedValue = PackColor(
-            (cDown.X + cBR.X + cRight.X + cMid.X) * factor,
-            (cDown.Y + cBR.Y + cRight.Y + cMid.Y) * factor,
-            (cDown.Z + cBR.Z + cRight.Z + cMid.Z) * factor);
+            (cDown.X + cBR.X + rmX) * factor,
+            (cDown.Y + cBR.Y + rmY) * factor,
+            (cDown.Z + cBR.Z + rmZ) * factor);
     }
 
     private static void OnGetColor9SliceColor(GetColor9SliceColorOrig orig, int centerX, int centerY, ref Color[] slices)

@@ -206,8 +206,6 @@ public static class ParallelAndLockPatch
 
         internal int CachedEntryCount => Volatile.Read(ref _cachedCount);
 
-        internal long CacheHits;
-
         internal void ClearCache()
         {
             _loadedCache.Clear();
@@ -226,7 +224,6 @@ public static class ParallelAndLockPatch
                     directTyped.State == AssetState.Loaded &&
                     !directTyped.IsDisposed)
                 {
-                    CacheHits++;
                     return directTyped;
                 }
 
@@ -238,7 +235,10 @@ public static class ParallelAndLockPatch
                     typed.State == AssetState.Loaded &&
                     !typed.IsDisposed)
                 {
-                    CacheHits++;
+                    if (Volatile.Read(ref _cachedCount) < MaxCachedAssetsPerRepo && _loadedCache.TryAdd(assetName, typed))
+                    {
+                        Interlocked.Increment(ref _cachedCount);
+                    }
                     return typed;
                 }
 
@@ -258,6 +258,12 @@ public static class ParallelAndLockPatch
                     else
                     {
                         _loadedCache[cleanName] = asset;
+                    }
+                    if (!ReferenceEquals(cleanName, assetName) &&
+                        Volatile.Read(ref _cachedCount) < MaxCachedAssetsPerRepo &&
+                        _loadedCache.TryAdd(assetName, asset))
+                    {
+                        Interlocked.Increment(ref _cachedCount);
                     }
                 }
 

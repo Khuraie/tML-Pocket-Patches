@@ -299,6 +299,11 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
+        foreach (IDisposable hook in RenderHotPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
         foreach (IDisposable hook in AsyncAudioDecodePatch.Install(config))
         {
             RegisterModHook(hook);

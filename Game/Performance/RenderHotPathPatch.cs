@@ -1,0 +1,1292 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+using Mono.Cecil;
+using MonoMod.Cil;
+using MonoMod.RuntimeDetour;
+using ReLogic.Graphics;
+using Terraria;
+using Terraria.GameContent;
+using Terraria.GameContent.Drawing;
+using Terraria.Graphics;
+using Terraria.Graphics.Shaders;
+using Terraria.ModLoader;
+using Terraria.UI.Chat;
+using CecilOpCodes = Mono.Cecil.Cil.OpCodes;
+using EmitOpCodes = System.Reflection.Emit.OpCodes;
+
+namespace MobileLauncher.Patches.Performance;
+
+/// <summary>
+/// Universal zero-side-effect managed hot-path optimizations (Wave 1):
+/// <list type="bullet">
+/// <item>Lock-free <c>fixed</c> GPU buffer uploads (<c>SetDataPointerEXT</c>) replacing <c>GCHandle.Alloc</c>.</item>
+/// <item><c>ChatManager</c> dead <c>Regex.Split</c>/<c>Split</c> removal and plain-text shadow fast path.</item>
+/// <item><c>DynamicSpriteFont</c> 128-entry ASCII lookup cache and unrotated/unflipped fast path.</item>
+/// <item><c>SpriteBatch</c> zero-rotation trig fast path and <c>TileBatch</c> unrotated/zero-origin vertex writer.</item>
+/// <item>O(1) <c>EffectParameterCollection[string]</c> dictionary, cached <c>ShaderData</c> passes, and zero-alloc <c>ScreenShaderData</c> parameter names.</item>
+/// <item>Unpainted fast path in <c>WallDrawing.GetTileDrawTexture</c> and <c>TileDrawing.GetTileDrawTexture</c>.</item>
+/// </list>
+/// Every hook/IL edit is guarded by <see cref="IlConflictGuard"/> so mod hooks always take precedence safely.
+/// </summary>
+internal static class RenderHotPathPatch
+{
+    private const BindingFlags AnyFlags =
+        BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+    private static readonly char[] PlainTextStopChars = { '[', ':', '\r', '\n' };
+    private static readonly string[] ScreenShaderImageSizeNames = { "uImageSize1", "uImageSize2", "uImageSize3" };
+
+    // ---- W1.1: Lock-free GPU buffer upload delegates ----
+    private delegate void DynVbSetData4Orig<T>(DynamicVertexBuffer self, T[] data, int startIndex, int elementCount, SetDataOptions options) where T : struct;
+    private delegate void DynVbSetData4Hook<T>(DynVbSetData4Orig<T> orig, DynamicVertexBuffer self, T[] data, int startIndex, int elementCount, SetDataOptions options) where T : struct;
+    private delegate void VbSetData6Orig<T>(VertexBuffer self, int offsetInBytes, T[] data, int startIndex, int elementCount, int vertexStride, SetDataOptions options) where T : struct;
+    private delegate void VbSetData6Hook<T>(VbSetData6Orig<T> orig, VertexBuffer self, int offsetInBytes, T[] data, int startIndex, int elementCount, int vertexStride, SetDataOptions options) where T : struct;
+    private delegate void DynIbSetData4Orig<T>(DynamicIndexBuffer self, T[] data, int startIndex, int elementCount, SetDataOptions options) where T : struct;
+    private delegate void DynIbSetData4Hook<T>(DynIbSetData4Orig<T> orig, DynamicIndexBuffer self, T[] data, int startIndex, int elementCount, SetDataOptions options) where T : struct;
+    private delegate void IbSetData3Orig<T>(IndexBuffer self, T[] data, int startIndex, int elementCount) where T : struct;
+    private delegate void IbSetData3Hook<T>(IbSetData3Orig<T> orig, IndexBuffer self, T[] data, int startIndex, int elementCount) where T : struct;
+
+    // ---- W1.2: ChatManager delegates ----
+    private delegate List<TextSnippet> ParseMessageOrig(string text, Color baseColor);
+    private delegate List<TextSnippet> ParseMessageHook(ParseMessageOrig orig, string text, Color baseColor);
+    private delegate Vector2 DrawColorCodedStringShadowStrOrig(
+        SpriteBatch spriteBatch, DynamicSpriteFont font, string text, Vector2 position, Color baseColor,
+        float rotation, Vector2 origin, Vector2 baseScale, float maxWidth, float spread);
+    private delegate Vector2 DrawColorCodedStringShadowStrHook(
+        DrawColorCodedStringShadowStrOrig orig, SpriteBatch spriteBatch, DynamicSpriteFont font, string text,
+        Vector2 position, Color baseColor, float rotation, Vector2 origin, Vector2 baseScale, float maxWidth, float spread);
+    private delegate Vector2 DrawColorCodedStringShadowStr2Orig(
+        SpriteBatch spriteBatch, DynamicSpriteFont font, string text, Vector2 position, Color baseColor, Color shadowColor,
+        float rotation, Vector2 origin, Vector2 baseScale, float maxWidth, float spread);
+    private delegate Vector2 DrawColorCodedStringShadowStr2Hook(
+        DrawColorCodedStringShadowStr2Orig orig, SpriteBatch spriteBatch, DynamicSpriteFont font, string text,
+        Vector2 position, Color baseColor, Color shadowColor, float rotation, Vector2 origin, Vector2 baseScale, float maxWidth, float spread);
+    private delegate Vector2 DrawColorCodedStringSnippetsOrig(
+        SpriteBatch spriteBatch, DynamicSpriteFont font, TextSnippet[] snippets, Vector2 position, Color baseColor,
+        float rotation, Vector2 origin, Vector2 baseScale, out int hoveredSnippet, float maxWidth, bool ignoreColors);
+    private delegate Vector2 DrawColorCodedStringSnippetsHook(
+        DrawColorCodedStringSnippetsOrig orig, SpriteBatch spriteBatch, DynamicSpriteFont font, TextSnippet[] snippets,
+        Vector2 position, Color baseColor, float rotation, Vector2 origin, Vector2 baseScale, out int hoveredSnippet, float maxWidth, bool ignoreColors);
+
+    // ---- W1.3: DynamicSpriteFont delegates ----
+    private delegate Vector2 MeasureStringOrig(DynamicSpriteFont self, string text);
+    private delegate Vector2 MeasureStringHook(MeasureStringOrig orig, DynamicSpriteFont self, string text);
+    private delegate void FontInternalDrawOrig(
+        DynamicSpriteFont self, string text, SpriteBatch spriteBatch, Vector2 startPosition, Color color,
+        float rotation, Vector2 origin, ref Vector2 scale, SpriteEffects spriteEffects, float depth);
+    private delegate void FontInternalDrawHook(
+        FontInternalDrawOrig orig, DynamicSpriteFont self, string text, SpriteBatch spriteBatch, Vector2 startPosition, Color color,
+        float rotation, Vector2 origin, ref Vector2 scale, SpriteEffects spriteEffects, float depth);
+
+    // ---- W1.4: TileBatch delegates ----
+    private delegate void TileBatchInternalDrawOrig(
+        TileBatch self, Texture2D texture, Vector4 destinationRectangle, Rectangle? sourceRectangle,
+        VertexColors colors, float rotation, Vector2 origin, SpriteEffects effect, float depth);
+    private delegate void TileBatchInternalDrawHook(
+        TileBatchInternalDrawOrig orig, TileBatch self, Texture2D texture, Vector4 destinationRectangle, Rectangle? sourceRectangle,
+        VertexColors colors, float rotation, Vector2 origin, SpriteEffects effect, float depth);
+
+    // ---- W1.5: EffectParameterCollection & ShaderData delegates ----
+    private delegate EffectParameter? ParamGetByNameOrig(EffectParameterCollection self, string name);
+    private delegate EffectParameter? ParamGetByNameHook(ParamGetByNameOrig orig, EffectParameterCollection self, string name);
+    private delegate void ShaderDataApplyOrig(ShaderData self);
+    private delegate void ShaderDataApplyHook(ShaderDataApplyOrig orig, ShaderData self);
+
+    // ---- W1.8: WallDrawing / TileDrawing GetTileDrawTexture delegates ----
+    private delegate Texture2D WallGetTexOrig(WallDrawing self, Tile tile, int tileX, int tileY);
+    private delegate Texture2D WallGetTexHook(WallGetTexOrig orig, WallDrawing self, Tile tile, int tileX, int tileY);
+    private delegate Texture2D TileGetTexOrig(TileDrawing self, Tile tile, int tileX, int tileY);
+    private delegate Texture2D TileGetTexHook(TileGetTexOrig orig, TileDrawing self, Tile tile, int tileX, int tileY);
+
+    private sealed class AsciiFontCache
+    {
+        public readonly DynamicSpriteFont.SpriteCharacterData[] Glyphs = new DynamicSpriteFont.SpriteCharacterData[128];
+        public readonly bool[] HasGlyph = new bool[128];
+        public int Count = -1;
+    }
+
+    private sealed class ShaderPassCache
+    {
+        public Effect? Shader;
+        public EffectTechnique? Technique;
+        public string? PassName;
+        public EffectPass? Pass;
+    }
+
+    private static readonly ConditionalWeakTable<DynamicSpriteFont, AsciiFontCache> FontCaches = new();
+    private static readonly ConditionalWeakTable<EffectParameterCollection, Dictionary<string, EffectParameter>> ParamMaps = new();
+    private static readonly ConditionalWeakTable<ShaderData, ShaderPassCache> PassCaches = new();
+
+    private static bool _parseMessageExternallyHooked;
+    private static Dictionary<int, int>? _plantStyleLimits;
+
+    // TileBatch compiled fast accessors (for private nested BatchDrawGroup)
+    private static Func<TileBatch, Texture2D, VertexPositionColorTexture[]?>? _tileBatchPrepareAndGetVertices;
+    private static Func<TileBatch, int>? _tileBatchReserveSpriteVertexOffset;
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "GetCharacterData")]
+    private static extern DynamicSpriteFont.SpriteCharacterData CallGetCharacterData(DynamicSpriteFont font, char character);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_passName")]
+    private static extern ref string? ShaderPassNameRef(ShaderData data);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_effectPass")]
+    private static extern ref EffectPass? ShaderEffectPassRef(ShaderData data);
+
+    internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        var created = new List<IDisposable>();
+        if (!config.HotLoopPooling && !config.TileBatching)
+        {
+            return created;
+        }
+
+        var hookOrder = new DetourConfig("app.com.tmlpocket.perf.renderhotpath", priority: 905);
+        int installedCount = 0;
+
+        installedCount += InstallBufferPinningFastPaths(created, hookOrder);
+        installedCount += InstallChatManagerFastPaths(created, hookOrder);
+        installedCount += InstallDynamicSpriteFontFastPaths(created, hookOrder);
+        installedCount += InstallSpriteAndTileBatchFastPaths(created, hookOrder);
+        installedCount += InstallShaderLookupFastPaths(created, hookOrder);
+        installedCount += InstallUnpaintedTextureFastPaths(created, hookOrder);
+
+        Console.WriteLine($"[MobilePerfRenderHotPath] Active ({installedCount} hooks).");
+        return created;
+    }
+
+    // =========================================================================
+    // W1.1: Lock-free GPU buffer uploads (eliminates GCHandle.Alloc lock churn)
+    // =========================================================================
+
+    private static int InstallBufferPinningFastPaths(List<IDisposable> created, DetourConfig order)
+    {
+        int count = 0;
+        try
+        {
+            MethodInfo? dynVbSet4 = FindGenericMethod(typeof(DynamicVertexBuffer), "SetData", 4);
+            if (dynVbSet4 is not null)
+            {
+                count += TryHookClosedGeneric(created, dynVbSet4, typeof(VertexPositionColorTexture),
+                    (DynVbSetData4Hook<VertexPositionColorTexture>)OnDynVbSetData4, order);
+                count += TryHookClosedGeneric(created, dynVbSet4, typeof(VertexPositionColor),
+                    (DynVbSetData4Hook<VertexPositionColor>)OnDynVbSetData4, order);
+            }
+
+            MethodInfo? vbSet6 = FindGenericMethod(typeof(VertexBuffer), "SetData", 6);
+            if (vbSet6 is not null)
+            {
+                count += TryHookClosedGeneric(created, vbSet6, typeof(VertexPositionColorTexture),
+                    (VbSetData6Hook<VertexPositionColorTexture>)OnVbSetData6, order);
+                count += TryHookClosedGeneric(created, vbSet6, typeof(VertexPositionColor),
+                    (VbSetData6Hook<VertexPositionColor>)OnVbSetData6, order);
+            }
+
+            MethodInfo? dynIbSet4 = FindGenericMethod(typeof(DynamicIndexBuffer), "SetData", 4);
+            if (dynIbSet4 is not null)
+            {
+                count += TryHookClosedGeneric(created, dynIbSet4, typeof(short),
+                    (DynIbSetData4Hook<short>)OnDynIbSetData4, order);
+                count += TryHookClosedGeneric(created, dynIbSet4, typeof(int),
+                    (DynIbSetData4Hook<int>)OnDynIbSetData4, order);
+            }
+
+            MethodInfo? ibSet3 = FindGenericMethod(typeof(IndexBuffer), "SetData", 3);
+            if (ibSet3 is not null)
+            {
+                count += TryHookClosedGeneric(created, ibSet3, typeof(short),
+                    (IbSetData3Hook<short>)OnIbSetData3, order);
+                count += TryHookClosedGeneric(created, ibSet3, typeof(int),
+                    (IbSetData3Hook<int>)OnIbSetData3, order);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfRenderHotPath] Buffer pinning fast path skipped: {ex.Message}");
+        }
+
+        return count;
+    }
+
+    private static MethodInfo? FindGenericMethod(Type type, string name, int paramCount)
+    {
+        foreach (MethodInfo m in type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+        {
+            if (m.IsGenericMethodDefinition && m.Name == name && m.GetParameters().Length == paramCount)
+            {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static int TryHookClosedGeneric(List<IDisposable> created, MethodInfo openGeneric, Type typeArg, Delegate hook, DetourConfig order)
+    {
+        try
+        {
+            MethodInfo closed = openGeneric.MakeGenericMethod(typeArg);
+            IlInspectionResult inspection = IlConflictGuard.Inspect(closed);
+            if (inspection.HasExternalDetours || inspection.HasExternalILHooks)
+            {
+                return 0;
+            }
+            created.Add(new Hook(closed, hook, order));
+            return 1;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static unsafe void OnDynVbSetData4<T>(
+        DynVbSetData4Orig<T> orig, DynamicVertexBuffer self, T[] data, int startIndex, int elementCount, SetDataOptions options)
+        where T : unmanaged
+    {
+        if (self is null || data is null || startIndex < 0 || elementCount <= 0 || startIndex + elementCount > data.Length)
+        {
+            orig(self!, data!, startIndex, elementCount, options);
+            return;
+        }
+
+        fixed (T* ptr = &MemoryMarshal.GetArrayDataReference(data))
+        {
+            self.SetDataPointerEXT(0, (nint)(ptr + startIndex), elementCount * sizeof(T), options);
+        }
+    }
+
+    private static unsafe void OnVbSetData6<T>(
+        VbSetData6Orig<T> orig, VertexBuffer self, int offsetInBytes, T[] data, int startIndex, int elementCount, int vertexStride, SetDataOptions options)
+        where T : unmanaged
+    {
+        if (self is null || data is null || vertexStride != sizeof(T) || startIndex < 0 || elementCount <= 0 || startIndex + elementCount > data.Length)
+        {
+            orig(self!, offsetInBytes, data!, startIndex, elementCount, vertexStride, options);
+            return;
+        }
+
+        fixed (T* ptr = &MemoryMarshal.GetArrayDataReference(data))
+        {
+            self.SetDataPointerEXT(offsetInBytes, (nint)(ptr + startIndex), elementCount * sizeof(T), options);
+        }
+    }
+
+    private static unsafe void OnDynIbSetData4<T>(
+        DynIbSetData4Orig<T> orig, DynamicIndexBuffer self, T[] data, int startIndex, int elementCount, SetDataOptions options)
+        where T : unmanaged
+    {
+        if (self is null || data is null || startIndex < 0 || elementCount <= 0 || startIndex + elementCount > data.Length)
+        {
+            orig(self!, data!, startIndex, elementCount, options);
+            return;
+        }
+
+        fixed (T* ptr = &MemoryMarshal.GetArrayDataReference(data))
+        {
+            self.SetDataPointerEXT(0, (nint)(ptr + startIndex), elementCount * sizeof(T), options);
+        }
+    }
+
+    private static unsafe void OnIbSetData3<T>(
+        IbSetData3Orig<T> orig, IndexBuffer self, T[] data, int startIndex, int elementCount)
+        where T : unmanaged
+    {
+        if (self is null || data is null || startIndex < 0 || elementCount <= 0 || startIndex + elementCount > data.Length)
+        {
+            orig(self!, data!, startIndex, elementCount);
+            return;
+        }
+
+        fixed (T* ptr = &MemoryMarshal.GetArrayDataReference(data))
+        {
+            self.SetDataPointerEXT(0, (nint)(ptr + startIndex), elementCount * sizeof(T), SetDataOptions.None);
+        }
+    }
+
+    // =========================================================================
+    // W1.2: ChatManager dead regex/split removal & plain-text fast path
+    // =========================================================================
+
+    private static int InstallChatManagerFastPaths(List<IDisposable> created, DetourConfig order)
+    {
+        int count = 0;
+        try
+        {
+            MethodInfo? parseMethod = typeof(ChatManager).GetMethod(
+                nameof(ChatManager.ParseMessage), AnyFlags, null, new[] { typeof(string), typeof(Color) }, null);
+            IlInspectionResult? parseInspection = parseMethod is not null ? IlConflictGuard.Inspect(parseMethod) : null;
+            _parseMessageExternallyHooked = parseInspection is not null &&
+                (parseInspection.HasExternalDetours || parseInspection.HasExternalILHooks);
+
+            if (parseMethod is not null && !_parseMessageExternallyHooked)
+            {
+                created.Add(new Hook(parseMethod, (ParseMessageHook)OnParseMessage, order));
+                count++;
+            }
+
+            MethodInfo? drawShadow1 = typeof(ChatManager).GetMethod(
+                nameof(ChatManager.DrawColorCodedStringWithShadow), AnyFlags, null,
+                new[]
+                {
+                    typeof(SpriteBatch), typeof(DynamicSpriteFont), typeof(string), typeof(Vector2),
+                    typeof(Color), typeof(float), typeof(Vector2), typeof(Vector2), typeof(float), typeof(float),
+                },
+                null);
+            if (drawShadow1 is not null && !HasExternalHooks(drawShadow1))
+            {
+                created.Add(new Hook(drawShadow1, (DrawColorCodedStringShadowStrHook)OnDrawColorCodedStringWithShadow1, order));
+                count++;
+            }
+
+            MethodInfo? drawShadow2 = typeof(ChatManager).GetMethod(
+                nameof(ChatManager.DrawColorCodedStringWithShadow), AnyFlags, null,
+                new[]
+                {
+                    typeof(SpriteBatch), typeof(DynamicSpriteFont), typeof(string), typeof(Vector2),
+                    typeof(Color), typeof(Color), typeof(float), typeof(Vector2), typeof(Vector2), typeof(float), typeof(float),
+                },
+                null);
+            if (drawShadow2 is not null && !HasExternalHooks(drawShadow2))
+            {
+                created.Add(new Hook(drawShadow2, (DrawColorCodedStringShadowStr2Hook)OnDrawColorCodedStringWithShadow2, order));
+                count++;
+            }
+
+            MethodInfo? drawSnippets = typeof(ChatManager).GetMethod(
+                nameof(ChatManager.DrawColorCodedString), AnyFlags, null,
+                new[]
+                {
+                    typeof(SpriteBatch), typeof(DynamicSpriteFont), typeof(TextSnippet[]), typeof(Vector2),
+                    typeof(Color), typeof(float), typeof(Vector2), typeof(Vector2), typeof(int).MakeByRefType(),
+                    typeof(float), typeof(bool),
+                },
+                null);
+            if (drawSnippets is not null && !HasExternalHooks(drawSnippets))
+            {
+                created.Add(new Hook(drawSnippets, (DrawColorCodedStringSnippetsHook)OnDrawColorCodedStringSnippets, order));
+                count++;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfRenderHotPath] ChatManager fast path skipped: {ex.Message}");
+        }
+
+        return count;
+    }
+
+    private static List<TextSnippet> OnParseMessage(ParseMessageOrig orig, string text, Color baseColor)
+    {
+        if (text is null)
+        {
+            return orig(text!, baseColor);
+        }
+
+        if (text.IndexOf('[') < 0)
+        {
+            string clean = text.IndexOf('\r') >= 0 ? text.Replace("\r", string.Empty) : text;
+            var list = new List<TextSnippet>(clean.Length > 0 ? 1 : 0);
+            if (clean.Length > 0)
+            {
+                list.Add(new TextSnippet(clean, baseColor));
+            }
+            return list;
+        }
+
+        return orig(text, baseColor);
+    }
+
+    private static Vector2 OnDrawColorCodedStringWithShadow1(
+        DrawColorCodedStringShadowStrOrig orig, SpriteBatch spriteBatch, DynamicSpriteFont font, string text,
+        Vector2 position, Color baseColor, float rotation, Vector2 origin, Vector2 baseScale, float maxWidth, float spread)
+    {
+        if (!_parseMessageExternallyHooked && maxWidth <= 0f && text is not null && font is not null &&
+            text.IndexOfAny(PlainTextStopChars) < 0)
+        {
+            return DrawPlainShadowedString(spriteBatch, font, text, position, baseColor, new Color(0, 0, 0, baseColor.A), rotation, origin, baseScale, spread);
+        }
+
+        return orig(spriteBatch, font, text!, position, baseColor, rotation, origin, baseScale, maxWidth, spread);
+    }
+
+    private static Vector2 OnDrawColorCodedStringWithShadow2(
+        DrawColorCodedStringShadowStr2Orig orig, SpriteBatch spriteBatch, DynamicSpriteFont font, string text,
+        Vector2 position, Color baseColor, Color shadowColor, float rotation, Vector2 origin, Vector2 baseScale, float maxWidth, float spread)
+    {
+        if (!_parseMessageExternallyHooked && maxWidth <= 0f && text is not null && font is not null &&
+            text.IndexOfAny(PlainTextStopChars) < 0)
+        {
+            return DrawPlainShadowedString(spriteBatch, font, text, position, baseColor, shadowColor, rotation, origin, baseScale, spread);
+        }
+
+        return orig(spriteBatch, font, text!, position, baseColor, shadowColor, rotation, origin, baseScale, maxWidth, spread);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector2 DrawPlainShadowedString(
+        SpriteBatch spriteBatch, DynamicSpriteFont font, string text, Vector2 position,
+        Color color, Color shadowColor, float rotation, Vector2 origin, Vector2 baseScale, float spread)
+    {
+        if (text.Length == 0)
+        {
+            return position;
+        }
+
+        Vector2[] dirs = ChatManager.ShadowDirections;
+        for (int i = 0; i < dirs.Length; i++)
+        {
+            spriteBatch.DrawString(font, text, position + dirs[i] * spread, shadowColor, rotation, origin, baseScale, SpriteEffects.None, 0f);
+        }
+        spriteBatch.DrawString(font, text, position, color, rotation, origin, baseScale, SpriteEffects.None, 0f);
+        float w = font.MeasureString(text).X * baseScale.X;
+        return new Vector2(Math.Max(position.X, position.X + w), position.Y);
+    }
+
+    private static Vector2 OnDrawColorCodedStringSnippets(
+        DrawColorCodedStringSnippetsOrig orig, SpriteBatch spriteBatch, DynamicSpriteFont font, TextSnippet[] snippets,
+        Vector2 position, Color baseColor, float rotation, Vector2 origin, Vector2 baseScale,
+        out int hoveredSnippet, float maxWidth, bool ignoreColors)
+    {
+        if (snippets is null || font is null || spriteBatch is null)
+        {
+            return orig(spriteBatch!, font!, snippets!, position, baseColor, rotation, origin, baseScale, out hoveredSnippet, maxWidth, ignoreColors);
+        }
+
+        int hovered = -1;
+        Vector2 mouse = new Vector2(Main.mouseX, Main.mouseY);
+        Vector2 cursor = position;
+        Vector2 result = cursor;
+        float spaceWidth = font.MeasureString(" ").X;
+        Color color = baseColor;
+        float maxLineScale = 0f;
+
+        for (int i = 0; i < snippets.Length; i++)
+        {
+            TextSnippet snippet = snippets[i];
+            snippet.Update();
+            if (!ignoreColors)
+            {
+                color = snippet.GetVisibleColor();
+            }
+
+            float snippetScale = snippet.Scale;
+            if (snippet.UniqueDraw(justCheckingString: false, out Vector2 uniqueSize, spriteBatch, cursor, color, baseScale.X * snippetScale))
+            {
+                if (mouse.Between(cursor, cursor + uniqueSize))
+                {
+                    hovered = i;
+                }
+                cursor.X += uniqueSize.X;
+                result.X = Math.Max(result.X, cursor.X);
+                continue;
+            }
+
+            string text = snippet.Text;
+            if (string.IsNullOrEmpty(text))
+            {
+                continue;
+            }
+
+            Vector2 drawScale = baseScale * snippetScale * snippetScale;
+            float scaledSpace = spaceWidth * baseScale.X * snippetScale;
+
+            // Fast path: single-line, single-word snippet (zero substring allocations).
+            if (text.IndexOf('\n') < 0 && text.IndexOf(' ') < 0)
+            {
+                if (maxWidth > 0f)
+                {
+                    float wordW = font.MeasureString(text).X * baseScale.X * snippetScale;
+                    if (cursor.X - position.X + wordW > maxWidth)
+                    {
+                        cursor.X = position.X;
+                        cursor.Y += font.LineSpacing * maxLineScale * baseScale.Y;
+                        result.Y = Math.Max(result.Y, cursor.Y);
+                        maxLineScale = 0f;
+                    }
+                }
+                if (maxLineScale < snippetScale) maxLineScale = snippetScale;
+                spriteBatch.DrawString(font, text, cursor, color, rotation, origin, drawScale, SpriteEffects.None, 0f);
+                Vector2 sz = font.MeasureString(text);
+                if (mouse.Between(cursor, cursor + sz)) hovered = i;
+                cursor.X += sz.X * baseScale.X * snippetScale;
+                result.X = Math.Max(result.X, cursor.X);
+                continue;
+            }
+
+            int len = text.Length;
+            int lineStart = 0;
+            while (lineStart <= len)
+            {
+                int nl = lineStart < len ? text.IndexOf('\n', lineStart) : -1;
+                int lineEnd = nl >= 0 ? nl : len;
+
+                // Walk space-delimited words in [lineStart, lineEnd) without Regex.Split or string[].
+                int wordStart = lineStart;
+                int wordIdx = 0;
+                while (wordStart <= lineEnd)
+                {
+                    int sp = wordStart < lineEnd ? text.IndexOf(' ', wordStart, lineEnd - wordStart) : -1;
+                    int wordEnd = sp >= 0 ? sp : lineEnd;
+
+                    if (wordIdx != 0)
+                    {
+                        cursor.X += scaledSpace;
+                    }
+
+                    int wordLen = wordEnd - wordStart;
+                    if (wordLen > 0)
+                    {
+                        string word = (wordStart == 0 && wordEnd == len) ? text : text.Substring(wordStart, wordLen);
+                        Vector2 wordSize = font.MeasureString(word);
+                        if (maxWidth > 0f)
+                        {
+                            float scaledWordW = wordSize.X * baseScale.X * snippetScale;
+                            if (cursor.X - position.X + scaledWordW > maxWidth)
+                            {
+                                cursor.X = position.X;
+                                cursor.Y += font.LineSpacing * maxLineScale * baseScale.Y;
+                                result.Y = Math.Max(result.Y, cursor.Y);
+                                maxLineScale = 0f;
+                            }
+                        }
+                        if (maxLineScale < snippetScale) maxLineScale = snippetScale;
+                        spriteBatch.DrawString(font, word, cursor, color, rotation, origin, drawScale, SpriteEffects.None, 0f);
+                        if (mouse.Between(cursor, cursor + wordSize)) hovered = i;
+                        cursor.X += wordSize.X * baseScale.X * snippetScale;
+                        result.X = Math.Max(result.X, cursor.X);
+                    }
+                    else
+                    {
+                        if (maxLineScale < snippetScale) maxLineScale = snippetScale;
+                    }
+
+                    if (sp < 0) break;
+                    wordStart = sp + 1;
+                    wordIdx++;
+                }
+
+                if (nl >= 0)
+                {
+                    cursor.Y += font.LineSpacing * maxLineScale * baseScale.Y;
+                    cursor.X = position.X;
+                    result.Y = Math.Max(result.Y, cursor.Y);
+                    maxLineScale = 0f;
+                    lineStart = nl + 1;
+                    if (lineStart == len)
+                    {
+                        // Trailing '\n' already advanced line; nothing left to draw.
+                        break;
+                    }
+                }
+                else
+                {
+                    break;
+                }
+            }
+        }
+
+        hoveredSnippet = hovered;
+        return result;
+    }
+
+    // =========================================================================
+    // W1.3: DynamicSpriteFont 128-entry ASCII lookup & unrotated fast path
+    // =========================================================================
+
+    private static int InstallDynamicSpriteFontFastPaths(List<IDisposable> created, DetourConfig order)
+    {
+        int count = 0;
+        try
+        {
+            MethodInfo? measure = typeof(DynamicSpriteFont).GetMethod(
+                nameof(DynamicSpriteFont.MeasureString), AnyFlags, null, new[] { typeof(string) }, null);
+            if (measure is not null && !HasExternalHooks(measure))
+            {
+                created.Add(new Hook(measure, (MeasureStringHook)OnMeasureString, order));
+                count++;
+            }
+
+            MethodInfo? internalDraw = typeof(DynamicSpriteFont).GetMethod(
+                "InternalDraw", AnyFlags, null,
+                new[]
+                {
+                    typeof(string), typeof(SpriteBatch), typeof(Vector2), typeof(Color), typeof(float),
+                    typeof(Vector2), typeof(Vector2).MakeByRefType(), typeof(SpriteEffects), typeof(float),
+                },
+                null);
+            if (internalDraw is not null && !HasExternalHooks(internalDraw))
+            {
+                created.Add(new Hook(internalDraw, (FontInternalDrawHook)OnFontInternalDraw, order));
+                count++;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfRenderHotPath] DynamicSpriteFont fast path skipped: {ex.Message}");
+        }
+
+        return count;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static AsciiFontCache GetOrBuildAsciiCache(DynamicSpriteFont font)
+    {
+        AsciiFontCache cache = FontCaches.GetOrCreateValue(font);
+        Dictionary<char, DynamicSpriteFont.SpriteCharacterData> dict = font.SpriteCharacters;
+        int dictCount = dict.Count;
+        if (cache.Count != dictCount)
+        {
+            RebuildAsciiCache(cache, dict, dictCount);
+        }
+        return cache;
+    }
+
+    private static void RebuildAsciiCache(AsciiFontCache cache, Dictionary<char, DynamicSpriteFont.SpriteCharacterData> dict, int dictCount)
+    {
+        Array.Clear(cache.HasGlyph, 0, 128);
+        for (int i = 0; i < 128; i++)
+        {
+            if (dict.TryGetValue((char)i, out DynamicSpriteFont.SpriteCharacterData data))
+            {
+                cache.Glyphs[i] = data;
+                cache.HasGlyph[i] = true;
+            }
+        }
+        cache.Count = dictCount;
+    }
+
+    private static Vector2 OnMeasureString(MeasureStringOrig orig, DynamicSpriteFont self, string text)
+    {
+        if (self is null || text is null)
+        {
+            return orig(self!, text!);
+        }
+
+        int len = text.Length;
+        if (len == 0)
+        {
+            return Vector2.Zero;
+        }
+
+        AsciiFontCache cache = GetOrBuildAsciiCache(self);
+        DynamicSpriteFont.SpriteCharacterData[] glyphs = cache.Glyphs;
+        bool[] hasGlyph = cache.HasGlyph;
+        float charSpacing = self.CharacterSpacing;
+        int lineSpacing = self.LineSpacing;
+
+        float curX = 0f;
+        float curY = lineSpacing;
+        float maxW = 0f;
+        int lineBreaks = 0;
+        float prevRightBear = 0f;
+        bool firstInLine = true;
+
+        for (int i = 0; i < len; i++)
+        {
+            char c = text[i];
+            if (c == '\n')
+            {
+                maxW = Math.Max(curX + Math.Max(prevRightBear, 0f), maxW);
+                prevRightBear = 0f;
+                curX = 0f;
+                curY = lineSpacing;
+                firstInLine = true;
+                lineBreaks++;
+                continue;
+            }
+            if (c == '\r')
+            {
+                continue;
+            }
+
+            DynamicSpriteFont.SpriteCharacterData data = (c < 128 && hasGlyph[c])
+                ? glyphs[c]
+                : CallGetCharacterData(self, c);
+
+            Vector3 kerning = data.Kerning;
+            if (firstInLine)
+            {
+                kerning.X = Math.Max(kerning.X, 0f);
+                firstInLine = false;
+            }
+            else
+            {
+                curX += charSpacing + prevRightBear;
+            }
+
+            curX += kerning.X + kerning.Y;
+            prevRightBear = kerning.Z;
+            if (data.Padding.Height > curY)
+            {
+                curY = data.Padding.Height;
+            }
+        }
+
+        curX += Math.Max(prevRightBear, 0f);
+        curY += lineBreaks * lineSpacing;
+        return new Vector2(Math.Max(curX, maxW), curY);
+    }
+
+    private static void OnFontInternalDraw(
+        FontInternalDrawOrig orig, DynamicSpriteFont self, string text, SpriteBatch spriteBatch,
+        Vector2 startPosition, Color color, float rotation, Vector2 origin, ref Vector2 scale,
+        SpriteEffects spriteEffects, float depth)
+    {
+        if (rotation != 0f || spriteEffects != SpriteEffects.None || self is null || text is null || spriteBatch is null)
+        {
+            orig(self!, text!, spriteBatch!, startPosition, color, rotation, origin, ref scale, spriteEffects, depth);
+            return;
+        }
+
+        int len = text.Length;
+        if (len == 0)
+        {
+            return;
+        }
+
+        AsciiFontCache cache = GetOrBuildAsciiCache(self);
+        DynamicSpriteFont.SpriteCharacterData[] glyphs = cache.Glyphs;
+        bool[] hasGlyph = cache.HasGlyph;
+        float sx = scale.X;
+        float sy = scale.Y;
+        float baseX = startPosition.X - origin.X * sx;
+        float baseY = startPosition.Y - origin.Y * sy;
+        float charSpacingScaled = self.CharacterSpacing * sx;
+        float lineStepY = self.LineSpacing * sy;
+
+        float cursorX = 0f;
+        float cursorY = 0f;
+        bool firstInLine = true;
+
+        for (int i = 0; i < len; i++)
+        {
+            char c = text[i];
+            if (c == '\n')
+            {
+                cursorX = 0f;
+                cursorY += lineStepY;
+                firstInLine = true;
+                continue;
+            }
+            if (c == '\r')
+            {
+                continue;
+            }
+
+            DynamicSpriteFont.SpriteCharacterData data = (c < 128 && hasGlyph[c])
+                ? glyphs[c]
+                : CallGetCharacterData(self, c);
+
+            Vector3 kerning = data.Kerning;
+            if (firstInLine)
+            {
+                kerning.X = Math.Max(kerning.X, 0f);
+                firstInLine = false;
+            }
+            else
+            {
+                cursorX += charSpacingScaled;
+            }
+
+            cursorX += kerning.X * sx;
+            Vector2 pos = new Vector2(
+                baseX + cursorX + data.Padding.X * sx,
+                baseY + cursorY + data.Padding.Y * sy);
+            spriteBatch.Draw(data.Texture, pos, data.Glyph, color, 0f, Vector2.Zero, scale, SpriteEffects.None, depth);
+            cursorX += (kerning.Y + kerning.Z) * sx;
+        }
+    }
+
+    // =========================================================================
+    // W1.4: SpriteBatch zero-rotation trig & TileBatch unrotated/zero-origin writer
+    // =========================================================================
+
+    private static int InstallSpriteAndTileBatchFastPaths(List<IDisposable> created, DetourConfig order)
+    {
+        int count = 0;
+        try
+        {
+            MethodInfo[] drawMethods =
+            {
+                PerfPatchManager.Method(typeof(SpriteBatch), nameof(SpriteBatch.Draw),
+                    typeof(Texture2D), typeof(Vector2), typeof(Rectangle?), typeof(Color),
+                    typeof(float), typeof(Vector2), typeof(float), typeof(SpriteEffects), typeof(float)),
+                PerfPatchManager.Method(typeof(SpriteBatch), nameof(SpriteBatch.Draw),
+                    typeof(Texture2D), typeof(Vector2), typeof(Rectangle?), typeof(Color),
+                    typeof(float), typeof(Vector2), typeof(Vector2), typeof(SpriteEffects), typeof(float)),
+                PerfPatchManager.Method(typeof(SpriteBatch), nameof(SpriteBatch.Draw),
+                    typeof(Texture2D), typeof(Rectangle), typeof(Rectangle?), typeof(Color),
+                    typeof(float), typeof(Vector2), typeof(SpriteEffects), typeof(float)),
+            };
+
+            for (int i = 0; i < drawMethods.Length; i++)
+            {
+                GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+                    $"SpriteBatch.DrawFastTrig.{i}",
+                    drawMethods[i],
+                    TryPatchSpriteBatchSinCos,
+                    config: order);
+                if (res.Hook is not null)
+                {
+                    created.Add(res.Hook);
+                    count++;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfRenderHotPath] SpriteBatch trig fast path skipped: {ex.Message}");
+        }
+
+        try
+        {
+            MethodInfo? tbInternalDraw = typeof(TileBatch).GetMethod(
+                "InternalDraw", AnyFlags, null,
+                new[]
+                {
+                    typeof(Texture2D), typeof(Vector4), typeof(Rectangle?), typeof(VertexColors),
+                    typeof(float), typeof(Vector2), typeof(SpriteEffects), typeof(float),
+                },
+                null);
+            if (tbInternalDraw is not null && !HasExternalHooks(tbInternalDraw) && TryEnsureTileBatchWriters())
+            {
+                created.Add(new Hook(tbInternalDraw, (TileBatchInternalDrawHook)OnTileBatchInternalDraw, order));
+                count++;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfRenderHotPath] TileBatch fast path skipped: {ex.Message}");
+        }
+
+        return count;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double FastSinDouble(double radians) => radians == 0.0 ? 0.0 : MathF.Sin((float)radians);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double FastCosDouble(double radians) => radians == 0.0 ? 1.0 : MathF.Cos((float)radians);
+
+    private static bool TryPatchSpriteBatchSinCos(ILContext il)
+    {
+        MethodInfo? fastSin = typeof(RenderHotPathPatch).GetMethod(nameof(FastSinDouble), AnyFlags);
+        MethodInfo? fastCos = typeof(RenderHotPathPatch).GetMethod(nameof(FastCosDouble), AnyFlags);
+        if (fastSin is null || fastCos is null) return false;
+
+        int replaced = 0;
+        var cursor = new ILCursor(il);
+        while (cursor.TryGotoNext(MoveType.Before, i =>
+            i.OpCode == CecilOpCodes.Call &&
+            i.Operand is MethodReference mr &&
+            mr.DeclaringType.FullName == "System.Math" &&
+            (mr.Name == "Sin" || mr.Name == "Cos")))
+        {
+            var mr = (MethodReference)cursor.Next.Operand;
+            cursor.Next.Operand = il.Import(mr.Name == "Sin" ? fastSin : fastCos);
+            cursor.Index++;
+            replaced++;
+        }
+
+        return replaced >= 2;
+    }
+
+    private static bool TryEnsureTileBatchWriters()
+    {
+        if (_tileBatchPrepareAndGetVertices is not null && _tileBatchReserveSpriteVertexOffset is not null)
+        {
+            return true;
+        }
+
+        Type tbType = typeof(TileBatch);
+        Type? groupType = tbType.GetNestedType("BatchDrawGroup", AnyFlags);
+        MethodInfo? updateBatch = tbType.GetMethod("UpdateCurrentBatchDraw", AnyFlags, null, new[] { typeof(Texture2D) }, null);
+        FieldInfo? groupsField = tbType.GetField("_batchDrawGroups", AnyFlags);
+        FieldInfo? lastIdxField = tbType.GetField("_lastBatchDrawGroupIndex", AnyFlags);
+        if (groupType is null || updateBatch is null || groupsField is null || lastIdxField is null)
+        {
+            return false;
+        }
+
+        FieldInfo? vertexArrayField = groupType.GetField("VertexArray", AnyFlags);
+        FieldInfo? spriteCountField = groupType.GetField("SpriteCount", AnyFlags);
+        MethodInfo? listGetItem = groupsField.FieldType.GetMethod("get_Item", new[] { typeof(int) });
+        if (vertexArrayField is null || spriteCountField is null || listGetItem is null)
+        {
+            return false;
+        }
+
+        // Helper 1: batch.UpdateCurrentBatchDraw(tex); return batch._batchDrawGroups[batch._lastBatchDrawGroupIndex].VertexArray;
+        var m1 = new DynamicMethod(
+            "TileBatch_PrepareAndGetVertices",
+            typeof(VertexPositionColorTexture[]),
+            new[] { typeof(TileBatch), typeof(Texture2D) },
+            tbType,
+            skipVisibility: true);
+        ILGenerator il1 = m1.GetILGenerator();
+        il1.Emit(EmitOpCodes.Ldarg_0);
+        il1.Emit(EmitOpCodes.Ldarg_1);
+        il1.Emit(EmitOpCodes.Call, updateBatch);
+        il1.Emit(EmitOpCodes.Ldarg_0);
+        il1.Emit(EmitOpCodes.Ldfld, groupsField);
+        il1.Emit(EmitOpCodes.Ldarg_0);
+        il1.Emit(EmitOpCodes.Ldfld, lastIdxField);
+        il1.Emit(EmitOpCodes.Callvirt, listGetItem);
+        il1.Emit(EmitOpCodes.Ldfld, vertexArrayField);
+        il1.Emit(EmitOpCodes.Ret);
+
+        // Helper 2: var g = batch._batchDrawGroups[batch._lastBatchDrawGroupIndex]; int sc = g.SpriteCount; g.SpriteCount = sc + 1; return sc * 4;
+        var m2 = new DynamicMethod(
+            "TileBatch_ReserveSpriteVertexOffset",
+            typeof(int),
+            new[] { typeof(TileBatch) },
+            tbType,
+            skipVisibility: true);
+        ILGenerator il2 = m2.GetILGenerator();
+        LocalBuilder gLocal = il2.DeclareLocal(groupType);
+        LocalBuilder scLocal = il2.DeclareLocal(typeof(int));
+        il2.Emit(EmitOpCodes.Ldarg_0);
+        il2.Emit(EmitOpCodes.Ldfld, groupsField);
+        il2.Emit(EmitOpCodes.Ldarg_0);
+        il2.Emit(EmitOpCodes.Ldfld, lastIdxField);
+        il2.Emit(EmitOpCodes.Callvirt, listGetItem);
+        il2.Emit(EmitOpCodes.Stloc, gLocal);
+        il2.Emit(EmitOpCodes.Ldloc, gLocal);
+        il2.Emit(EmitOpCodes.Ldfld, spriteCountField);
+        il2.Emit(EmitOpCodes.Stloc, scLocal);
+        il2.Emit(EmitOpCodes.Ldloc, gLocal);
+        il2.Emit(EmitOpCodes.Ldloc, scLocal);
+        il2.Emit(EmitOpCodes.Ldc_I4_1);
+        il2.Emit(EmitOpCodes.Add);
+        il2.Emit(EmitOpCodes.Stfld, spriteCountField);
+        il2.Emit(EmitOpCodes.Ldloc, scLocal);
+        il2.Emit(EmitOpCodes.Ldc_I4_2);
+        il2.Emit(EmitOpCodes.Shl);
+        il2.Emit(EmitOpCodes.Ret);
+
+        _tileBatchPrepareAndGetVertices = (Func<TileBatch, Texture2D, VertexPositionColorTexture[]?>)m1.CreateDelegate(
+            typeof(Func<TileBatch, Texture2D, VertexPositionColorTexture[]?>));
+        _tileBatchReserveSpriteVertexOffset = (Func<TileBatch, int>)m2.CreateDelegate(typeof(Func<TileBatch, int>));
+        return true;
+    }
+
+    private static void OnTileBatchInternalDraw(
+        TileBatchInternalDrawOrig orig, TileBatch self, Texture2D texture, Vector4 destinationRectangle,
+        Rectangle? sourceRectangle, VertexColors colors, float rotation, Vector2 origin, SpriteEffects effect, float depth)
+    {
+        if (rotation != 0f || origin.X != 0f || origin.Y != 0f || self is null || texture is null)
+        {
+            orig(self!, texture!, destinationRectangle, sourceRectangle, colors, rotation, origin, effect, depth);
+            return;
+        }
+
+        VertexPositionColorTexture[]? vertices = _tileBatchPrepareAndGetVertices!(self, texture);
+        if (vertices is null)
+        {
+            orig(self, texture, destinationRectangle, sourceRectangle, colors, rotation, origin, effect, depth);
+            return;
+        }
+
+        int vIdx = _tileBatchReserveSpriteVertexOffset!(self);
+        float u0, v0, u1, v1;
+        if (sourceRectangle.HasValue)
+        {
+            Rectangle sr = sourceRectangle.Value;
+            float invW = 1f / texture.Width;
+            float invH = 1f / texture.Height;
+            u0 = sr.X * invW;
+            v0 = sr.Y * invH;
+            u1 = (sr.X + sr.Width) * invW;
+            v1 = (sr.Y + sr.Height) * invH;
+        }
+        else
+        {
+            u0 = 0f;
+            v0 = 0f;
+            u1 = 1f;
+            v1 = 1f;
+        }
+
+        if ((effect & SpriteEffects.FlipVertically) != 0)
+        {
+            (v0, v1) = (v1, v0);
+        }
+        if ((effect & SpriteEffects.FlipHorizontally) != 0)
+        {
+            (u0, u1) = (u1, u0);
+        }
+
+        float x0 = destinationRectangle.X;
+        float y0 = destinationRectangle.Y;
+        float x1 = x0 + destinationRectangle.Z;
+        float y1 = y0 + destinationRectangle.W;
+
+        ref VertexPositionColorTexture dst = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(vertices), vIdx);
+        dst.Position.X = x0; dst.Position.Y = y0; dst.Position.Z = depth;
+        dst.Color = colors.TopLeftColor;
+        dst.TextureCoordinate.X = u0; dst.TextureCoordinate.Y = v0;
+
+        ref VertexPositionColorTexture dst1 = ref Unsafe.Add(ref dst, 1);
+        dst1.Position.X = x1; dst1.Position.Y = y0; dst1.Position.Z = depth;
+        dst1.Color = colors.TopRightColor;
+        dst1.TextureCoordinate.X = u1; dst1.TextureCoordinate.Y = v0;
+
+        ref VertexPositionColorTexture dst2 = ref Unsafe.Add(ref dst, 2);
+        dst2.Position.X = x0; dst2.Position.Y = y1; dst2.Position.Z = depth;
+        dst2.Color = colors.BottomLeftColor;
+        dst2.TextureCoordinate.X = u0; dst2.TextureCoordinate.Y = v1;
+
+        ref VertexPositionColorTexture dst3 = ref Unsafe.Add(ref dst, 3);
+        dst3.Position.X = x1; dst3.Position.Y = y1; dst3.Position.Z = depth;
+        dst3.Color = colors.BottomRightColor;
+        dst3.TextureCoordinate.X = u1; dst3.TextureCoordinate.Y = v1;
+    }
+
+    // =========================================================================
+    // W1.5: O(1) EffectParameterCollection[string] & cached ShaderData passes
+    // =========================================================================
+
+    private static int InstallShaderLookupFastPaths(List<IDisposable> created, DetourConfig order)
+    {
+        int count = 0;
+        try
+        {
+            MethodInfo? paramIndexer = typeof(EffectParameterCollection).GetMethod(
+                "get_Item", AnyFlags, null, new[] { typeof(string) }, null);
+            if (paramIndexer is not null && !HasExternalHooks(paramIndexer))
+            {
+                created.Add(new Hook(paramIndexer, (ParamGetByNameHook)OnGetEffectParameterByName, order));
+                count++;
+            }
+
+            MethodInfo? shaderApply = typeof(ShaderData).GetMethod(
+                nameof(ShaderData.Apply), BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly,
+                null, Type.EmptyTypes, null);
+            if (shaderApply is not null && !HasExternalHooks(shaderApply))
+            {
+                created.Add(new Hook(shaderApply, (ShaderDataApplyHook)OnShaderDataApply, order));
+                count++;
+            }
+
+            MethodInfo? screenApply = typeof(ScreenShaderData).GetMethod(
+                nameof(ScreenShaderData.Apply), BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly,
+                null, Type.EmptyTypes, null);
+            if (screenApply is not null)
+            {
+                GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+                    "ScreenShaderData.ImageSizeParamName",
+                    screenApply,
+                    TryPatchScreenShaderImageSizeConcat,
+                    config: order);
+                if (res.Hook is not null)
+                {
+                    created.Add(res.Hook);
+                    count++;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfRenderHotPath] Shader lookup fast path skipped: {ex.Message}");
+        }
+
+        return count;
+    }
+
+    private static EffectParameter? OnGetEffectParameterByName(ParamGetByNameOrig orig, EffectParameterCollection self, string name)
+    {
+        if (self is null || name is null)
+        {
+            return orig(self!, name!);
+        }
+
+        int count = self.Count;
+        if (count < 6)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                EffectParameter p = self[i];
+                if (string.Equals(name, p.Name, StringComparison.Ordinal))
+                {
+                    return p;
+                }
+            }
+            return null;
+        }
+
+        if (!ParamMaps.TryGetValue(self, out Dictionary<string, EffectParameter>? map))
+        {
+            map = new Dictionary<string, EffectParameter>(count, StringComparer.Ordinal);
+            for (int i = 0; i < count; i++)
+            {
+                EffectParameter p = self[i];
+                if (p.Name is not null)
+                {
+                    map.TryAdd(p.Name, p);
+                }
+            }
+            ParamMaps.AddOrUpdate(self, map);
+        }
+
+        return map.TryGetValue(name, out EffectParameter? found) ? found : null;
+    }
+
+    private static void OnShaderDataApply(ShaderDataApplyOrig orig, ShaderData self)
+    {
+        if (self is null)
+        {
+            orig(self!);
+            return;
+        }
+
+        Effect? shader = self.Shader;
+        string? passName = ShaderPassNameRef(self);
+        if (shader is not null && passName is not null)
+        {
+            EffectTechnique? tech = shader.CurrentTechnique;
+            ShaderPassCache cache = PassCaches.GetOrCreateValue(self);
+            if (ReferenceEquals(cache.Shader, shader) &&
+                ReferenceEquals(cache.Technique, tech) &&
+                ReferenceEquals(cache.PassName, passName) &&
+                cache.Pass is not null)
+            {
+                ShaderEffectPassRef(self) = cache.Pass;
+                cache.Pass.Apply();
+                return;
+            }
+
+            EffectPass? resolved = tech?.Passes[passName];
+            cache.Shader = shader;
+            cache.Technique = tech;
+            cache.PassName = passName;
+            cache.Pass = resolved;
+            ShaderEffectPassRef(self) = resolved;
+            resolved!.Apply();
+            return;
+        }
+
+        orig(self);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static string ResolveImageSizeParamName(int indexPlusOne)
+    {
+        int idx = indexPlusOne - 1;
+        return (uint)idx < (uint)ScreenShaderImageSizeNames.Length
+            ? ScreenShaderImageSizeNames[idx]
+            : "uImageSize" + indexPlusOne;
+    }
+
+    private static bool TryPatchScreenShaderImageSizeConcat(ILContext il)
+    {
+        MethodInfo? helper = typeof(RenderHotPathPatch).GetMethod(nameof(ResolveImageSizeParamName), AnyFlags);
+        if (helper is null) return false;
+
+        var cursor = new ILCursor(il);
+        if (!cursor.TryGotoNext(
+                MoveType.Before,
+                i => i.MatchLdstr("uImageSize"),
+                i => true, // ldloc i
+                i => i.MatchLdcI4(1),
+                i => i.OpCode == CecilOpCodes.Add,
+                i => i.OpCode == CecilOpCodes.Box,
+                i => i.OpCode == CecilOpCodes.Call && i.Operand is MethodReference mr && mr.Name == "Concat"))
+        {
+            return false;
+        }
+
+        // Remove ldstr "uImageSize", keep (i + 1), remove box + Concat, call ResolveImageSizeParamName(i + 1).
+        cursor.Remove(); // remove ldstr "uImageSize"
+        cursor.Index += 3; // skip ldloc, ldc.i4.1, add
+        cursor.Remove(); // remove box
+        cursor.Remove(); // remove string.Concat
+        cursor.Emit(CecilOpCodes.Call, il.Import(helper));
+        return true;
+    }
+
+    // =========================================================================
+    // W1.8: WallDrawing & TileDrawing unpainted texture fast path
+    // =========================================================================
+
+    private static int InstallUnpaintedTextureFastPaths(List<IDisposable> created, DetourConfig order)
+    {
+        int count = 0;
+        try
+        {
+            _plantStyleLimits = typeof(PlantLoader).GetField("plantIdToStyleLimit", AnyFlags)?.GetValue(null) as Dictionary<int, int>;
+            MethodInfo? wallGetTex = typeof(WallDrawing).GetMethod(
+                "GetTileDrawTexture", AnyFlags, null, new[] { typeof(Tile), typeof(int), typeof(int) }, null);
+            if (wallGetTex is not null && !HasExternalHooks(wallGetTex))
+            {
+                created.Add(new Hook(wallGetTex, (WallGetTexHook)OnWallGetTileDrawTexture, order));
+                count++;
+            }
+
+            MethodInfo? tileGetTex = typeof(TileDrawing).GetMethod(
+                nameof(TileDrawing.GetTileDrawTexture), AnyFlags, null, new[] { typeof(Tile), typeof(int), typeof(int) }, null);
+            if (tileGetTex is not null && !HasExternalHooks(tileGetTex))
+            {
+                created.Add(new Hook(tileGetTex, (TileGetTexHook)OnTileGetTileDrawTexture, order));
+                count++;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfRenderHotPath] Unpainted texture fast path skipped: {ex.Message}");
+        }
+
+        return count;
+    }
+
+    private static Texture2D OnWallGetTileDrawTexture(WallGetTexOrig orig, WallDrawing self, Tile tile, int tileX, int tileY)
+    {
+        if (tile.WallColor == 0)
+        {
+            ushort wall = tile.WallType;
+            if ((uint)wall < (uint)TextureAssets.Wall.Length)
+            {
+                var asset = TextureAssets.Wall[wall];
+                if (asset is not null && asset.IsLoaded)
+                {
+                    return asset.Value;
+                }
+            }
+        }
+
+        return orig(self, tile, tileX, tileY);
+    }
+
+    private static Texture2D OnTileGetTileDrawTexture(TileGetTexOrig orig, TileDrawing self, Tile tile, int tileX, int tileY)
+    {
+        if (tile.TileColor == 0)
+        {
+            ushort type = tile.TileType;
+            if (type != 5 && type != 323 && type != 80 && type != 227 && type != 83 &&
+                (_plantStyleLimits is null || !_plantStyleLimits.ContainsKey(type)) &&
+                (uint)type < (uint)TextureAssets.Tile.Length)
+            {
+                var asset = TextureAssets.Tile[type];
+                if (asset is not null && asset.IsLoaded)
+                {
+                    return asset.Value;
+                }
+            }
+        }
+
+        return orig(self, tile, tileX, tileY);
+    }
+
+    private static bool HasExternalHooks(MethodBase method)
+    {
+        IlInspectionResult info = IlConflictGuard.Inspect(method);
+        return info.HasExternalDetours || info.HasExternalILHooks;
+    }
+}
