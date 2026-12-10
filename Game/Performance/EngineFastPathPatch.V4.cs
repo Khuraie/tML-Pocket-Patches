@@ -48,6 +48,8 @@ internal static partial class EngineFastPathPatch
 
     private delegate void MapHeadResetOrig(MapHeadRenderer self);
     private delegate void MapHeadResetHook(MapHeadResetOrig orig, MapHeadRenderer self);
+    private delegate void MapHeadPrepareOrig(MapHeadRenderer self, GraphicsDevice device, SpriteBatch spriteBatch);
+    private delegate void MapHeadPrepareHook(MapHeadPrepareOrig orig, MapHeadRenderer self, GraphicsDevice device, SpriteBatch spriteBatch);
 
     private delegate void WaterPreDrawOrig(WaterShaderData self, GameTime gameTime);
     private delegate void WaterPreDrawHook(WaterPreDrawOrig orig, WaterShaderData self, GameTime gameTime);
@@ -172,6 +174,9 @@ internal static partial class EngineFastPathPatch
     // Wave 2.4: MapHeadRenderer dirty-key cache
     private static Func<MapHeadRenderer, PlayerHeadDrawRenderTargetContent[]?>? _getMapHeadRenders;
     private static Func<MapHeadRenderer, List<DrawData>?>? _getMapHeadDrawData;
+    private static Func<MapHeadRenderer, bool>? _getMapHeadAnyDirty;
+    private static Action<MapHeadRenderer, bool>? _setMapHeadAnyDirty;
+    private static Func<ARenderTargetContentByRequest, bool>? _getContentWasRequested;
     private static Action<MapHeadRenderer, Player>? _renderMapHeadDrawData;
     private static readonly MapHeadCacheKey[] MapHeadKeys = new MapHeadCacheKey[255];
     private static readonly bool[] MapHeadKeyValid = new bool[255];
@@ -294,14 +299,19 @@ internal static partial class EngineFastPathPatch
     {
         FieldInfo? rendersField = typeof(MapHeadRenderer).GetField("_playerRenders", AnyMember);
         FieldInfo? drawDataField = typeof(MapHeadRenderer).GetField("_drawData", AnyMember);
+        FieldInfo? anyDirtyField = typeof(MapHeadRenderer).GetField("_anyDirty", AnyMember);
+        FieldInfo? wasRequestedField = typeof(ARenderTargetContentByRequest).GetField("_wasRequested", AnyMember);
         MethodInfo? renderDrawData = typeof(MapHeadRenderer).GetMethod("RenderDrawData", AnyMember, null, new[] { typeof(Player) }, null);
-        if (rendersField is null || drawDataField is null || renderDrawData is null)
+        if (rendersField is null || drawDataField is null || anyDirtyField is null || wasRequestedField is null || renderDrawData is null)
         {
             throw new InvalidOperationException("MapHeadRenderer fields/methods not found");
         }
 
         _getMapHeadRenders = EmitFieldGetter<MapHeadRenderer, PlayerHeadDrawRenderTargetContent[]?>(rendersField);
         _getMapHeadDrawData = EmitFieldGetter<MapHeadRenderer, List<DrawData>?>(drawDataField);
+        _getMapHeadAnyDirty = EmitFieldGetter<MapHeadRenderer, bool>(anyDirtyField);
+        _setMapHeadAnyDirty = EmitFieldSetter<MapHeadRenderer, bool>(anyDirtyField);
+        _getContentWasRequested = EmitFieldGetter<ARenderTargetContentByRequest, bool>(wasRequestedField);
         _renderMapHeadDrawData = (Action<MapHeadRenderer, Player>)Delegate.CreateDelegate(typeof(Action<MapHeadRenderer, Player>), renderDrawData);
 
         group.Add(new Hook(
@@ -315,6 +325,15 @@ internal static partial class EngineFastPathPatch
                 typeof(float),
                 typeof(Color)),
             (MapHeadDrawHook)OnMapHeadDrawPlayerHead,
+            order));
+
+        group.Add(new Hook(
+            PerfPatchManager.Method(
+                typeof(MapHeadRenderer),
+                nameof(MapHeadRenderer.PrepareRenderTarget),
+                typeof(GraphicsDevice),
+                typeof(SpriteBatch)),
+            (MapHeadPrepareHook)OnMapHeadPrepareRenderTarget,
             order));
 
         group.Add(new Hook(
@@ -386,6 +405,46 @@ internal static partial class EngineFastPathPatch
         MapHeadLastRefreshTick[slot] = Main.GameUpdateCount;
     }
 
+    private static void OnMapHeadPrepareRenderTarget(
+        MapHeadPrepareOrig orig,
+        MapHeadRenderer self,
+        GraphicsDevice device,
+        SpriteBatch spriteBatch)
+    {
+        if (self is null ||
+            _getMapHeadAnyDirty is null ||
+            _setMapHeadAnyDirty is null ||
+            _getMapHeadRenders is null ||
+            _getContentWasRequested is null)
+        {
+            orig(self!, device, spriteBatch);
+            return;
+        }
+
+        if (!_getMapHeadAnyDirty(self))
+        {
+            return;
+        }
+
+        // Only prepare slots that actually requested a refresh this frame.
+        // Vanilla loops all 255 slots and clears _wasPrepared = false on unrequested cached
+        // players, which caused alternating 1-frame head disappearances (strobing) in multiplayer.
+        PlayerHeadDrawRenderTargetContent[]? renders = _getMapHeadRenders(self);
+        if (renders is not null)
+        {
+            for (int i = 0; i < renders.Length; i++)
+            {
+                PlayerHeadDrawRenderTargetContent? content = renders[i];
+                if (content is not null && _getContentWasRequested(content))
+                {
+                    content.PrepareRenderTarget(device, spriteBatch);
+                }
+            }
+        }
+
+        _setMapHeadAnyDirty(self, false);
+    }
+
     private static void OnMapHeadReset(MapHeadResetOrig orig, MapHeadRenderer self)
     {
         Array.Clear(MapHeadKeyValid, 0, MapHeadKeyValid.Length);
@@ -399,6 +458,9 @@ internal static partial class EngineFastPathPatch
         _lastMapHeadRenderer = null;
         _getMapHeadRenders = null;
         _getMapHeadDrawData = null;
+        _getMapHeadAnyDirty = null;
+        _setMapHeadAnyDirty = null;
+        _getContentWasRequested = null;
         _renderMapHeadDrawData = null;
     }
 
