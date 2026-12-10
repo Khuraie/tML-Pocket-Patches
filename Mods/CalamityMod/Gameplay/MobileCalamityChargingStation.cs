@@ -13,7 +13,7 @@ namespace MobileJoystick;
 
 public sealed partial class MobileCalamityUiSystem
 {
-	private sealed record BatteryMachine(string ViewedId, PropertyInfo Center, bool Factory);
+	private sealed record BatteryMachine(Func<object, int> GetViewedId, Type EntityType, Func<object, Vector2> GetCenter, bool Factory);
 	private sealed record MachineClick(BatteryMachine Machine, TileEntity Entity, bool Weapon, Item Source, int Amount, int Stack, int Type, int Prefix);
 	private static BatteryMachine charger, factory;
 	private static Asset<Texture2D> cellTexture, weaponTexture;
@@ -34,10 +34,14 @@ public sealed partial class MobileCalamityUiSystem
 
 	private BatteryMachine RegisterBatteryMachine(Mod mod, string name, string viewedId, bool output)
 	{
-		var center = mod.Code.GetType("CalamityMod.TileEntities.TE" + name)?.GetProperty("Center", Flags);
+		var entityType = mod.Code.GetType("CalamityMod.TileEntities.TE" + name);
+		var center = entityType?.GetProperty("Center", Flags);
 		var draw = mod.Code.GetType("CalamityMod.UI.DraedonsArsenal." + name + "UI")?.GetMethod("Draw", Flags, null, new[] { typeof(SpriteBatch) }, null);
-		if (center?.PropertyType != typeof(Vector2) || draw?.IsStatic != true || draw.ReturnType != typeof(void)) return null;
-		var machine = new BatteryMachine(viewedId, center, output);
+		var getViewedId = MemberGetter<int>(calamityPlayerType, viewedId);
+		var getCenter = MemberGetter<Vector2>(entityType, "Center");
+		if (center?.PropertyType != typeof(Vector2) || draw?.IsStatic != true || draw.ReturnType != typeof(void)
+			|| getViewedId == null || getCenter == null) return null;
+		var machine = new BatteryMachine(getViewedId, entityType, getCenter, output);
 		hooks.Add(new Hook(draw, (Action<Action<SpriteBatch>, SpriteBatch>)((orig, batch) => DrawMachine(orig, batch, machine))));
 		return machine;
 	}
@@ -47,9 +51,10 @@ public sealed partial class MobileCalamityUiSystem
 		entity = null;
 		if (machine == null || !MobileInventorySystem.Active || !Main.hasFocus || Main.mapFullscreen) return false;
 		Player player = Main.LocalPlayer;
-		return !player.dead && !player.channel && player.chest == -1 && Member(CalamityPlayer, machine.ViewedId) is int id && id >= 0
-			&& TileEntity.ByID.TryGetValue(id, out entity) && machine.Center.DeclaringType.IsInstanceOfType(entity)
-			&& Vector2.DistanceSquared(player.Center, (Vector2)machine.Center.GetValue(entity)) <= 160f * 160f;
+		if (player.dead || player.channel || player.chest != -1 || CalamityPlayer is not object calPlayer) return false;
+		int id = machine.GetViewedId(calPlayer);
+		return id >= 0 && TileEntity.ByID.TryGetValue(id, out entity) && machine.EntityType.IsInstanceOfType(entity)
+			&& Vector2.DistanceSquared(player.Center, machine.GetCenter(entity)) <= 160f * 160f;
 	}
 
 	private static bool HitMachine(BatteryMachine machine, Vector2 pointer, out TileEntity entity, out bool weapon)
@@ -104,8 +109,9 @@ public sealed partial class MobileCalamityUiSystem
 			// the texture centers (+24 or +32). Aim at the native rectangle's center.
 			Vector2 center = entity.Position.ToWorldCoordinates(0, 0) + new Vector2(17f, machine.Factory ? -14f : click.Weapon ? -64f : -20f);
 			Vector2 delta = center - Main.MouseWorld;
-			Main.mouseX += (int)Math.Round(delta.X);
-			Main.mouseY += (int)Math.Round(delta.Y * Main.LocalPlayer.gravDir);
+			Vector2 zoom = Main.GameViewMatrix.Zoom;
+			Main.mouseX += (int)Math.Round(delta.X * zoom.X);
+			Main.mouseY += (int)Math.Round(delta.Y * zoom.Y * Main.LocalPlayer.gravDir);
 			if (ReferenceEquals(source, Main.mouseItem)) {
 				Main.mouseLeft = Main.mouseLeftRelease = true;
 				draw(batch);

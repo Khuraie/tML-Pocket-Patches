@@ -57,7 +57,7 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 	private static bool UseMobileDifficulty => MobileJoystickConfig.Instance?.EnableMobileControls == true;
 	private static MobileInterfaceLayoutProfile DifficultyProfile => MobileMenuSystem.InterfaceLayoutDraft ?? MobileJoystickConfig.Instance?.InterfaceLayout;
 	internal static Rectangle DifficultyBounds => MobileCalamityLayout.DifficultyBounds(PlayerInput.RealScreenWidth,
-		PlayerInput.RealScreenHeight, Main.UIScale, DifficultyProfile?.Get(DifficultyRegion));
+		PlayerInput.RealScreenHeight, MobileUiScale.EffectiveModScale, DifficultyProfile?.Get(DifficultyRegion));
 	internal static bool HitsDifficulty(Vector2 point) => Main.playerInventory && UseMobileDifficulty && !Main.ingameOptionsWindow
 		&& !Main.gameMenu && !Main.mapFullscreen && !Main.hideUI && difficultyHitPixels.Contains(point.ToPoint());
 	internal static bool OwnsContact(int id) => id >= 0 && (id == finger || id == contactThisFrame);

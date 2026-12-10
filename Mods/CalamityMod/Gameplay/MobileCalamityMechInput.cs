@@ -10,7 +10,7 @@ namespace MobileJoystick;
 public sealed class MobileCalamityMechInput : MobileSystem
 {
 	private const int NoContact = int.MinValue;
-	private static int mechType, panelType;
+	private static int mechType, panelType, exoPanelType;
 	private static int contactId = NoContact;
 	private static Projectile pendingPanel;
 	private static int pendingIdentity;
@@ -25,10 +25,11 @@ public sealed class MobileCalamityMechInput : MobileSystem
 		MobileJoystickInput.ReadModContacts += HandleContacts;
 		MobileWorldInteraction.InteractOnPressOnly.Add(HasActiveMech);
 		if (ModContent.TryFind("CalamityMod", "GiantIbanRobotOfDoom", out ModProjectile mech)) mechType = mech.Type;
-		if (ModContent.TryFind("CalamityMod", "AndromedaUI_Background", out ModProjectile panel)) {
+		if (ModContent.TryFind("CalamityMod", "AndromedaUI_Background", out ModProjectile panel))
 			panelType = panel.Type;
-			On_Main.DrawProj += DrawPanel;
-		}
+		if (ModContent.TryFind("CalamityMod", "ExoskeletonPanel", out ModProjectile exoPanel))
+			exoPanelType = exoPanel.Type;
+		if (panelType > 0 || exoPanelType > 0) On_Main.DrawProj += DrawPanel;
 	}
 
 	public override void Unload()
@@ -36,9 +37,9 @@ public sealed class MobileCalamityMechInput : MobileSystem
 		MobileJoystickInput.InputReset -= Reset;
 		MobileJoystickInput.ReadModContacts -= HandleContacts;
 		MobileWorldInteraction.InteractOnPressOnly.Remove(HasActiveMech);
-		if (panelType > 0) On_Main.DrawProj -= DrawPanel;
+		if (panelType > 0 || exoPanelType > 0) On_Main.DrawProj -= DrawPanel;
 		Reset();
-		mechType = panelType = 0;
+		mechType = panelType = exoPanelType = 0;
 	}
 
 	internal static void Reset()
@@ -47,7 +48,8 @@ public sealed class MobileCalamityMechInput : MobileSystem
 		contactId = NoContact;
 	}
 
-	private static bool IsLocalPanel(Projectile panel) => panel.active && panel.type == panelType && panel.owner == Main.myPlayer;
+	private static bool IsLocalPanel(Projectile panel) => panel.active && panel.owner == Main.myPlayer
+		&& ((panelType > 0 && panel.type == panelType) || (exoPanelType > 0 && panel.type == exoPanelType));
 
 	private static void HandleContacts(List<MobileTouchContact> contacts)
 	{
@@ -56,7 +58,7 @@ public sealed class MobileCalamityMechInput : MobileSystem
 
 	private static bool ReadInput(List<MobileTouchContact> contacts)
 	{
-		if (panelType <= 0 || Main.playerInventory || Main.mapFullscreen || MobileChatSystem.IsOpen) {
+		if ((panelType <= 0 && exoPanelType <= 0) || Main.playerInventory || Main.mapFullscreen || MobileChatSystem.IsOpen) {
 			Reset();
 			return false;
 		}
@@ -70,7 +72,9 @@ public sealed class MobileCalamityMechInput : MobileSystem
 			}
 			contactId = NoContact;
 		}
-		if (Main.LocalPlayer.ownedProjectileCounts[panelType] == 0 || pendingPanel != null) return false;
+		bool hasPanel = (panelType > 0 && Main.LocalPlayer.ownedProjectileCounts[panelType] > 0)
+			|| (exoPanelType > 0 && Main.LocalPlayer.ownedProjectileCounts[exoPanelType] > 0);
+		if (!hasPanel || pendingPanel != null) return false;
 
 		for (int index = 0; index < contacts.Count; index++) {
 			MobileTouchContact touch = contacts[index];

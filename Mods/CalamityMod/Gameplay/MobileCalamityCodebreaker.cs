@@ -118,7 +118,7 @@ public sealed partial class MobileCalamityUiSystem
 	// CodebreakerUI is an unscaled layer. Use physical screen dimensions even in the
 	// mobile inventory's UI-scale input pass, which temporarily changes Main.screenWidth.
 	private static float NativeCodebreakerScale() => MathHelper.Lerp(1f, .7f,
-		Utils.GetLerpValue(1325f, 750f, PlayerInput.RealScreenWidth, true)) * Main.UIScale;
+		Utils.GetLerpValue(1325f, 750f, PlayerInput.RealScreenWidth, true)) * MobileUiScale.EffectiveModScale;
 
 	private static bool TryGetOpenCodebreaker(out TileEntity entity)
 	{

@@ -157,16 +157,28 @@ internal sealed class HostTransport : IDisposable
             complete(callback, state); // Defer recycling until every broadcast peer has copied the packet.
         }
 
-        public bool IsDataAvailable() => IsConnected() && client.Available > 0;
+        public bool IsDataAvailable()
+        {
+            if (!IsConnected()) return false;
+            try { return client.Available > 0; }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException) { Close(); return false; }
+        }
         public void AsyncReceive(byte[] data, int offset, int size, SocketReceiveCallback callback, object state = null)
         {
             // Called only after IsDataAvailable. Never leave a receive callback that
             // could write into a new session's MessageBuffer after this room closes.
-            int available = client.Available;
-            if (available > 0)
-                callback(state, client.Client.Receive(data, offset, Math.Min(available, size), SocketFlags.None));
-            else
-                callback(state, 0);
+            int received = 0;
+            try
+            {
+                int available = client.Available;
+                if (available > 0)
+                    received = client.Client.Receive(data, offset, Math.Min(available, size), SocketFlags.None);
+            }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException)
+            {
+                Close();
+            }
+            callback(state, received);
         }
         public RemoteAddress GetRemoteAddress() => address;
         public void SendQueuedPackets() { }

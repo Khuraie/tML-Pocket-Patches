@@ -153,7 +153,7 @@ public partial class MobileInventorySystem
 	{
 		var system = Instance;
 		if (system?.fargoLayoutHooked != true || !Active) return false;
-		var point = screenPoint / Math.Max(.01f, Main.UIScale);
+		var point = screenPoint / Math.Max(.01f, MobileUiScale.EffectiveModScale);
 		return system.modePlace.Hit(point) || system.wrenchPlace.Hit(point) || system.difficultyPlace.Hit(point)
 			|| system.togglePlace.Hit(point) || system.skillPlace.Hit(point);
 	}

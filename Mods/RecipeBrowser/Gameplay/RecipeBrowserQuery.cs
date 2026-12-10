@@ -84,8 +84,9 @@ public sealed partial class MobileExternalUiSystem
 	{
 		UIElement root = RecipeBrowserRoot;
 		if (root == null || browserVisible?.GetValue(root) is not true) return null;
-		UIElement element = root.GetElementAt(point / Main.UIScale);
-		return element == null || element == root || IsViewportContainer(element, root, Main.UIScale) ? null : element;
+		float scale = MobileUiScale.EffectiveModScale;
+		UIElement element = root.GetElementAt(point / scale);
+		return element == null || element == root || IsViewportContainer(element, root, scale) ? null : element;
 	}
 
 	internal static Rectangle QueryDropBounds(Vector2 point) => PanelBounds(FindQueryDropTarget(point));
@@ -106,7 +107,7 @@ public sealed partial class MobileExternalUiSystem
 	{
 		UIElement root = RecipeBrowserRoot;
 		if (root == null || browserVisible?.GetValue(root) is not true || querySlotType == null || replaceQuery == null) return null;
-		Vector2 point = screenPoint / Main.UIScale;
+		Vector2 point = screenPoint / MobileUiScale.EffectiveModScale;
 		UIElement hovered = root.GetElementAt(point);
 		UIElement target = QuerySlotAncestor(hovered);
 		if (target != null) return target;
