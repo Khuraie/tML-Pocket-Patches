@@ -26,11 +26,10 @@ namespace MobileLauncher.Patches.Performance;
 /// <summary>
 /// Universal zero-side-effect managed hot-path optimizations (Wave 1):
 /// <list type="bullet">
-/// <item>Lock-free <c>fixed</c> GPU buffer uploads (<c>SetDataPointerEXT</c>) replacing <c>GCHandle.Alloc</c>.</item>
 /// <item><c>ChatManager</c> dead <c>Regex.Split</c>/<c>Split</c> removal and plain-text shadow fast path.</item>
 /// <item><c>DynamicSpriteFont</c> 128-entry ASCII lookup cache and unrotated/unflipped fast path.</item>
 /// <item><c>SpriteBatch</c> zero-rotation trig fast path and <c>TileBatch</c> unrotated/zero-origin vertex writer.</item>
-/// <item>O(1) <c>EffectParameterCollection[string]</c> dictionary, cached <c>ShaderData</c> passes, and zero-alloc <c>ScreenShaderData</c> parameter names.</item>
+/// <item>O(1) <c>EffectParameterCollection[string]</c> dictionary and cached <c>ShaderData</c> passes.</item>
 /// <item>Unpainted fast path in <c>WallDrawing.GetTileDrawTexture</c> and <c>TileDrawing.GetTileDrawTexture</c>.</item>
 /// </list>
 /// Every hook/IL edit is guarded by <see cref="IlConflictGuard"/> so mod hooks always take precedence safely.
@@ -41,17 +40,6 @@ internal static class RenderHotPathPatch
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
     private static readonly char[] PlainTextStopChars = { '[', ':', '\r', '\n' };
-    private static readonly string[] ScreenShaderImageSizeNames = { "uImageSize1", "uImageSize2", "uImageSize3" };
-
-    // ---- W1.1: Lock-free GPU buffer upload delegates ----
-    private delegate void DynVbSetData4Orig<T>(DynamicVertexBuffer self, T[] data, int startIndex, int elementCount, SetDataOptions options) where T : struct;
-    private delegate void DynVbSetData4Hook<T>(DynVbSetData4Orig<T> orig, DynamicVertexBuffer self, T[] data, int startIndex, int elementCount, SetDataOptions options) where T : struct;
-    private delegate void VbSetData6Orig<T>(VertexBuffer self, int offsetInBytes, T[] data, int startIndex, int elementCount, int vertexStride, SetDataOptions options) where T : struct;
-    private delegate void VbSetData6Hook<T>(VbSetData6Orig<T> orig, VertexBuffer self, int offsetInBytes, T[] data, int startIndex, int elementCount, int vertexStride, SetDataOptions options) where T : struct;
-    private delegate void DynIbSetData4Orig<T>(DynamicIndexBuffer self, T[] data, int startIndex, int elementCount, SetDataOptions options) where T : struct;
-    private delegate void DynIbSetData4Hook<T>(DynIbSetData4Orig<T> orig, DynamicIndexBuffer self, T[] data, int startIndex, int elementCount, SetDataOptions options) where T : struct;
-    private delegate void IbSetData3Orig<T>(IndexBuffer self, T[] data, int startIndex, int elementCount) where T : struct;
-    private delegate void IbSetData3Hook<T>(IbSetData3Orig<T> orig, IndexBuffer self, T[] data, int startIndex, int elementCount) where T : struct;
 
     // ---- W1.2: ChatManager delegates ----
     private delegate List<TextSnippet> ParseMessageOrig(string text, Color baseColor);
@@ -153,7 +141,6 @@ internal static class RenderHotPathPatch
         var hookOrder = new DetourConfig("app.com.tmlpocket.perf.renderhotpath", priority: 905);
         int installedCount = 0;
 
-        installedCount += InstallBufferPinningFastPaths(created, hookOrder);
         installedCount += InstallChatManagerFastPaths(created, hookOrder);
         installedCount += InstallDynamicSpriteFontFastPaths(created, hookOrder);
         installedCount += InstallSpriteAndTileBatchFastPaths(created, hookOrder);
@@ -162,154 +149,6 @@ internal static class RenderHotPathPatch
 
         Console.WriteLine($"[MobilePerfRenderHotPath] Active ({installedCount} hooks).");
         return created;
-    }
-
-    // =========================================================================
-    // W1.1: Lock-free GPU buffer uploads (eliminates GCHandle.Alloc lock churn)
-    // =========================================================================
-
-    private static int InstallBufferPinningFastPaths(List<IDisposable> created, DetourConfig order)
-    {
-        int count = 0;
-        try
-        {
-            MethodInfo? dynVbSet4 = FindGenericMethod(typeof(DynamicVertexBuffer), "SetData", 4);
-            if (dynVbSet4 is not null)
-            {
-                count += TryHookClosedGeneric(created, dynVbSet4, typeof(VertexPositionColorTexture),
-                    (DynVbSetData4Hook<VertexPositionColorTexture>)OnDynVbSetData4, order);
-                count += TryHookClosedGeneric(created, dynVbSet4, typeof(VertexPositionColor),
-                    (DynVbSetData4Hook<VertexPositionColor>)OnDynVbSetData4, order);
-            }
-
-            MethodInfo? vbSet6 = FindGenericMethod(typeof(VertexBuffer), "SetData", 6);
-            if (vbSet6 is not null)
-            {
-                count += TryHookClosedGeneric(created, vbSet6, typeof(VertexPositionColorTexture),
-                    (VbSetData6Hook<VertexPositionColorTexture>)OnVbSetData6, order);
-                count += TryHookClosedGeneric(created, vbSet6, typeof(VertexPositionColor),
-                    (VbSetData6Hook<VertexPositionColor>)OnVbSetData6, order);
-            }
-
-            MethodInfo? dynIbSet4 = FindGenericMethod(typeof(DynamicIndexBuffer), "SetData", 4);
-            if (dynIbSet4 is not null)
-            {
-                count += TryHookClosedGeneric(created, dynIbSet4, typeof(short),
-                    (DynIbSetData4Hook<short>)OnDynIbSetData4, order);
-                count += TryHookClosedGeneric(created, dynIbSet4, typeof(int),
-                    (DynIbSetData4Hook<int>)OnDynIbSetData4, order);
-            }
-
-            MethodInfo? ibSet3 = FindGenericMethod(typeof(IndexBuffer), "SetData", 3);
-            if (ibSet3 is not null)
-            {
-                count += TryHookClosedGeneric(created, ibSet3, typeof(short),
-                    (IbSetData3Hook<short>)OnIbSetData3, order);
-                count += TryHookClosedGeneric(created, ibSet3, typeof(int),
-                    (IbSetData3Hook<int>)OnIbSetData3, order);
-            }
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[MobilePerfRenderHotPath] Buffer pinning fast path skipped: {ex.Message}");
-        }
-
-        return count;
-    }
-
-    private static MethodInfo? FindGenericMethod(Type type, string name, int paramCount)
-    {
-        foreach (MethodInfo m in type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
-        {
-            if (m.IsGenericMethodDefinition && m.Name == name && m.GetParameters().Length == paramCount)
-            {
-                return m;
-            }
-        }
-        return null;
-    }
-
-    private static int TryHookClosedGeneric(List<IDisposable> created, MethodInfo openGeneric, Type typeArg, Delegate hook, DetourConfig order)
-    {
-        try
-        {
-            MethodInfo closed = openGeneric.MakeGenericMethod(typeArg);
-            IlInspectionResult inspection = IlConflictGuard.Inspect(closed);
-            if (inspection.HasExternalDetours || inspection.HasExternalILHooks)
-            {
-                return 0;
-            }
-            created.Add(new Hook(closed, hook, order));
-            return 1;
-        }
-        catch
-        {
-            return 0;
-        }
-    }
-
-    private static unsafe void OnDynVbSetData4<T>(
-        DynVbSetData4Orig<T> orig, DynamicVertexBuffer self, T[] data, int startIndex, int elementCount, SetDataOptions options)
-        where T : unmanaged
-    {
-        if (self is null || data is null || startIndex < 0 || elementCount <= 0 || startIndex + elementCount > data.Length)
-        {
-            orig(self!, data!, startIndex, elementCount, options);
-            return;
-        }
-
-        fixed (T* ptr = &MemoryMarshal.GetArrayDataReference(data))
-        {
-            self.SetDataPointerEXT(0, (nint)(ptr + startIndex), elementCount * sizeof(T), options);
-        }
-    }
-
-    private static unsafe void OnVbSetData6<T>(
-        VbSetData6Orig<T> orig, VertexBuffer self, int offsetInBytes, T[] data, int startIndex, int elementCount, int vertexStride, SetDataOptions options)
-        where T : unmanaged
-    {
-        if (self is null || data is null || vertexStride != sizeof(T) || startIndex < 0 || elementCount <= 0 || startIndex + elementCount > data.Length)
-        {
-            orig(self!, offsetInBytes, data!, startIndex, elementCount, vertexStride, options);
-            return;
-        }
-
-        fixed (T* ptr = &MemoryMarshal.GetArrayDataReference(data))
-        {
-            self.SetDataPointerEXT(offsetInBytes, (nint)(ptr + startIndex), elementCount * sizeof(T), options);
-        }
-    }
-
-    private static unsafe void OnDynIbSetData4<T>(
-        DynIbSetData4Orig<T> orig, DynamicIndexBuffer self, T[] data, int startIndex, int elementCount, SetDataOptions options)
-        where T : unmanaged
-    {
-        if (self is null || data is null || startIndex < 0 || elementCount <= 0 || startIndex + elementCount > data.Length)
-        {
-            orig(self!, data!, startIndex, elementCount, options);
-            return;
-        }
-
-        fixed (T* ptr = &MemoryMarshal.GetArrayDataReference(data))
-        {
-            self.SetDataPointerEXT(0, (nint)(ptr + startIndex), elementCount * sizeof(T), options);
-        }
-    }
-
-    private static unsafe void OnIbSetData3<T>(
-        IbSetData3Orig<T> orig, IndexBuffer self, T[] data, int startIndex, int elementCount)
-        where T : unmanaged
-    {
-        if (self is null || data is null || startIndex < 0 || elementCount <= 0 || startIndex + elementCount > data.Length)
-        {
-            orig(self!, data!, startIndex, elementCount);
-            return;
-        }
-
-        fixed (T* ptr = &MemoryMarshal.GetArrayDataReference(data))
-        {
-            self.SetDataPointerEXT(0, (nint)(ptr + startIndex), elementCount * sizeof(T), SetDataOptions.None);
-        }
     }
 
     // =========================================================================
@@ -1086,23 +925,6 @@ internal static class RenderHotPathPatch
                 created.Add(new Hook(shaderApply, (ShaderDataApplyHook)OnShaderDataApply, order));
                 count++;
             }
-
-            MethodInfo? screenApply = typeof(ScreenShaderData).GetMethod(
-                nameof(ScreenShaderData.Apply), BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly,
-                null, Type.EmptyTypes, null);
-            if (screenApply is not null)
-            {
-                GuardedHookResult res = IlConflictGuard.TryInstallILHook(
-                    "ScreenShaderData.ImageSizeParamName",
-                    screenApply,
-                    TryPatchScreenShaderImageSizeConcat,
-                    config: order);
-                if (res.Hook is not null)
-                {
-                    created.Add(res.Hook);
-                    count++;
-                }
-            }
         }
         catch (Exception ex)
         {
@@ -1190,42 +1012,6 @@ internal static class RenderHotPathPatch
         }
 
         orig(self);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static string ResolveImageSizeParamName(int indexPlusOne)
-    {
-        int idx = indexPlusOne - 1;
-        return (uint)idx < (uint)ScreenShaderImageSizeNames.Length
-            ? ScreenShaderImageSizeNames[idx]
-            : "uImageSize" + indexPlusOne;
-    }
-
-    private static bool TryPatchScreenShaderImageSizeConcat(ILContext il)
-    {
-        MethodInfo? helper = typeof(RenderHotPathPatch).GetMethod(nameof(ResolveImageSizeParamName), AnyFlags);
-        if (helper is null) return false;
-
-        var cursor = new ILCursor(il);
-        if (!cursor.TryGotoNext(
-                MoveType.Before,
-                i => i.MatchLdstr("uImageSize"),
-                i => true, // ldloc i
-                i => i.MatchLdcI4(1),
-                i => i.OpCode == CecilOpCodes.Add,
-                i => i.OpCode == CecilOpCodes.Box,
-                i => i.OpCode == CecilOpCodes.Call && i.Operand is MethodReference mr && mr.Name == "Concat"))
-        {
-            return false;
-        }
-
-        // Remove ldstr "uImageSize", keep (i + 1), remove box + Concat, call ResolveImageSizeParamName(i + 1).
-        cursor.Remove(); // remove ldstr "uImageSize"
-        cursor.Index += 3; // skip ldloc, ldc.i4.1, add
-        cursor.Remove(); // remove box
-        cursor.Remove(); // remove string.Concat
-        cursor.Emit(CecilOpCodes.Call, il.Import(helper));
-        return true;
     }
 
     // =========================================================================
