@@ -14,11 +14,62 @@ namespace MobileJoystick;
 
 public sealed partial class MobileCalamityUiSystem
 {
+	private sealed record EnchantSlotApi(Func<bool> Viewing, Func<bool> InRange, Func<Rectangle> Bounds,
+		Asset<Texture2D> Background, Asset<Texture2D> Slot, Action InteractWithItemSlot);
 	private static Func<Vector2, bool> enchantPanelHit;
+	private static EnchantSlotApi enchantSlotApi;
+	private static bool consumedEnchantClick;
 
 	internal static bool HitsEnchantPanel(Vector2 point) => enchantPanelHit != null && Main.playerInventory && !Main.gameMenu && !Main.hideUI
 		&& !Main.mapFullscreen && !Main.ingameOptionsWindow && !MobileMenuSystem.DrawingEditorScene
 		&& MobileJoystickConfig.Instance?.EnableMobileControls == true && enchantPanelHit(point);
+
+	private static bool TryGetEnchantSlot(Vector2 pointer)
+	{
+		var api = enchantSlotApi;
+		if (api == null || !MobileInventorySystem.Active || !Main.hasFocus || Main.mapFullscreen || !api.Viewing()) return false;
+		Player player = Main.LocalPlayer;
+		if (player.chest != -1 || player.sign != -1 || player.talkNPC == -1 || Main.InGuideCraftMenu || !api.InRange()) return false;
+		Rectangle bounds = api.Bounds();
+		if (bounds.IsEmpty) return false;
+		float scale = bounds.Width / (float)api.Background.Value.Width;
+		Vector2 topLeft = bounds.Location.ToVector2() + new Vector2(30f, 50f) * scale;
+		Vector2 size = api.Slot.Value.Size() * scale;
+		return new Rectangle((int)topLeft.X, (int)topLeft.Y, (int)MathF.Ceiling(size.X), (int)MathF.Ceiling(size.Y)).Contains(pointer.ToPoint());
+	}
+
+	private static bool UseEnchantSlot(Item source, int amount, bool sourceAllowed)
+	{
+		consumedEnchantClick = true;
+		var api = enchantSlotApi;
+		if (api == null || !sourceAllowed || source == null) return true;
+		Item cursor = Main.mouseItem;
+		bool fromBag = !ReferenceEquals(cursor, source);
+		Item[] inventory = Main.LocalPlayer.inventory;
+		int index = fromBag ? Array.FindIndex(inventory, item => ReferenceEquals(item, source)) : -1;
+		if (fromBag && (index < 0 || !cursor.IsAir || source.IsAir)) return true;
+		bool split = amount > 0 && amount < source.stack;
+		bool left = Main.mouseLeft, release = Main.mouseLeftRelease;
+		try {
+			Main.mouseItem = split ? ItemLoader.TransferWithLimit(source, amount) : source;
+			Main.mouseLeft = Main.mouseLeftRelease = true;
+			api.InteractWithItemSlot();
+		}
+		finally {
+			Main.mouseLeft = left;
+			Main.mouseLeftRelease = release;
+			if (split) {
+				if (!Main.mouseItem.IsAir) {
+					if (Main.mouseItem.type == source.type && Main.mouseItem.prefix == source.prefix) source.stack += Main.mouseItem.stack;
+					else cursor = Main.mouseItem;
+				}
+			}
+			else if (fromBag) inventory[index] = Main.mouseItem;
+			if (split || fromBag) Main.mouseItem = cursor;
+		}
+		Recipe.FindRecipes();
+		return true;
+	}
 
 	private void RegisterEnchantLayout(Mod calamity)
 	{
@@ -58,6 +109,8 @@ public sealed partial class MobileCalamityUiSystem
 
 		var getBounds = RegisterPanelLayout("CalamityMod.Enchant", "CalamityEnchant", DefaultBounds, Preview);
 		if (getBounds == null) return;
+		if (ui.GetMethod("InteractWithItemSlot", Flags, null, Type.EmptyTypes, null) is { IsStatic: true } interactSlot && interactSlot.ReturnType == typeof(void))
+			enchantSlotApi = new(currentlyViewing, npcInRange, getBounds, background, slot, interactSlot.CreateDelegate<Action>());
 		enchantPanelHit = point => {
 			if (!currentlyViewing()) return false;
 			Player player = Main.LocalPlayer;
@@ -92,15 +145,19 @@ public sealed partial class MobileCalamityUiSystem
 			}
 		})));
 		hooks.Add(new Hook(draw, (Action<Action<SpriteBatch>, SpriteBatch>)((next, batch) => {
+			bool consumed = consumedEnchantClick;
+			consumedEnchantClick = false;
 			MobileSpriteLayerLayout.PreferElementAdapter();
 			if (MobileMenuSystem.DrawingEditorScene) return;
 			if (MobileJoystickConfig.Instance?.EnableMobileControls != true || !currentlyViewing()) { next(batch); return; }
 			placement = getBounds();
+			bool left = Main.mouseLeft;
 			try {
 				pixelsPerTexel = placement.Width / (float)background.Value.Width;
+				if (consumed || MobileInventorySystem.HasItemGesture) Main.mouseLeft = false;
 				next(batch);
 			}
-			finally { placement = Rectangle.Empty; }
+			finally { placement = Rectangle.Empty; Main.mouseLeft = left; }
 		})));
 	}
 }

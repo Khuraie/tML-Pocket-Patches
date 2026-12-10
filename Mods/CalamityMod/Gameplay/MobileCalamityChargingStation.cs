@@ -74,15 +74,18 @@ public sealed partial class MobileCalamityUiSystem
 		return Math.Abs(offset.X) <= half.X && Math.Abs(offset.Y) <= half.Y;
 	}
 
-	internal static bool IsMachineSlot(Vector2 pointer) => HitMachine(charger, pointer, out _, out _) || HitMachine(factory, pointer, out _, out _) || TryGetCodebreakerSlot(pointer, out _, out _);
+	internal static bool IsMachineSlot(Vector2 pointer) => HitMachine(charger, pointer, out _, out _) || HitMachine(factory, pointer, out _, out _) || TryGetCodebreakerSlot(pointer, out _, out _) || TryGetEnchantSlot(pointer);
 
 	internal static bool TryUseMachineSlot(Vector2 pointer, Item source, int amount, bool sourceAllowed)
 	{
 		BatteryMachine machine = charger;
 		if (!HitMachine(machine, pointer, out var entity, out bool weapon)) {
 			machine = factory;
-			if (!HitMachine(machine, pointer, out entity, out weapon))
-				return TryGetCodebreakerSlot(pointer, out var computer, out bool schematic) && UseCodebreakerSlot(computer, schematic, source, amount, sourceAllowed);
+			if (!HitMachine(machine, pointer, out entity, out weapon)) {
+				if (TryGetCodebreakerSlot(pointer, out var computer, out bool schematic))
+					return UseCodebreakerSlot(computer, schematic, source, amount, sourceAllowed);
+				return TryGetEnchantSlot(pointer) && UseEnchantSlot(source, amount, sourceAllowed);
+			}
 		}
 		if (!sourceAllowed || source == null || MobileExternalUiSystem.BlocksInventory(pointer)) return true;
 		if (!ReferenceEquals(Main.mouseItem, source) && (!Main.mouseItem.IsAir || source.IsAir || machine.Factory || !weapon && source.type != powerCellType)) return true;

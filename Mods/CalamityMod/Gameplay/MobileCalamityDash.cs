@@ -75,6 +75,29 @@ public sealed partial class MobileCalamityUiSystem
 		}
 	}
 
+	private void RegisterGodSlayerDash(Assembly assembly)
+	{
+		Type direction = assembly.GetType("CalamityMod.Enums.DashDirection");
+		if (direction?.IsEnum != true) return;
+		var handler = calamityPlayerType?.GetMethod("HandleGodSlayerDash", Flags, null, [direction.MakeByRefType()], null);
+		var timer = calamityPlayerType?.GetField("dashTimeMod", Flags);
+		if (handler?.ReturnType != typeof(bool) || handler.IsStatic || timer?.FieldType != typeof(int) || timer.IsStatic) return;
+		try {
+			hooks.Add(new ILHook(handler, il => {
+				var cursor = new ILCursor(il);
+				var skip = cursor.DefineLabel();
+				cursor.EmitDelegate<Func<bool>>(() => MobileModKeybinds.WasTouchPressed(DashKey));
+				cursor.Emit(OpCodes.Brfalse, skip);
+				cursor.Emit(OpCodes.Ldarg_0);
+				cursor.Emit(OpCodes.Ldc_I4_1);
+				cursor.Emit(OpCodes.Stfld, timer);
+				cursor.MarkLabel(skip);
+			}));
+		} catch (Exception error) {
+			MobileControlsSession.Logger.Warn("Could not enable Calamity's God Slayer touch dash.", error);
+		}
+	}
+
 	private static int TouchDashDirection(Player player)
 	{
 		int x = (player.controlRight ? 1 : 0) - (player.controlLeft ? 1 : 0);

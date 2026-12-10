@@ -34,8 +34,9 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 	private static int calamityPlayerIndex = -1;
 	private static Func<bool> getMeterPosLock, getConfigStealthMeter, getConfigChargeMeter, getConfigFlightBar;
 	private static Action<bool> setMeterPosLock;
-	private static Func<object, bool> getRageEnabled, getAdrenalineEnabled, getWearingRogueArmor, getUsesCharge;
-	private static Func<object, float> getRogueStealthMax;
+	private static Func<object, bool> getRageEnabled, getAdrenalineEnabled, getWearingRogueArmor, getUsesCharge, getZoneSulphur, getZoneAbyssLayer1;
+	private static Func<object, float> getRogueStealthMax, getSulphWaterOpacity;
+	private static int visGauntletType;
 	private static MethodInfo save;
 	private static Func<Item, bool> isCalamityEnchanted;
 	private static bool drewDifficulty;
@@ -146,11 +147,13 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		if (BuiltinPatchSettings.Flag("touch-calamitymod", "touchDash")) {
 			RegisterHorizontalDash(calamity.Code);
 			RegisterOmnidirectionalDash(calamity.Code);
+			RegisterGodSlayerDash(calamity.Code);
 		}
 		RegisterCharger(calamity);
 		RegisterSummonLayout(calamity);
 		RegisterEnchantLayout(calamity);
 		RegisterDifficultyLayout(calamity.Code);
+		RegisterWorldUis(calamity);
 		configType = calamity.Code.GetType("CalamityMod.CalamityClientConfig");
 		config = configType?.GetProperty("Instance", Flags)?.GetValue(null) ?? configType?.GetField("Instance", Flags)?.GetValue(null);
 		if (config == null || configType.GetProperty("MeterPosLock") == null) { config = null; return; }
@@ -164,6 +167,10 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		getWearingRogueArmor = MemberGetter<bool>(calamityPlayerType, "wearingRogueArmor");
 		getRogueStealthMax = MemberGetter<float>(calamityPlayerType, "rogueStealthMax");
 		getUsesCharge = MemberGetter<bool>(calamityGlobalItemType, "UsesCharge");
+		getZoneSulphur = MemberGetter<bool>(calamityPlayerType, "ZoneSulphur");
+		getZoneAbyssLayer1 = MemberGetter<bool>(calamityPlayerType, "ZoneAbyssLayer1");
+		getSulphWaterOpacity = MemberGetter<float>(calamityPlayerType, "SulphWaterUIOpacity");
+		visGauntletType = calamity.TryFind<ModItem>("UnstableCastersGauntlet", out var visGauntlet) ? visGauntlet.Type : 0;
 		save = calamity.Code.GetType("CalamityMod.CalamityMod")?.GetMethods(Flags).FirstOrDefault(m => m.Name == "SaveConfig" && m.GetParameters().Length == 1)
 			?? typeof(Terraria.ModLoader.Config.ConfigManager).GetMethod("Save", Flags, null, new[] { typeof(Terraria.ModLoader.Config.ModConfig) }, null);
 		void Add(string typeName, string prefix, string texture, int frames, Func<bool> visible, int touchPadding = 0) {
@@ -182,6 +189,11 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		Add("CalamityMod.UI.StealthUI", "StealthMeter", "edgeTexture", 1,
 			() => ConfigFlag(getConfigStealthMeter) && PlayerFlag(getWearingRogueArmor) && StealthMax() > 0f);
 		Add("CalamityMod.UI.DraedonsArsenal.ChargeMeterUI", "ChargeMeter", "edgeTexture", 1, () => ConfigFlag(getConfigChargeMeter) && ChargedItem());
+		Add("CalamityMod.UI.DraedonsArsenal.VisUI", "ChargeMeter", "edgeTexture", 1,
+			() => ConfigFlag(getConfigChargeMeter) && visGauntletType > 0 && Main.LocalPlayer.HeldItem?.type == visGauntletType);
+		Add("CalamityMod.UI.SulphurousWaterMeter.SulphurousWaterMeterUI", "SulphuricWaterMeter", "edgeTexture", 1,
+			() => getSulphWaterOpacity != null && CalamityPlayer is object player && getSulphWaterOpacity(player) > 0f
+				&& (PlayerFlag(getZoneSulphur) || PlayerFlag(getZoneAbyssLayer1)));
 		Add("CalamityMod.UI.FlightBar", "FlightBar", "borderTexture", 1, FlightBarVisible, touchPadding: 12);
 		RegisterLayoutAdapters();
 		foreach (Type type in meters.Select(m => m.Ui).Distinct()) {
@@ -329,14 +341,17 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		foreach (Meter meter in meters) {
 			Func<float> getScale = meter.GetScale;
 			Action<float> setScale = meter.SetScale;
+			bool isVis = meter.Ui.Name == "VisUI";
+			string adapterId = isVis ? "CalamityMod.VisMeter" : "CalamityMod." + meter.Prefix;
 			string nameKey = meter.Prefix switch {
 				"RageMeter" => "CalamityRage",
 				"AdrenalineMeter" => "CalamityAdrenaline",
 				"StealthMeter" => "CalamityStealth",
 				"FlightBar" => "CalamityFlightBar",
+				"SulphuricWaterMeter" => "SulphuricWaterMeter",
 				_ => "CalamityCharge"
 			};
-			ExternalUiLayoutRegistry.Register("CalamityMod." + meter.Prefix, nameKey,
+			ExternalUiLayoutRegistry.Register(adapterId, nameKey,
 				() => meter.Visible() && (!layoutEditing || drawnMeters.Contains(meter.Ui)), () => Bounds(meter), center => SetCenter(meter, center), getScale, setScale, Save, SetLayoutEditing);
 		}
 	}
@@ -419,18 +434,19 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		captured = null; finger = -1; moved = false;
 		if (savePosition) Save();
 	}
-	public override void OnWorldUnload() { Reset(); contactThisFrame = -1; consumedComputerClick = false; machineClick = null; difficultyHitPixels = Rectangle.Empty; }
+	public override void OnWorldUnload() { Reset(); ResetWorldUis(); ResetCodebreakerScroll(); contactThisFrame = -1; consumedComputerClick = consumedEnchantClick = false; machineClick = null; difficultyHitPixels = Rectangle.Empty; }
 	public override void Unload() {
-		Reset(); foreach (var hook in hooks) hook.Dispose(); hooks.Clear(); meters.Clear();
+		Reset(); UnloadWorldUis(); ResetCodebreakerScroll(); foreach (var hook in hooks) hook.Dispose(); hooks.Clear(); meters.Clear();
 		DifficultyAvailable = drewDifficulty = false;
 		isCalamityEnchanted = null;
 		drawStealth = null;
 		stealthAlpha = null;
 		charger = factory = null; machineClick = null; cellTexture = weaponTexture = null;
-		computerApi = null; enchantPanelHit = null; powerCellType = 0; consumedComputerClick = false;
+		computerApi = null; enchantPanelHit = null; enchantSlotApi = null; powerCellType = visGauntletType = 0; consumedComputerClick = consumedEnchantClick = false;
 		config = null; configType = null; save = null; contactThisFrame = -1; layoutEditing = false;
 		calamityPlayerType = calamityGlobalItemType = null; calamityPlayerIndex = -1;
 		getMeterPosLock = getConfigStealthMeter = getConfigChargeMeter = getConfigFlightBar = null; setMeterPosLock = null;
-		getRageEnabled = getAdrenalineEnabled = getWearingRogueArmor = getUsesCharge = null; getRogueStealthMax = null;
+		getRageEnabled = getAdrenalineEnabled = getWearingRogueArmor = getUsesCharge = getZoneSulphur = getZoneAbyssLayer1 = null;
+		getRogueStealthMax = getSulphWaterOpacity = null;
 	}
 }

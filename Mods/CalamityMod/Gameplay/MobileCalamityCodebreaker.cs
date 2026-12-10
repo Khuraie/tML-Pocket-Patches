@@ -24,9 +24,81 @@ public sealed partial class MobileCalamityUiSystem
 		internal float DrawScale;
 		internal Asset<Texture2D> DialogBackground;
 		internal Func<float> DialogProgress;
+		internal Func<float> GetDialogOffset, GetOptionsOffset;
+		internal Action<float> SetDialogOffset, SetOptionsOffset;
 	}
 	private static CodebreakerApi computerApi;
 	private static bool consumedComputerClick;
+	private static int cbScrollFinger = int.MinValue;
+	private static float cbScrollStartY, cbScrollLastY;
+	private static bool cbScrollActive, cbScrollInOptions, cbSuppressClick;
+
+	private static void ResetCodebreakerScroll()
+	{
+		cbScrollFinger = int.MinValue;
+		cbScrollActive = cbScrollInOptions = cbSuppressClick = false;
+	}
+
+	private static Rectangle CodebreakerDialogBounds()
+	{
+		var api = computerApi;
+		if (api?.DialogBackground?.Value is not Texture2D monitor) return Rectangle.Empty;
+		float progress = api.DialogProgress?.Invoke() ?? 1f;
+		if (progress == 0f) progress = 1f;
+		Vector2 full = monitor.Size() * (NativeCodebreakerScale() * 1.4f);
+		Vector2 size = full * new Vector2(Utils.Remap(progress, 0f, .5f, .085f, 1f), Utils.Remap(progress, .5f, 1f, .085f, 1f));
+		Vector2 center = new(PlayerInput.RealScreenWidth * .5f, (PlayerInput.RealScreenHeight + size.Y - full.Y) * .5f);
+		return Utils.CenteredRectangle(center, size);
+	}
+
+	private static bool ReadCodebreakerScroll(System.Collections.Generic.List<MobileTouchContact> contacts)
+	{
+		var api = computerApi;
+		if (api == null || !TryGetOpenCodebreaker(out _) || !api.InDialog()
+			|| (api.GetDialogOffset == null && api.GetOptionsOffset == null)) {
+			ResetCodebreakerScroll();
+			return false;
+		}
+		Rectangle monitor = CodebreakerDialogBounds();
+		if (monitor.IsEmpty) { ResetCodebreakerScroll(); return false; }
+
+		if (cbScrollFinger != int.MinValue) {
+			int idx = contacts.FindIndex(c => c.Id == cbScrollFinger);
+			if (idx < 0) { ResetCodebreakerScroll(); return false; }
+			var contact = contacts[idx];
+			float dy = contact.Position.Y - cbScrollLastY;
+			if (!cbScrollActive && MathF.Abs(contact.Position.Y - cbScrollStartY) >= 10f)
+				cbScrollActive = true;
+			if (cbScrollActive) {
+				cbSuppressClick = true;
+				if (cbScrollInOptions && api.GetOptionsOffset != null && api.SetOptionsOffset != null)
+					api.SetOptionsOffset(api.GetOptionsOffset() + dy);
+				else if (!cbScrollInOptions && api.GetDialogOffset != null && api.SetDialogOffset != null)
+					api.SetDialogOffset(api.GetDialogOffset() + dy);
+				cbScrollLastY = contact.Position.Y;
+				contacts.RemoveAt(idx);
+				if (contact.IsReleased) { cbScrollFinger = int.MinValue; cbScrollActive = false; }
+				return true;
+			}
+			cbScrollLastY = contact.Position.Y;
+			if (contact.IsReleased) ResetCodebreakerScroll();
+			return false;
+		}
+
+		for (int i = 0; i < contacts.Count; i++) {
+			var contact = contacts[i];
+			if (contact.Id < 0 || MobileJoystickInput.ButtonOwnsContact(contact.Id)
+				|| contact.State != Microsoft.Xna.Framework.Input.Touch.TouchLocationState.Pressed) continue;
+			if (!monitor.Contains(contact.Position.ToPoint())) continue;
+			cbScrollFinger = contact.Id;
+			cbScrollStartY = cbScrollLastY = contact.Position.Y;
+			cbScrollActive = false;
+			// Topic options sit in the lower ~45% of the communication monitor; dialogue history above.
+			cbScrollInOptions = contact.Position.Y >= monitor.Top + monitor.Height * .55f;
+			break;
+		}
+		return false;
+	}
 
 	private void RegisterCodebreaker(Mod calamity)
 	{
@@ -69,6 +141,16 @@ public sealed partial class MobileCalamityUiSystem
 		ModContent.RequestIfExists<Texture2D>(art + "DraedonContactPanel", out api.DialogBackground);
 		Type ui = api.Center.DeclaringType;
 		api.DialogProgress = ui.GetProperty("CommunicationPanelScale", Flags)?.GetMethod?.CreateDelegate<Func<float>>();
+		var dialogOff = ui.GetProperty("DialogVerticalOffset", Flags);
+		if (dialogOff?.PropertyType == typeof(float) && dialogOff.GetMethod?.IsStatic == true && dialogOff.SetMethod?.IsStatic == true) {
+			api.GetDialogOffset = dialogOff.GetMethod.CreateDelegate<Func<float>>();
+			api.SetDialogOffset = dialogOff.SetMethod.CreateDelegate<Action<float>>();
+		}
+		var optionsOff = ui.GetProperty("OptionsTextVerticalOffset", Flags);
+		if (optionsOff?.PropertyType == typeof(float) && optionsOff.GetMethod?.IsStatic == true && optionsOff.SetMethod?.IsStatic == true) {
+			api.GetOptionsOffset = optionsOff.GetMethod.CreateDelegate<Func<float>>();
+			api.SetOptionsOffset = optionsOff.SetMethod.CreateDelegate<Action<float>>();
+		}
 
 		Rectangle Defaults() => Utils.CenteredRectangle(new Vector2(500f, PlayerInput.RealScreenHeight * .5f + 115f),
 			api.Background.Value.Size() * NativeCodebreakerScale());
@@ -138,13 +220,7 @@ public sealed partial class MobileCalamityUiSystem
 		if (!api.InDialog()) return api.Bounds().Contains(point.ToPoint());
 		// Communication replaces the decrypter with its own centered monitor. Its top
 		// stays fixed while its width and height unfold in two stages.
-		if (api.DialogBackground?.Value is not Texture2D monitor) return false;
-		float progress = api.DialogProgress?.Invoke() ?? 1f;
-		if (progress == 0f) progress = 1f; // DisplayCommunicationPanel sets this on entry.
-		Vector2 full = monitor.Size() * (NativeCodebreakerScale() * 1.4f);
-		Vector2 size = full * new Vector2(Utils.Remap(progress, 0f, .5f, .085f, 1f), Utils.Remap(progress, .5f, 1f, .085f, 1f));
-		Vector2 center = new(PlayerInput.RealScreenWidth * .5f, (PlayerInput.RealScreenHeight + size.Y - full.Y) * .5f);
-		return Utils.CenteredRectangle(center, size).Contains(point.ToPoint());
+		return CodebreakerDialogBounds().Contains(point.ToPoint());
 	}
 
 	private static bool TryGetCodebreakerSlot(Vector2 pointer, out TileEntity entity, out bool schematic)
@@ -226,8 +302,9 @@ public sealed partial class MobileCalamityUiSystem
 
 	private static void DrawCodebreaker(Action<SpriteBatch> orig, SpriteBatch batch)
 	{
-		bool consumed = consumedComputerClick;
+		bool consumed = consumedComputerClick || cbSuppressClick;
 		consumedComputerClick = false;
+		if (!cbScrollActive) cbSuppressClick = false;
 		var api = computerApi;
 		bool mobileLayout = api?.Bounds != null && MobileJoystickConfig.Instance?.EnableMobileControls == true;
 		if (mobileLayout) {
