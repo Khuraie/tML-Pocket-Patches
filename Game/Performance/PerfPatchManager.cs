@@ -332,6 +332,31 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
+        foreach (IDisposable hook in GpuBandwidthFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in WorldRenderFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in EntityAndLightingFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in UiAndInventoryFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in SimulationAndWorldFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
         foreach (IDisposable hook in AsyncAudioDecodePatch.Install(config))
         {
             RegisterModHook(hook);

@@ -102,7 +102,8 @@ public sealed class PatchSession : IDisposable
         {
             // An invisible layer may stop consuming buffers. Keep pumping game-thread
             // uploads and callbacks without waiting for a swap or the display's vsync.
-            if (Environment.GetEnvironmentVariable("TML_BACKGROUND_MOD_LOAD") == "1")
+            if ((Terraria.Main.gameMenu || Performance.ModLoadFastPathPatch.IsLoadingOrSplash) &&
+                Environment.GetEnvironmentVariable("TML_BACKGROUND_MOD_LOAD") == "1")
             {
                 Thread.Sleep(16);
                 return;

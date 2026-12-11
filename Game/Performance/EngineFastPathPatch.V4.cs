@@ -79,6 +79,12 @@ internal static partial class EngineFastPathPatch
     private delegate void LiquidDrawNormalHook(LiquidDrawNormalOrig orig, LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, int waterStyle, float globalAlpha, bool isBackgroundDraw);
     private delegate void LiquidDrawShimmerOrig(LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, bool isBackgroundDraw);
     private delegate void LiquidDrawShimmerHook(LiquidDrawShimmerOrig orig, LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, bool isBackgroundDraw);
+    private delegate void TimeLoggerVoidOrig();
+    private delegate void TimeLoggerVoidHook(TimeLoggerVoidOrig orig);
+    private delegate void TimeLoggerIntOrig(int index);
+    private delegate void TimeLoggerIntHook(TimeLoggerIntOrig orig, int index);
+    private delegate void TimeLoggerIntDoubleOrig(int index, double timeElapsed);
+    private delegate void TimeLoggerIntDoubleHook(TimeLoggerIntDoubleOrig orig, int index, double timeElapsed);
 
     private readonly struct MapHeadCacheKey : IEquatable<MapHeadCacheKey>
     {
@@ -227,6 +233,10 @@ internal static partial class EngineFastPathPatch
     private static uint _lastLiquidScanTick;
     private static bool _hasLiquidScanCache;
 
+    // Batch 1 (#63): TimeLogger idle syscall gate
+    private static Func<bool>? _getTimeLoggerCurrentlyLogging;
+    private static Func<bool>? _getTimeLoggerStartNext;
+
     private static void InstallV4Wave2FastPaths(List<IDisposable> created, DetourConfig order, out bool mapHeadOk, out bool waterSkipOk)
     {
         mapHeadOk = TryInstallGroup("mapHeadCache", created, g => InstallMapHeadCache(g, order), ResetMapHeadState);
@@ -258,6 +268,7 @@ internal static partial class EngineFastPathPatch
         ResetAdjTilesState();
         ResetSceneEffectState();
         ResetLiquidDryState();
+        ResetTimeLoggerState();
     }
 
     // ---- Field/accessor IL emitters ----------------------------------------------------------
@@ -1219,5 +1230,78 @@ internal static partial class EngineFastPathPatch
         _hasLiquidScanCache = false;
         _lastLiquidDrawArea = default;
         _lastLiquidScanTick = 0;
+    }
+
+    // ---- Batch 1 (#63): TimeLogger idle syscall gate ----------------------------------------
+
+    private static Func<bool> EmitStaticBoolGetter(FieldInfo field)
+    {
+        var dm = new DynamicMethod(
+            $"EngineFast_GetStatic_{field.DeclaringType?.Name}_{field.Name}",
+            typeof(bool),
+            Type.EmptyTypes,
+            field.DeclaringType ?? typeof(TimeLogger),
+            skipVisibility: true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(OpCodes.Ldsfld, field);
+        il.Emit(OpCodes.Ret);
+        return (Func<bool>)dm.CreateDelegate(typeof(Func<bool>));
+    }
+
+    private static void InstallTimeLoggerIdleSkip(List<IDisposable> group, DetourConfig order)
+    {
+        FieldInfo? currentlyLogging = typeof(TimeLogger).GetField("currentlyLogging", AnyMember);
+        FieldInfo? startNext = typeof(TimeLogger).GetField("startLoggingNextFrame", AnyMember);
+        if (currentlyLogging is null || !currentlyLogging.IsStatic || currentlyLogging.FieldType != typeof(bool) ||
+            startNext is null || !startNext.IsStatic || startNext.FieldType != typeof(bool))
+        {
+            throw new InvalidOperationException("TimeLogger logging state fields not found");
+        }
+
+        _getTimeLoggerCurrentlyLogging = EmitStaticBoolGetter(currentlyLogging);
+        _getTimeLoggerStartNext = EmitStaticBoolGetter(startNext);
+
+        group.Add(new Hook(PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.NewDrawFrame)), (TimeLoggerVoidHook)OnTimeLoggerVoid, order));
+        group.Add(new Hook(PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.EndDrawFrame)), (TimeLoggerVoidHook)OnTimeLoggerVoid, order));
+        group.Add(new Hook(PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.DetailedDrawReset)), (TimeLoggerVoidHook)OnTimeLoggerVoid, order));
+        group.Add(new Hook(PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.DetailedDrawTime), typeof(int)), (TimeLoggerIntHook)OnTimeLoggerInt, order));
+        group.Add(new Hook(PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.DrawTime), typeof(int), typeof(double)), (TimeLoggerIntDoubleHook)OnTimeLoggerIntDouble, order));
+        group.Add(new Hook(PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.RenderTime), typeof(int), typeof(double)), (TimeLoggerIntDoubleHook)OnTimeLoggerIntDouble, order));
+        group.Add(new Hook(PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.LightingTime), typeof(int), typeof(double)), (TimeLoggerIntDoubleHook)OnTimeLoggerIntDouble, order));
+    }
+
+    private static bool IsTimeLoggerNeeded() =>
+        Main.showFrameRate ||
+        (_getTimeLoggerCurrentlyLogging is not null && _getTimeLoggerCurrentlyLogging()) ||
+        (_getTimeLoggerStartNext is not null && _getTimeLoggerStartNext());
+
+    private static void OnTimeLoggerVoid(TimeLoggerVoidOrig orig)
+    {
+        if (IsTimeLoggerNeeded())
+        {
+            orig();
+        }
+    }
+
+    private static void OnTimeLoggerInt(TimeLoggerIntOrig orig, int index)
+    {
+        if (IsTimeLoggerNeeded())
+        {
+            orig(index);
+        }
+    }
+
+    private static void OnTimeLoggerIntDouble(TimeLoggerIntDoubleOrig orig, int index, double timeElapsed)
+    {
+        if (IsTimeLoggerNeeded())
+        {
+            orig(index, timeElapsed);
+        }
+    }
+
+    private static void ResetTimeLoggerState()
+    {
+        _getTimeLoggerCurrentlyLogging = null;
+        _getTimeLoggerStartNext = null;
     }
 }

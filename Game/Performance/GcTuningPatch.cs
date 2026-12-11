@@ -26,6 +26,8 @@ internal static class GcTuningPatch
 
     private const long MinForcedBoundaryIntervalMs = 1000;
     private const long MinSoftBoundaryIntervalMs = 5000;
+    private const long MinPauseCollectIntervalMs = 30000;
+    private const long MinPauseHeapGrowthBytes = 64L * 1024L * 1024L;
     private const long MemoryPressureCheckIntervalMs = 30000;
     private const long MinEmergencyHeapFloorBytes = 384L * 1024L * 1024L;
     private const long MaxEmergencyHeapFloorBytes = 6144L * 1024L * 1024L;
@@ -37,6 +39,7 @@ internal static class GcTuningPatch
     private static bool _latencyModeSupported = true;
     private static long _lastCollectTickMs;
     private static long _lastCompactCollectTickMs;
+    private static long _lastCollectHeapBytes;
     private static long _lastPressureCheckTickMs;
     private static uint _pressureCheckTicks;
 
@@ -85,6 +88,7 @@ internal static class GcTuningPatch
                 _latencyModeSupported = allowSustainedLowLatency;
                 _lastCollectTickMs = 0;
                 _lastCompactCollectTickMs = 0;
+                _lastCollectHeapBytes = 0;
             }
 
             Console.WriteLine(
@@ -215,9 +219,27 @@ internal static class GcTuningPatch
                 else
                 {
                     RestoreInteractiveLocked(inMenu ? "menu-transition" : "pause-transition");
-                    shouldCollect = true;
-                    forceCollect = inMenu;
-                    collectReason = inMenu ? "menu-transition" : "pause-transition";
+                    if (inMenu)
+                    {
+                        shouldCollect = true;
+                        forceCollect = true;
+                        collectReason = "menu-transition";
+                    }
+                    else
+                    {
+                        GCMemoryInfo info = GC.GetGCMemoryInfo();
+                        if (ShouldCollectOnPause(
+                                Environment.TickCount64,
+                                _lastCollectTickMs,
+                                info.HeapSizeBytes,
+                                _lastCollectHeapBytes,
+                                info.TotalAvailableMemoryBytes))
+                        {
+                            shouldCollect = true;
+                            forceCollect = false;
+                            collectReason = "pause-transition";
+                        }
+                    }
                 }
             }
         }
@@ -376,6 +398,31 @@ internal static class GcTuningPatch
         return true;
     }
 
+    internal static bool ShouldCollectOnPause(
+        long nowMs,
+        long lastCollectMs,
+        long currentHeapBytes,
+        long lastBaselineHeapBytes,
+        long totalAvailableMemoryBytes)
+    {
+        if (lastCollectMs != 0 && nowMs - lastCollectMs < MinPauseCollectIntervalMs)
+        {
+            return false;
+        }
+
+        if (currentHeapBytes >= ComputeEmergencyHeapFloorBytes(totalAvailableMemoryBytes))
+        {
+            return true;
+        }
+
+        if (totalAvailableMemoryBytes > 0 && currentHeapBytes >= (totalAvailableMemoryBytes / 100L) * 50L)
+        {
+            return true;
+        }
+
+        return lastBaselineHeapBytes <= 0 || currentHeapBytes - lastBaselineHeapBytes >= MinPauseHeapGrowthBytes;
+    }
+
     internal static long ComputeEmergencyHeapFloorBytes(long totalAvailableMemoryBytes)
     {
         if (totalAvailableMemoryBytes <= 0)
@@ -438,11 +485,13 @@ internal static class GcTuningPatch
             // Single compacting Gen2+LOH pass at loading boundaries; avoids double stop-the-world stalls.
             GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            Volatile.Write(ref _lastCollectHeapBytes, GC.GetTotalMemory(false));
             Console.WriteLine($"[MobilePerfGC] Triggered blocking compacting Gen2+LOH collect ({reason}); latency={GCSettings.LatencyMode}.");
             return;
         }
 
         GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+        Volatile.Write(ref _lastCollectHeapBytes, GC.GetTotalMemory(false));
         Console.WriteLine($"[MobilePerfGC] Triggered non-blocking Gen2 optimized collect ({reason}); latency={GCSettings.LatencyMode}.");
     }
 }

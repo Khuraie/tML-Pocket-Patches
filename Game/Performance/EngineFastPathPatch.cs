@@ -85,6 +85,7 @@ internal static partial class EngineFastPathPatch
         InstallV4Wave3FastPaths(created, order, out bool locksOk, out bool pylonOk, out bool chromaOk, out bool adjOk, out bool sceneOk);
         bool cloudSwapOk = TryInstallGroup("cloudSwapNoClone", created, group => InstallCloudSwapFastPath(group, order), static () => { });
         InstallV6StabilityFastPaths(created, order, out bool worldBossOk, out bool liquidDryOk);
+        bool timeLoggerOk = TryInstallGroup("timeLoggerIdleSkip", created, group => InstallTimeLoggerIdleSkip(group, order), ResetTimeLoggerState);
 
         if (created.Count > 0)
         {
@@ -101,7 +102,8 @@ internal static partial class EngineFastPathPatch
                 $"sceneEffectCadence={(sceneOk ? "on" : "off")}, " +
                 $"cloudSwap={(cloudSwapOk ? "on" : "off")}, " +
                 $"worldBossThrottle={(worldBossOk ? "on" : "off")}, " +
-                $"liquidDrySkip={(liquidDryOk ? "on" : "off")}.");
+                $"liquidDrySkip={(liquidDryOk ? "on" : "off")}, " +
+                $"timeLoggerIdleSkip={(timeLoggerOk ? "on" : "off")}.");
         }
 
         return created;

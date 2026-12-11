@@ -162,6 +162,7 @@ internal static class ModLoadFastPathPatch
                 new Hook(Method(typeof(Main), "TickLoadProcess"), (TickLoadProcessHook)OnTickLoadProcess, outerOrder),
                 new Hook(Method(typeof(Main), "DrawSplash", typeof(GameTime)), (DrawSplashHook)OnDrawSplash, outerOrder),
             };
+            created.AddRange(IoAndAssetLoadFastPathPatch.Install());
 
             lock (SyncLock)
             {

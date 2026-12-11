@@ -1,0 +1,635 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+using MonoMod.RuntimeDetour;
+using Terraria;
+using Terraria.GameContent;
+using Terraria.GameContent.Liquid;
+using Terraria.GameInput;
+using Terraria.Graphics.Light;
+using Terraria.Graphics.Shaders;
+using Terraria.ModLoader;
+
+namespace MobileLauncher.Patches.Performance;
+
+/// <summary>
+/// Reduces per-frame entity, particle, water-mask, and dynamic-light overhead during boss fights
+/// and busy scenes across all Android devices:
+/// <list type="bullet">
+/// <item><c>#24 Main.DrawDust</c>: hoists loop-invariant <c>Lighting.GetColor</c> out of 10-step
+/// dust trail loops and buckets shader-bearing dusts by <see cref="ArmorShaderData"/> to minimize
+/// <see cref="SpriteBatch"/> Immediate-mode flushes.</item>
+/// <item><c>#30 LiquidRenderer.SetWaveMaskData</c>: generation-gates GPU texture uploads so
+/// <c>WaterShaderData.StepLiquids</c> skips redundant ~150 KiB <c>Texture2D.SetData</c> uploads
+/// when <c>LiquidRenderer.PrepareDraw</c> has not produced new mask data.</item>
+/// <item><c>#32 Main.DrawItems</c>: skips offscreen world items (&gt;256 px outside viewport) before
+/// texture/lighting/mod draw callbacks.</item>
+/// <item><c>#42 LightingEngine.AddLight</c>: drops sub-visible (&lt;=0.0185f) and far-offscreen
+/// dynamic light emissions before appending to <c>_perFrameLights</c>.</item>
+/// <item><c>#64 Main.DrawProjectiles</c>: buckets dyed minions/pets/grapples by desired shader ID
+/// so interleaved dyed &amp; undyed projectiles stop thrashing <see cref="SpriteBatch"/> Begin/End.</item>
+/// </list>
+/// </summary>
+internal static class EntityAndLightingFastPathPatch
+{
+    private const BindingFlags AnyFlags =
+        BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+    private const float ItemCullPaddingPx = 256f;
+    private const float LightMinThreshold = 0.0185f;
+    private const int LightAreaPaddingTiles = 40;
+
+    private delegate void MainNoArgOrig(Main self);
+    private delegate void MainNoArgHook(MainNoArgOrig orig, Main self);
+    private delegate void DrawItemDelegate(Main self, Item item, int whoami);
+    private delegate void DrawProjDelegate(Main self, int i);
+
+    private delegate void PrepareDrawOrig(LiquidRenderer self, Rectangle drawArea);
+    private delegate void PrepareDrawHook(PrepareDrawOrig orig, LiquidRenderer self, Rectangle drawArea);
+    private delegate void SetWaveMaskDataOrig(LiquidRenderer self, ref Texture2D texture);
+    private delegate void SetWaveMaskDataHook(SetWaveMaskDataOrig orig, LiquidRenderer self, ref Texture2D texture);
+
+    private delegate void AddLightOrig(LightingEngine self, int x, int y, Vector3 color);
+    private delegate void AddLightHook(AddLightOrig orig, LightingEngine self, int x, int y, Vector3 color);
+
+    // ---- #24 DrawDust reusable shader bucket ----
+    private static int[] _shadedDustIndices = new int[256];
+    private static ArmorShaderData[] _shadedDustShaders = new ArmorShaderData[256];
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "Draw")]
+    private static extern void CallModDustDraw(ModDust modDust, Dust dust, Color alpha, float scale);
+
+    // ---- #30 LiquidRenderer wave mask generation gate ----
+    private sealed class WaveGenBox
+    {
+        public long Generation;
+    }
+
+    private static readonly ConditionalWeakTable<Texture2D, WaveGenBox> WaveTextureGens = new();
+    private static long _waveMaskGeneration;
+
+    // ---- #32 & #64 Main delegates ----
+    private static DrawItemDelegate? _drawItem;
+    private static DrawProjDelegate? _drawProj;
+    private static readonly int[] ShadedProjIndices = new int[1000];
+    private static readonly int[] ShadedProjShaders = new int[1000];
+
+    // ---- #42 LightingEngine accessors ----
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeProcessedArea")]
+    private static extern ref Rectangle LightingActiveAreaRef(LightingEngine engine);
+
+    internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        var created = new List<IDisposable>();
+        ResetState();
+
+        var order = new DetourConfig("app.com.tmlpocket.perf.entitylight", priority: 900);
+
+        bool dustOk = TryInstallDrawDust(created, order);
+        bool waveOk = TryInstallWaveMaskGate(created, order);
+        bool itemsOk = TryInstallDrawItemsCull(created, order);
+        bool lightOk = TryInstallAddLightCull(created, order);
+        bool projOk = TryInstallDrawProjectilesBucket(created, order);
+
+        if (created.Count > 0)
+        {
+            created.Insert(0, new StateResetDisposable());
+            Console.WriteLine(
+                $"[MobilePerfEntityLight] Active: dustBucket={(dustOk ? "on" : "off")}, " +
+                $"waveMaskGate={(waveOk ? "on" : "off")}, " +
+                $"itemCull={(itemsOk ? "on" : "off")}, " +
+                $"addLightCull={(lightOk ? "on" : "off")}, " +
+                $"projShaderBucket={(projOk ? "on" : "off")}.");
+        }
+
+        return created;
+    }
+
+    // =========================================================================
+    // #24: Main.DrawDust shader bucketing & hoisted Lighting.GetColor
+    // =========================================================================
+
+    private static bool TryInstallDrawDust(List<IDisposable> created, DetourConfig order)
+    {
+        try
+        {
+            MethodInfo? drawDust = typeof(Main).GetMethod("DrawDust", AnyFlags, null, Type.EmptyTypes, null);
+            MethodInfo? modDustDraw = typeof(ModDust).GetMethod(
+                "Draw", AnyFlags, null, new[] { typeof(Dust), typeof(Color), typeof(float) }, null);
+            if (drawDust is null || modDustDraw is null || HasExternalHooks(drawDust))
+            {
+                return false;
+            }
+
+            created.Add(new Hook(drawDust, (MainNoArgHook)OnDrawDust, order));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfEntityLight] dustBucket skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void OnDrawDust(MainNoArgOrig orig, Main self)
+    {
+        Vector2 screenPosition = Main.screenPosition;
+        int minX = (int)screenPosition.X - 1000;
+        int minY = (int)screenPosition.Y - 1050;
+        int maxX = minX + Main.screenWidth + 2000;
+        int maxY = minY + Main.screenHeight + 2100;
+
+        SpriteBatch sb = Main.spriteBatch;
+        Texture2D dustTex = TextureAssets.Dust.Value;
+        Dust[] dusts = Main.dust;
+        int limit = Math.Min(Main.maxDustToDraw, dusts.Length);
+        int shadedCount = 0;
+
+        sb.Begin(
+            SpriteSortMode.Deferred,
+            BlendState.AlphaBlend,
+            SamplerState.PointClamp,
+            DepthStencilState.None,
+            RasterizerState.CullNone,
+            null,
+            Main.Transform);
+
+        for (int i = 0; i < limit; i++)
+        {
+            Dust dust = dusts[i];
+            if (!dust.active)
+            {
+                continue;
+            }
+
+            int dx = (int)dust.position.X;
+            int dy = (int)dust.position.Y;
+            if (dx + 4 <= minX || dx >= maxX || dy + 4 <= minY || dy >= maxY)
+            {
+                dust.active = false;
+                continue;
+            }
+
+            ArmorShaderData? shader = dust.shader;
+            if (shader is not null)
+            {
+                if (shadedCount >= _shadedDustIndices.Length)
+                {
+                    int nextCap = _shadedDustIndices.Length * 2;
+                    Array.Resize(ref _shadedDustIndices, nextCap);
+                    Array.Resize(ref _shadedDustShaders, nextCap);
+                }
+
+                _shadedDustIndices[shadedCount] = i;
+                _shadedDustShaders[shadedCount] = shader;
+                shadedCount++;
+                continue;
+            }
+
+            DrawSingleDust(sb, dustTex, dust, screenPosition);
+        }
+
+        sb.End();
+
+        if (shadedCount > 0)
+        {
+            // Group shaded dusts by ArmorShaderData reference so each unique shader uses one Immediate batch.
+            for (int i = 0; i < shadedCount; i++)
+            {
+                ArmorShaderData? shader = _shadedDustShaders[i];
+                if (shader is null)
+                {
+                    continue;
+                }
+
+                sb.Begin(
+                    SpriteSortMode.Immediate,
+                    BlendState.AlphaBlend,
+                    SamplerState.PointClamp,
+                    DepthStencilState.None,
+                    RasterizerState.CullNone,
+                    null,
+                    Main.Transform);
+                shader.Apply(null);
+
+                for (int j = i; j < shadedCount; j++)
+                {
+                    if (!ReferenceEquals(_shadedDustShaders[j], shader))
+                    {
+                        continue;
+                    }
+
+                    _shadedDustShaders[j] = null!;
+                    DrawSingleDust(sb, dustTex, dusts[_shadedDustIndices[j]], screenPosition);
+                }
+
+                sb.End();
+            }
+        }
+
+        Main.pixelShader.CurrentTechnique.Passes[0].Apply();
+        TimeLogger.DetailedDrawTime(25);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void DrawSingleDust(SpriteBatch sb, Texture2D dustTex, Dust dust, Vector2 screenPosition)
+    {
+        float scale = dust.GetVisualScale();
+        int type = dust.type;
+
+        // Hoist Lighting.GetColor once per dust instead of repeating up to 11x inside trail loops.
+        Color baseLight = Lighting.GetColor((int)((double)dust.position.X + 4.0) / 16, (int)((double)dust.position.Y + 4.0) / 16);
+
+        if ((type >= 130 && type <= 134) ||
+            type == 278 ||
+            (type >= 219 && type <= 223 && dust.fadeIn == 0f) ||
+            ((type == 226 || type == 272) && dust.fadeIn == 0f))
+        {
+            float count = (Math.Abs(dust.velocity.X) + Math.Abs(dust.velocity.Y)) * 3f;
+            if (count > 10f) count = 10f;
+            Color trailColor = dust.GetAlpha(baseLight);
+            Vector2 origin4 = new Vector2(4f, 4f);
+            Vector2 basePos = dust.position - screenPosition;
+            Vector2 vel = dust.velocity;
+            for (int t = 0; (float)t < count; t++)
+            {
+                float trailScale = dust.scale * (1f - t * 0.1f);
+                sb.Draw(dustTex, basePos - vel * t, dust.frame, trailColor, dust.rotation, origin4, trailScale, SpriteEffects.None, 0f);
+            }
+        }
+        else if (type == 264 && dust.fadeIn == 0f)
+        {
+            float count = (Math.Abs(dust.velocity.X) + Math.Abs(dust.velocity.Y)) * 10f;
+            if (count > 10f) count = 10f;
+            Color alphaColor = dust.GetAlpha(baseLight) * 0.3f;
+            Color tintedColor = dust.GetColor(alphaColor);
+            Vector2 origin5 = new Vector2(5f, 5f);
+            Vector2 basePos = dust.position - screenPosition;
+            Vector2 vel = dust.velocity;
+            for (int t = 0; (float)t < count; t++)
+            {
+                Vector2 pos = basePos - vel * t;
+                float trailScale = dust.scale * (1f - t * 0.1f);
+                sb.Draw(dustTex, pos, dust.frame, alphaColor, dust.rotation, origin5, trailScale, SpriteEffects.None, 0f);
+                sb.Draw(dustTex, pos, dust.frame, tintedColor, dust.rotation, origin5, trailScale, SpriteEffects.None, 0f);
+            }
+        }
+
+        Color newColor = (type == 6 || type == 15 || (type >= 59 && type <= 64)) ? Color.White : baseLight;
+        newColor = dust.GetAlpha(newColor);
+        if (type == 213)
+        {
+            scale = 1f;
+        }
+
+        ModDust? modDust = DustLoader.GetDust(type);
+        if (modDust is not null)
+        {
+            if (modDust.PreDraw(dust))
+            {
+                CallModDustDraw(modDust, dust, newColor, scale);
+            }
+
+            if (newColor == Color.Black)
+            {
+                dust.active = false;
+            }
+
+            return;
+        }
+
+        Vector2 drawPos = dust.position - screenPosition;
+        float visualRot = dust.GetVisualRotation();
+        Vector2 origin = new Vector2(4f, 4f);
+        sb.Draw(dustTex, drawPos, dust.frame, newColor, visualRot, origin, scale, SpriteEffects.None, 0f);
+        if (dust.color.PackedValue != 0)
+        {
+            Color overlay = dust.GetColor(newColor);
+            if (overlay.PackedValue != 0)
+            {
+                sb.Draw(dustTex, drawPos, dust.frame, overlay, visualRot, origin, scale, SpriteEffects.None, 0f);
+            }
+        }
+
+        if (newColor == Color.Black)
+        {
+            dust.active = false;
+        }
+    }
+
+    // =========================================================================
+    // #30: Generation-gated LiquidRenderer.SetWaveMaskData upload skip
+    // =========================================================================
+
+    private static bool TryInstallWaveMaskGate(List<IDisposable> created, DetourConfig order)
+    {
+        try
+        {
+            MethodInfo? prepareDraw = typeof(LiquidRenderer).GetMethod(
+                nameof(LiquidRenderer.PrepareDraw), AnyFlags, null, new[] { typeof(Rectangle) }, null);
+            MethodInfo? setWaveMask = typeof(LiquidRenderer).GetMethod(
+                nameof(LiquidRenderer.SetWaveMaskData), AnyFlags, null, new[] { typeof(Texture2D).MakeByRefType() }, null);
+            if (prepareDraw is null || setWaveMask is null || HasExternalHooks(setWaveMask))
+            {
+                return false;
+            }
+
+            created.Add(new Hook(prepareDraw, (PrepareDrawHook)OnLiquidPrepareDraw, order));
+            created.Add(new Hook(setWaveMask, (SetWaveMaskDataHook)OnSetWaveMaskData, order));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfEntityLight] waveMaskGate skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void OnLiquidPrepareDraw(PrepareDrawOrig orig, LiquidRenderer self, Rectangle drawArea)
+    {
+        orig(self, drawArea);
+        _waveMaskGeneration++;
+    }
+
+    private static void OnSetWaveMaskData(SetWaveMaskDataOrig orig, LiquidRenderer self, ref Texture2D texture)
+    {
+        long gen = _waveMaskGeneration;
+        if (gen > 0 && texture is not null && !texture.IsDisposed)
+        {
+            Rectangle area = self.GetCachedDrawArea();
+            if (texture.Width >= area.Height && texture.Height >= area.Width)
+            {
+                WaveGenBox box = WaveTextureGens.GetOrCreateValue(texture);
+                if (box.Generation == gen)
+                {
+                    return;
+                }
+            }
+        }
+
+        orig(self, ref texture);
+        if (texture is not null && !texture.IsDisposed)
+        {
+            WaveTextureGens.GetOrCreateValue(texture).Generation = gen;
+        }
+    }
+
+    // =========================================================================
+    // #32: Offscreen item culling in Main.DrawItems
+    // =========================================================================
+
+    private static bool TryInstallDrawItemsCull(List<IDisposable> created, DetourConfig order)
+    {
+        try
+        {
+            MethodInfo? drawItems = typeof(Main).GetMethod(nameof(Main.DrawItems), AnyFlags, null, Type.EmptyTypes, null);
+            MethodInfo? drawItem = typeof(Main).GetMethod("DrawItem", AnyFlags, null, new[] { typeof(Item), typeof(int) }, null);
+            if (drawItems is null || drawItem is null || HasExternalHooks(drawItems))
+            {
+                return false;
+            }
+
+            _drawItem = (DrawItemDelegate)Delegate.CreateDelegate(typeof(DrawItemDelegate), drawItem);
+            created.Add(new Hook(drawItems, (MainNoArgHook)OnDrawItems, order));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfEntityLight] itemCull skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void OnDrawItems(MainNoArgOrig orig, Main self)
+    {
+        Vector2 screenPos = Main.screenPosition;
+        float minX = screenPos.X - ItemCullPaddingPx;
+        float minY = screenPos.Y - ItemCullPaddingPx;
+        float maxX = screenPos.X + Main.screenWidth + ItemCullPaddingPx;
+        float maxY = screenPos.Y + Main.screenHeight + ItemCullPaddingPx;
+
+        Item[] items = Main.item;
+        DrawItemDelegate drawItem = _drawItem!;
+        for (int i = 0; i < 400; i++)
+        {
+            Item item = items[i];
+            if (!item.active || item.IsAir)
+            {
+                continue;
+            }
+
+            if (item.position.X + item.width < minX ||
+                item.position.X > maxX ||
+                item.position.Y + item.height < minY ||
+                item.position.Y > maxY)
+            {
+                continue;
+            }
+
+            drawItem(self, item, i);
+        }
+    }
+
+    // =========================================================================
+    // #42: LightingEngine.AddLight sub-visible & offscreen rejection
+    // =========================================================================
+
+    private static bool TryInstallAddLightCull(List<IDisposable> created, DetourConfig order)
+    {
+        try
+        {
+            Type leType = typeof(LightingEngine);
+            MethodInfo? addLight = leType.GetMethod(
+                nameof(LightingEngine.AddLight),
+                AnyFlags,
+                null,
+                new[] { typeof(int), typeof(int), typeof(Vector3) },
+                null);
+            if (addLight is null || HasExternalHooks(addLight) ||
+                leType.GetField("_activeProcessedArea", AnyFlags) is null)
+            {
+                return false;
+            }
+
+            created.Add(new Hook(addLight, (AddLightHook)OnAddLight, order));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfEntityLight] addLightCull skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    internal static bool ShouldRejectLight(int x, int y, Vector3 color, Rectangle activeArea)
+    {
+        if (color.X <= LightMinThreshold && color.Y <= LightMinThreshold && color.Z <= LightMinThreshold)
+        {
+            return true;
+        }
+
+        if (activeArea.Width > 0 && activeArea.Height > 0)
+        {
+            if (x < activeArea.X - LightAreaPaddingTiles ||
+                x >= activeArea.X + activeArea.Width + LightAreaPaddingTiles ||
+                y < activeArea.Y - LightAreaPaddingTiles ||
+                y >= activeArea.Y + activeArea.Height + LightAreaPaddingTiles)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void OnAddLight(AddLightOrig orig, LightingEngine self, int x, int y, Vector3 color)
+    {
+        if (ShouldRejectLight(x, y, color, LightingActiveAreaRef(self)))
+        {
+            return;
+        }
+
+        orig(self, x, y, color);
+    }
+
+    // =========================================================================
+    // #64: Main.DrawProjectiles shader bucketing for dyed minions/pets/grapples
+    // =========================================================================
+
+    private static bool TryInstallDrawProjectilesBucket(List<IDisposable> created, DetourConfig order)
+    {
+        try
+        {
+            MethodInfo? drawProjs = typeof(Main).GetMethod("DrawProjectiles", AnyFlags, null, Type.EmptyTypes, null);
+            MethodInfo? drawProj = typeof(Main).GetMethod("DrawProj", AnyFlags, null, new[] { typeof(int) }, null);
+            if (drawProjs is null || drawProj is null || HasExternalHooks(drawProjs))
+            {
+                return false;
+            }
+
+            _drawProj = (DrawProjDelegate)Delegate.CreateDelegate(typeof(DrawProjDelegate), drawProj);
+            created.Add(new Hook(drawProjs, (MainNoArgHook)OnDrawProjectiles, order));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfEntityLight] projShaderBucket skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void OnDrawProjectiles(MainNoArgOrig orig, Main self)
+    {
+        PlayerInput.SetZoom_MouseInWorld();
+        Main.spriteBatch.Begin(
+            SpriteSortMode.Deferred,
+            BlendState.AlphaBlend,
+            Main.DefaultSamplerState,
+            DepthStencilState.None,
+            Main.Rasterizer,
+            null,
+            Main.Transform);
+
+        Main.CurrentDrawnEntity = null;
+        Main.CurrentDrawnEntityShader = 0;
+
+        Projectile[] projectiles = Main.projectile;
+        DrawProjDelegate drawProj = _drawProj!;
+        bool ignoreErrors = Main.ignoreErrors;
+        int shadedCount = 0;
+
+        for (int i = 0; i < 1000; i++)
+        {
+            Projectile p = projectiles[i];
+            if (!p.active || p.type <= 0 || p.hide)
+            {
+                continue;
+            }
+
+            int shader = Main.GetProjectileDesiredShader(p);
+            if (shader != 0)
+            {
+                ShadedProjIndices[shadedCount] = i;
+                ShadedProjShaders[shadedCount] = shader;
+                shadedCount++;
+                continue;
+            }
+
+            DrawOneProjectile(self, drawProj, projectiles, i, ignoreErrors);
+        }
+
+        if (shadedCount > 1)
+        {
+            // Stable insertion sort by shader ID (typically <30 dyed minions/pets/grapples).
+            for (int i = 1; i < shadedCount; i++)
+            {
+                int idxKey = ShadedProjIndices[i];
+                int shaderKey = ShadedProjShaders[i];
+                int j = i - 1;
+                while (j >= 0 && ShadedProjShaders[j] > shaderKey)
+                {
+                    ShadedProjIndices[j + 1] = ShadedProjIndices[j];
+                    ShadedProjShaders[j + 1] = ShadedProjShaders[j];
+                    j--;
+                }
+
+                ShadedProjIndices[j + 1] = idxKey;
+                ShadedProjShaders[j + 1] = shaderKey;
+            }
+        }
+
+        for (int i = 0; i < shadedCount; i++)
+        {
+            DrawOneProjectile(self, drawProj, projectiles, ShadedProjIndices[i], ignoreErrors);
+        }
+
+        Main.CurrentDrawnEntity = null;
+        Main.CurrentDrawnEntityShader = 0;
+        Main.spriteBatch.End();
+        TimeLogger.DetailedDrawTime(20);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void DrawOneProjectile(Main self, DrawProjDelegate drawProj, Projectile[] projectiles, int index, bool ignoreErrors)
+    {
+        if (!ignoreErrors)
+        {
+            drawProj(self, index);
+            return;
+        }
+
+        try
+        {
+            drawProj(self, index);
+        }
+        catch (Exception ex)
+        {
+            TimeLogger.DrawException(ex);
+            projectiles[index].active = false;
+        }
+    }
+
+    // ---- Helpers & cleanup ------------------------------------------------------------------
+
+    private static bool HasExternalHooks(MethodInfo method)
+    {
+        IlInspectionResult info = IlConflictGuard.Inspect(method);
+        return info.HasExternalDetours || info.HasExternalILHooks;
+    }
+
+    private static void ResetState()
+    {
+        _waveMaskGeneration = 0;
+        Array.Clear(_shadedDustShaders, 0, _shadedDustShaders.Length);
+    }
+
+    private sealed class StateResetDisposable : IDisposable
+    {
+        public void Dispose() => ResetState();
+    }
+}
