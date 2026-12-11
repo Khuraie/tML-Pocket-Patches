@@ -135,8 +135,8 @@ internal static class WorldRenderFastPathPatch
     private static extern ref Tilemap WallDrawingTileArrayRef(WallDrawing self);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_shouldShowInvisibleWalls")]
     private static extern ref bool WallDrawingShowInvisibleRef(WallDrawing self);
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_glowPaintColors")]
-    private static extern ref VertexColors WallDrawingGlowPaintRef(WallDrawing self);
+    [UnsafeAccessor(UnsafeAccessorKind.StaticField, Name = "_glowPaintColors")]
+    private static extern ref VertexColors WallDrawingGlowPaintRef(WallDrawing? self);
 
     private static WallGetTileDrawTextureDelegate? _wallGetTileDrawTexture;
 
@@ -653,10 +653,12 @@ internal static class WorldRenderFastPathPatch
             MethodInfo? drawWalls = wdType.GetMethod(nameof(WallDrawing.DrawWalls), AnyFlags, null, Type.EmptyTypes, null);
             MethodInfo? getTex = wdType.GetMethod(
                 "GetTileDrawTexture", AnyFlags, null, new[] { typeof(Tile), typeof(int), typeof(int) }, null);
+            const BindingFlags InstNonPublic = BindingFlags.Instance | BindingFlags.NonPublic;
+            const BindingFlags StatNonPublic = BindingFlags.Static | BindingFlags.NonPublic;
             if (drawWalls is null || getTex is null || HasExternalHooks(drawWalls) ||
-                wdType.GetField("_tileArray", AnyFlags) is null ||
-                wdType.GetField("_shouldShowInvisibleWalls", AnyFlags) is null ||
-                wdType.GetField("_glowPaintColors", AnyFlags) is null)
+                wdType.GetField("_tileArray", InstNonPublic)?.FieldType != typeof(Tilemap) ||
+                wdType.GetField("_shouldShowInvisibleWalls", InstNonPublic)?.FieldType != typeof(bool) ||
+                wdType.GetField("_glowPaintColors", StatNonPublic)?.FieldType != typeof(VertexColors))
             {
                 return false;
             }
@@ -772,7 +774,7 @@ internal static class WorldRenderFastPathPatch
         int yEnd = lastY + padY - overdraw.Y;
 
         bool showInvisibleWalls = WallDrawingShowInvisibleRef(self);
-        VertexColors glowPaintColors = WallDrawingGlowPaintRef(self);
+        VertexColors glowPaintColors = WallDrawingGlowPaintRef(null);
         bool notRetro = Lighting.NotRetro;
         bool[] wallLight = Main.wallLight;
         byte[] wallFrame = Main.wallFrame;
