@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
+using System.Threading.Tasks;
 using MobileLauncher.Bootstrap.Platform;
 using MonoMod.RuntimeDetour;
 using Terraria;
@@ -151,7 +152,7 @@ public static class PerfPatchManager
 
     private static void OnModContentLoad(LoadOrig orig, CancellationToken token)
     {
-        ClearModHooks();
+        OnGameThread(ClearModHooks);
 
         if (!Main.dedServ)
         {
@@ -201,14 +202,41 @@ public static class PerfPatchManager
         }
 
         SyncGcTuning(config);
-        InstallModLifecyclePatches(config);
+        OnGameThread(() => InstallModLifecyclePatches(config));
         Console.WriteLine($"[MobilePerfSuite] ModContent.Load synced: {config.ToSummary()}.");
     }
 
     private static bool OnModLoaderUnload(UnloadOrig orig)
     {
-        ClearModHooks();
+        OnGameThread(ClearModHooks);
         return orig();
+    }
+
+    // ModContent.Load and ModLoader.Unload run on a worker thread while the main thread still
+    // calls Main.DoDraw/DoUpdate/NPC methods; marshal detour installs/disposals onto the main
+    // thread so MonoMod trampolines cannot race with active calls.
+    private static void OnGameThread(Action action)
+    {
+        if (Main.dedServ || Program.IsMainThread || Main.instance == null)
+        {
+            action();
+            return;
+        }
+
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Main.QueueMainThreadAction(() =>
+        {
+            try
+            {
+                action();
+                completed.SetResult();
+            }
+            catch (Exception error)
+            {
+                completed.SetException(error);
+            }
+        });
+        completed.Task.GetAwaiter().GetResult();
     }
 
     private static void SyncGcTuning(PerfConfig config)
@@ -305,6 +333,11 @@ public static class PerfPatchManager
         }
 
         foreach (IDisposable hook in AsyncAudioDecodePatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in ShaderWarmupPatch.Install(config))
         {
             RegisterModHook(hook);
         }
