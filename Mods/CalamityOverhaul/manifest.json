@@ -1,0 +1,11 @@
+[
+  {
+    "id": "touch-calamityoverhaul-legend-tooltip",
+    "scope": "mod",
+    "name": "传奇武器说明卡",
+    "description": "让灾厄大修的传奇武器说明卡适应手机版物品详情面板。",
+    "version": "1",
+    "targetMod": "CalamityOverhaul",
+    "required": true
+  }
+]
