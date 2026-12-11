@@ -104,7 +104,7 @@ internal static class UiAndInventoryFastPathPatch
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "Elements")]
     private static extern ref List<UIElement> UiElementsRef(UIElement self);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "OnDraw")]
-    private static extern ref Action<UIElement>? UiOnDrawRef(UIElement self);
+    private static extern ref UIElement.ElementEvent? UiOnDrawRef(UIElement self);
     [UnsafeAccessor(UnsafeAccessorKind.StaticField, Name = "OverflowHiddenRasterizerState")]
     private static extern ref RasterizerState UiOverflowRasterizerRef(UIElement? dummy);
 
@@ -227,10 +227,13 @@ internal static class UiAndInventoryFastPathPatch
             MethodInfo? draw = uiType.GetMethod(nameof(UIElement.Draw), AnyFlags, null, new[] { typeof(SpriteBatch) }, null);
             MethodInfo? drawSelf = uiType.GetMethod("DrawSelf", AnyFlags, null, new[] { typeof(SpriteBatch) }, null);
             MethodInfo? drawChildren = uiType.GetMethod("DrawChildren", AnyFlags, null, new[] { typeof(SpriteBatch) }, null);
+            FieldInfo? elementsField = uiType.GetField("Elements", AnyFlags);
+            FieldInfo? onDrawField = uiType.GetField("OnDraw", AnyFlags);
+            FieldInfo? rasterField = uiType.GetField("OverflowHiddenRasterizerState", AnyFlags);
             if (draw is null || drawSelf is null || drawChildren is null || HasExternalHooks(draw) ||
-                uiType.GetField("Elements", AnyFlags) is null ||
-                uiType.GetField("OnDraw", AnyFlags) is null ||
-                uiType.GetField("OverflowHiddenRasterizerState", AnyFlags) is null)
+                elementsField?.FieldType != typeof(List<UIElement>) ||
+                onDrawField?.FieldType != typeof(UIElement.ElementEvent) ||
+                rasterField?.FieldType != typeof(RasterizerState))
             {
                 return false;
             }
