@@ -16,26 +16,24 @@ namespace MobileLauncher.Patches.Hosting;
 // serializers continue observing the real server role and the shared world.
 internal static class HostPlayerPatches
 {
-    internal static void Install(Action<MethodInfo, ILContext.Manipulator> install, bool october)
+    internal static void Install(Action<MethodInfo, ILContext.Manipulator> install)
     {
-        // October moved two tile-placement implementations into new overloads
-        // and changed the IL layout of three other local-player paths.
-        if (october)
-        {
-            Patch(install, typeof(Player), "DoBootsEffect_PlaceFlowersOnTile", 881, (0x0151, 1), (0x0279, 1), (0x02e8, 1), (0x035c, 1));
-            Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt", 569, (0x013b, 1));
-            Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt_KillGrassForSolids", 274, (0x00d0, 1));
-            Patch(install, typeof(Player), "PlaceThing_Tiles_BlockPlacementForAssortedThings", 5321, (0x03c9, 1), (0x04a5, 1), (0x057e, 1), (0x0fcc, 1), (0x138b, 1), (0x1482, 1));
-            Patch(install, typeof(Player), "ItemCheck_CutTiles", 604, (0x01c9, 1), (0x01ef, 1), (0x021e, 1));
-        }
-        else
-        {
-            Patch(install, typeof(Player), "DoBootsEffect_PlaceFlowersOnTile", 872, (0x0148, 1), (0x0270, 1), (0x02df, 1), (0x0353, 1));
-            Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt", 568, (0x013b, 1));
-            Patch(install, typeof(Player), "PlaceThing_Tiles_PlaceIt_KillGrassForSolids", 363, (0x0129, 1));
-            Patch(install, typeof(Player), "PlaceThing_Tiles_BlockPlacementForAssortedThings", 5617, (0x04f1, 1), (0x05cd, 1), (0x06a6, 1), (0x10f4, 1), (0x14b3, 1), (0x15aa, 1));
-            Patch(install, typeof(Player), "ItemCheck_CutTiles", 591, (0x01bc, 1), (0x01e2, 1), (0x0211, 1));
-        }
+        // Select each implementation independently; some releases move only one overload.
+        PatchPlayerVariant(install, "DoBootsEffect_PlaceFlowersOnTile",
+            (881, new[] { (0x0151, 1), (0x0279, 1), (0x02e8, 1), (0x035c, 1) }),
+            (872, new[] { (0x0148, 1), (0x0270, 1), (0x02df, 1), (0x0353, 1) }));
+        PatchPlayerVariant(install, "PlaceThing_Tiles_PlaceIt",
+            (569, new[] { (0x013b, 1) }),
+            (568, new[] { (0x013b, 1) }));
+        PatchPlayerVariant(install, "PlaceThing_Tiles_PlaceIt_KillGrassForSolids",
+            (274, new[] { (0x00d0, 1) }),
+            (363, new[] { (0x0129, 1) }));
+        PatchPlayerVariant(install, "PlaceThing_Tiles_BlockPlacementForAssortedThings",
+            (5321, new[] { (0x03c9, 1), (0x04a5, 1), (0x057e, 1), (0x0fcc, 1), (0x138b, 1), (0x1482, 1) }),
+            (5617, new[] { (0x04f1, 1), (0x05cd, 1), (0x06a6, 1), (0x10f4, 1), (0x14b3, 1), (0x15aa, 1) }));
+        PatchPlayerVariant(install, "ItemCheck_CutTiles",
+            (604, new[] { (0x01c9, 1), (0x01ef, 1), (0x021e, 1) }),
+            (591, new[] { (0x01bc, 1), (0x01e2, 1), (0x0211, 1) }));
 
         // Local input/visual gates and client-originated state broadcasts.
         Patch(install, typeof(Player), "TrySyncingInput", 216, (0x0000, 1));
@@ -138,6 +136,20 @@ internal static class HostPlayerPatches
             "peddlersSatchelWasUsed");
     }
 
+    private static void PatchPlayerVariant(Action<MethodInfo, ILContext.Manipulator> install, string name,
+        params (int Size, (int Offset, int Role)[] Projections)[] variants)
+    {
+        var methods = typeof(Player).GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            .Where(method => method.Name == name).ToArray();
+        var matches = (from method in methods
+                       let size = method.GetMethodBody()?.GetILAsByteArray()?.Length
+                       from variant in variants
+                       where variant.Size == size
+                       select (method, variant.Projections)).ToArray();
+        if (matches.Length != 1) throw new NotSupportedException($"Unrecognized player hosting method: {name}.");
+        PatchReads(install, matches[0].method, matches[0].Projections);
+    }
+
     private static MethodInfo FindMethod(Type type, string name, int codeSize)
     {
         MethodInfo[] matches = type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic |
@@ -151,7 +163,12 @@ internal static class HostPlayerPatches
     private static void Patch(Action<MethodInfo, ILContext.Manipulator> install,
         Type type, string name, int codeSize, params (int Offset, int Role)[] projections)
     {
-        MethodInfo method = FindMethod(type, name, codeSize);
+        PatchReads(install, FindMethod(type, name, codeSize), projections);
+    }
+
+    private static void PatchReads(Action<MethodInfo, ILContext.Manipulator> install, MethodInfo method,
+        (int Offset, int Role)[] projections)
+    {
         install(method, il =>
         {
             Instruction[] reads = projections.Select(projection =>
@@ -168,7 +185,7 @@ internal static class HostPlayerPatches
             {
                 int role = projections[i].Role;
                 cursor.Goto(reads[i], MoveType.After);
-                if (type == typeof(Player) && !method.IsStatic)
+                if (method.DeclaringType == typeof(Player) && !method.IsStatic)
                 {
                     cursor.Emit(OpCodes.Ldarg_0);
                     cursor.EmitDelegate<Func<int, Player, int>>((actual, player) =>

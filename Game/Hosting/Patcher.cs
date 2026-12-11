@@ -16,6 +16,18 @@ public static class Patcher
     private delegate bool UnloadOrig();
     private delegate bool UnloadHook(UnloadOrig orig);
     private static readonly List<IDisposable> bootstrapHooks = new();
+    private static bool defaultIntegrated;
+
+    internal static bool CanStartIntegrated() => bootstrapHooks.Count > 0 &&
+        HostSession.IsAvailable && !ModLoader.Mods.Any(mod => mod.Name == "MobileServer");
+
+    internal static void StartIntegrated()
+    {
+        if (!CanStartIntegrated()) throw new InvalidOperationException(HostSession.UnavailableReason ?? "Integrated hosting is unavailable.");
+        HostSession.Load(defaultIntegrated);
+        if (!HostSession.IsAvailable) throw new InvalidOperationException(HostSession.UnavailableReason);
+        HostMenuPatches.CreateRoom();
+    }
 
     internal static void Log(string message, Exception error = null) =>
         Console.WriteLine($"[MobileServerPatch] {message}{(error == null ? "" : Environment.NewLine + error)}");
@@ -23,6 +35,7 @@ public static class Patcher
     public static int Initialize(IntPtr arg, int sizeBytes)
     {
         if (bootstrapHooks.Count > 0) return 0;
+        defaultIntegrated = (Environment.GetEnvironmentVariable("TML_MOBILE_PATCHES") ?? "").Split(',').Contains("mobile-hosting");
         try
         {
             bootstrapHooks.Add(new Hook(HostSession.Method(typeof(ModContent), "Load", typeof(CancellationToken)), (LoadHook)LoadContent));
@@ -50,7 +63,7 @@ public static class Patcher
 
         try
         {
-            OnGameThread(HostSession.Load);
+            if (defaultIntegrated) OnGameThread(() => HostSession.Load());
             orig(token);
         }
         catch

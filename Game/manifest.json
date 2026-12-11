@@ -83,9 +83,8 @@
     "id": "mobile-hosting",
     "scope": "game",
     "name": "轻量联机（实验性）",
-    "description": "在游戏进程内开服，可大幅降低内存（RAM）占用，但可能导致房主游戏卡死等问题。关闭时使用原版独立服务器。",
+    "description": "开启后默认使用轻量联机，关闭后默认使用 PC 版独立服务器。可在游戏内的开服配置之后为本次房间选择方式。轻量模式节省内存，部分模组可能卡死。",
     "version": "0.1.0",
-    "required": false,
-    "targetVersion": "2026.09.3.1 / 2026.10.3.1"
+    "required": false
   }
 ]

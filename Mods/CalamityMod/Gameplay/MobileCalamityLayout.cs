@@ -24,7 +24,8 @@ internal static class MobileCalamityLayout
 		var inventory = new MobileInventoryLayout(width, height);
 		Rectangle safe = inventory.SafeViewport;
 		int size = Math.Clamp((int)MathF.Round(DifficultyFrameSize * Math.Min(uiScale, inventory.Scale)), 1, Math.Min(safe.Width, safe.Height));
-		Point anchor = inventory.Right(220, 300, 0, 0).Location;
+		// Center the indicator in the top gap between ammo and recipes on the reference inventory screen.
+		Point anchor = new((int)MathF.Round(width * (1384f / 2400f)), (int)MathF.Round(height * (62f / 1080f)));
 		int x = Math.Clamp(anchor.X - size / 2, safe.Left, safe.Right - size);
 		int y = Math.Clamp(anchor.Y - size / 2, safe.Top, safe.Bottom - size);
 		var defaults = new Rectangle(x, y, size, size);

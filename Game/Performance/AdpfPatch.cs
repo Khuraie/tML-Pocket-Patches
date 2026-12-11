@@ -39,6 +39,7 @@ public static class AdpfPatch
     private static bool _gameStateEnabled;
     private static long _frameWorkStartTimestamp;
     private static int _loadingDepth;
+    private static int _modLoadingDepth;
     private static int _framesSinceReport;
     private static long _windowMaxNanos;
 
@@ -63,9 +64,9 @@ public static class AdpfPatch
         var createdHooks = new List<IDisposable>();
         try
         {
+            createdHooks.Add(new Hook(Method(typeof(ModLoader), "Load", typeof(CancellationToken)), (LoadHook)OnModLoaderLoad));
             if (adpfEnabled)
             {
-                createdHooks.Add(new Hook(Method(typeof(ModLoader), "Load", typeof(CancellationToken)), (LoadHook)OnModContentLoad));
                 createdHooks.Add(new Hook(Method(typeof(ModContent), "Load", typeof(CancellationToken)), (LoadHook)OnModContentLoad));
                 createdHooks.Add(new Hook(Method(typeof(WorldGen), "worldGenCallback", typeof(object)), (ThreadCallbackHook)OnWorldGenCallback));
                 createdHooks.Add(new Hook(Method(typeof(WorldGen), "playWorldCallBack", typeof(object)), (ThreadCallbackHook)OnPlayWorldCallback));
@@ -235,6 +236,22 @@ public static class AdpfPatch
         }
 
         orig(main, gameTime);
+    }
+
+    private static void OnModLoaderLoad(LoadOrig orig, CancellationToken token)
+    {
+        // Cancellation can recursively load just the built-in mod before the outer call returns.
+        if (Interlocked.Increment(ref _modLoadingDepth) == 1)
+            _bridge?.SetGameState(true, AndroidGameStateMode.Content);
+        try
+        {
+            orig(token);
+        }
+        finally
+        {
+            if (Interlocked.Decrement(ref _modLoadingDepth) == 0)
+                _bridge?.SetGameState(false, AndroidGameStateMode.Content);
+        }
     }
 
     private static void OnModContentLoad(LoadOrig orig, CancellationToken token)

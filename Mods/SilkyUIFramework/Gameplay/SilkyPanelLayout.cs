@@ -28,23 +28,24 @@ public sealed partial class MobileExternalUiSystem
 		internal Rectangle Native;
 		internal object Ui;
 		internal int Seen = -1;
+		internal float DrawScale;
 
 		internal LegacyUiTransform Transform()
 		{
 			if (Main.gameMenu || MobileJoystickConfig.Instance?.EnableMobileControls != true || Native.IsEmpty
-				|| ExternalUiLayoutRegistry.Layout(id) is not { } layout || Main.UIScale <= 0) return LegacyUiTransform.Identity;
+				|| ExternalUiLayoutRegistry.Layout(id) is not { } layout || DrawScale <= 0) return LegacyUiTransform.Identity;
 			var screen = new Vector2(PlayerInput.RealScreenWidth, PlayerInput.RealScreenHeight);
 			float scale = Math.Clamp(layout.Scale, .5f, 2f);
 			Vector2 half = Vector2.Min(screen, Native.Size() * scale) * .5f;
 			var center = Vector2.Clamp(new Vector2(layout.CenterX, layout.CenterY) * screen, half, screen - half);
 			Vector2 originalCenter = Native.Location.ToVector2() + Native.Size() * .5f;
-			return new(scale, (center - originalCenter * scale) / Main.UIScale);
+			return new(scale, (center - originalCenter * scale) / DrawScale);
 		}
 
 		internal Rectangle Bounds()
 		{
 			var transform = Transform();
-			var corner = Native.Location.ToVector2() * transform.Scale + transform.Offset * Main.UIScale;
+			var corner = Native.Location.ToVector2() * transform.Scale + transform.Offset * DrawScale;
 			return ScreenBounds(corner.X, corner.Y, Native.Width * transform.Scale, Native.Height * transform.Scale, 1f);
 		}
 	}
@@ -72,7 +73,7 @@ public sealed partial class MobileExternalUiSystem
 		if (native.Width <= 1 || native.Height <= 1) return null;
 		string id = owner + ".Silky/" + type.FullName;
 		if (!silkyPlacements.TryGetValue(id, out var panel)) {
-			panel = new SilkyPlacement(id) { Native = native };
+			panel = new SilkyPlacement(id) { Native = native, DrawScale = Main.UIScale };
 			if (!ExternalUiLayoutRegistry.RegisterProfile(id, "ModUI", () => panel.Seen == observedFrame,
 				panel.Bounds, () => { }, true, layer)) return null;
 			silkyPlacements.Add(id, panel);
@@ -83,6 +84,8 @@ public sealed partial class MobileExternalUiSystem
 			panel.Ui = ui;
 		}
 		panel.Native = native;
+		// Hit testing runs outside the draw scope, where Main.UIScale can be the HUD scale.
+		panel.DrawScale = Main.UIScale;
 		panel.Seen = observedFrame;
 		return panel;
 	}
@@ -100,6 +103,19 @@ public sealed partial class MobileExternalUiSystem
 	{
 		var transform = SilkyTransform(ui);
 		return (point - transform.Offset) / transform.Scale;
+	}
+
+	private static Vector2 SilkyHitPoint(Vector2 point, object ui)
+	{
+		if (MobileModPopupTouch.Current is { SilkyUi: { } owner }) {
+			// Silky tests every open root again when dispatching each edge. Keep the
+			// gesture on its captured layer and still let that root test its children.
+			if (!ReferenceEquals(owner, ui)) return new Vector2(-10000f);
+			// Silky has just applied this UI's own draw matrix in HitTest; Main.mouseX/Y
+			// now reflect the scoped touch in this layer, unlike its cached argument.
+			point = new Vector2(Main.mouseX, Main.mouseY);
+		}
+		return SilkyLocalPoint(ui, point);
 	}
 
 	private static void LoadSilkyLayout(Mod mod, Type ui, Type root)
@@ -140,7 +156,7 @@ public sealed partial class MobileExternalUiSystem
 				var c = new ILCursor(il);
 				c.GotoNext(MoveType.Before, i => i.Operand is MethodReference m && m.Name == "GetElementAt");
 				c.Emit(OpCodes.Ldarg_0);
-				c.EmitDelegate<Func<Vector2, object, Vector2>>((point, instance) => SilkyLocalPoint(instance, point));
+				c.EmitDelegate<Func<Vector2, object, Vector2>>(SilkyHitPoint);
 			}));
 			silkyLayoutHooks.Add(new ILHook(mouseEvent.GetConstructor([view, typeof(Vector2)]), il => {
 				var c = new ILCursor(il);
@@ -194,8 +210,15 @@ public sealed partial class MobileExternalUiSystem
 
 	private static void UpdateSilkyManager<T>(Action<T, GameTime> next, T manager, GameTime time) where T : class
 	{
-		using var scale = new MobileUiScale.ModScope(MobileModPopupTouch.Current.HasValue);
-		using var pointer = new MobileModPopupTouch.PointerScope(true, Main.UIScale, customPanel: true, silky: true);
+		// InputState caches Main.mouseX/Y before any SilkyUI.HitTest calls SetZoom.
+		// The virtual mouse has no popup contact: its screen position was cached by
+		// PositionPointer, then Terraria switched back to world zoom.
+		bool virtualMouse = InputDeviceHud.MouseVisible && MobileTouchInput.UsingTouch && !Main.gameMenu;
+		using var scale = new MobileUiScale.ModScope(MobileModPopupTouch.Current.HasValue || virtualMouse);
+		var sample = MobileModPopupTouch.Current;
+		// CreateWand already received its native events in the touch update. Keep hover and dragging coordinates.
+		if (sample is { } tap && IsCreateWandUi(tap.SilkyUi)) sample = tap with { Phase = MobileModPopupTouch.Phase.Hover };
+		using var pointer = new MobileModPopupTouch.PointerScope(sample, Main.UIScale, null, customPanel: true, silky: true);
 		next(manager, time);
 	}
 

@@ -23,8 +23,6 @@ internal static class HostSession
     private delegate void SectionOrig(int playerIndex, Vector2 position, int fluff);
     private delegate void SectionHook(SectionOrig orig, int playerIndex, Vector2 position, int fluff);
     private static readonly List<IDisposable> hooks = new();
-    private static readonly Guid SeptemberAssembly = new("7b8a9f2a-b51f-4957-bcbc-cf6609b474c8");
-    private static readonly Guid OctoberAssembly = new("8805824b-0d0b-4ae4-a8c3-1512ad3fe91c");
     private static readonly FieldInfo NetworkMods = typeof(ModNet).GetField("netMods", BindingFlags.NonPublic | BindingFlags.Static);
     private static readonly FieldInfo ModNetworkID = typeof(Mod).GetField("netID", BindingFlags.NonPublic | BindingFlags.Instance);
     private static Action<RemoteClient, string> terminate;
@@ -53,7 +51,7 @@ internal static class HostSession
         return $"房间已创建。加入地址：{(address.Length == 0 ? "本机局域网 IP" : address)}，端口 {Netplay.ListenPort}。";
     }
 
-    internal static void Load()
+    internal static void Load(bool installMenuAndCommand = true)
     {
         if (hooks.Count > 0) return;
         UnavailableReason = null;
@@ -61,19 +59,19 @@ internal static class HostSession
             return;
         try
         {
-            Guid assemblyId = typeof(Main).Module.ModuleVersionId;
-            if (assemblyId != SeptemberAssembly && assemblyId != OctoberAssembly)
-                throw new NotSupportedException("此 tModLoader 版本未经适配。需要 Terraria 1.4.4.9 / tModLoader 2026.09.3.1 或 2026.10.3.1。");
             terminate = (Action<RemoteClient, string>)Method(typeof(RemoteClient), "SetPendingTermination", typeof(string))
                 .CreateDelegate(typeof(Action<RemoteClient, string>));
             HostVisualPatches.Install(AddILHook);
-            HostPlayerPatches.Install(AddILHook, assemblyId == OctoberAssembly);
+            HostPlayerPatches.Install(AddILHook);
             HostNetworkPatches.Install(AddILHook);
             HostChatPatches.Install(AddHook);
             HostNetModulePatches.Install(AddHook, AddILHook);
             HostInteractionPatches.Install(AddHook);
             HostMenuPatches.Install(AddHook);
-            HostCommandPatch.Install(AddHook);
+            if (installMenuAndCommand) {
+                HostMenuPatches.InstallEntry(AddHook);
+                HostCommandPatch.Install(AddHook);
+            }
             AddHook(Method(typeof(Netplay), "UpdateInMainThread"), (VoidHook)UpdateNetwork);
             AddHook(Method(typeof(RemoteClient), "CheckSection", typeof(int), typeof(Vector2), typeof(int)), (SectionHook)CheckSection);
             Patcher.Log($"Integrated hosting ready; tML MVID={typeof(Main).Module.ModuleVersionId}, hooks={hooks.Count}.");
@@ -83,6 +81,7 @@ internal static class HostSession
             DisposeHooks();
             UnavailableReason = ex.Message;
             Patcher.Log("Integrated hosting disabled; hook installation was rolled back.", ex);
+            if (!installMenuAndCommand) return;
             try
             {
                 HostMenuPatches.InstallEntry(AddHook);
@@ -115,10 +114,11 @@ internal static class HostSession
         {
             DisposeHooks();
             HostMenuPatches.Reset();
+            UnavailableReason = null;
         }
     }
 
-    internal static bool StartFromCurrentWorld(string password = "", int port = 7777)
+    internal static bool StartFromCurrentWorld(string password = "", int port = 7777, int? maxPlayers = null)
     {
         LastError = null;
         if (!IsAvailable || state != SessionState.Idle || Main.dedServ || Main.gameMenu ||
@@ -141,6 +141,7 @@ internal static class HostSession
             // Bind before changing any world/player state; no half-started room on a busy port.
             transport = new HostTransport(port);
             Netplay.ListenPort = port;
+            if (maxPlayers.HasValue) Main.maxNetPlayers = Math.Clamp(maxPlayers.Value, 1, 255);
             Netplay.ServerPassword = password ?? string.Empty;
             Netplay.ServerIP = IPAddress.Any;
             Netplay.UseUPNP = false;
@@ -334,6 +335,7 @@ internal static class HostSession
         private readonly Player clientPlayer = Main.clientPlayer;
         private readonly int localPlayer = Main.myPlayer;
         private readonly int mode = Main.netMode;
+        private readonly int playerLimit = Main.maxNetPlayers;
         private readonly bool dedicated = Main.dedServ;
         private readonly bool disconnect = Netplay.Disconnect;
         private readonly bool listening = Netplay.IsListening;
@@ -353,6 +355,7 @@ internal static class HostSession
             Main.clientPlayer = clientPlayer;
             Main.myPlayer = localPlayer;
             Main.netMode = mode;
+            Main.maxNetPlayers = playerLimit;
             Main.dedServ = dedicated;
             Netplay.Disconnect = disconnect;
             Netplay.IsListening = listening;

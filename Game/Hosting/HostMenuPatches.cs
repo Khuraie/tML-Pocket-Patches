@@ -20,11 +20,11 @@ internal static class HostMenuPatches
     private delegate void ExitHook(ExitOrig orig, Main self, object sender, EventArgs args);
     private static string pendingPassword;
     private static int pendingPort;
+    private static int? pendingMaxPlayers;
     private static bool launchingRoom;
 
     internal static void Install(Action<MethodInfo, Delegate> install)
     {
-        InstallEntry(install);
         install(HostSession.Method(typeof(WorldGen), "FinishPlayWorld"), (VoidHook)FinishLoading);
         install(HostSession.Method(typeof(WorldGen), "playWorld"), (VoidHook)PlayWorld);
         install(HostSession.Method(typeof(WorldGen), "SaveAndQuit", typeof(Action)), (SaveHook)SaveAndQuit);
@@ -37,9 +37,9 @@ internal static class HostMenuPatches
     // Retain this guard even if the version check disables the rest of the feature:
     // selecting Host & Play must never silently launch the original child server.
     internal static void InstallEntry(Action<MethodInfo, Delegate> install) =>
-        install(HostSession.Method(typeof(Main), "OnSubmitServerPassword"), (MainHook)CreateRoom);
+        install(HostSession.Method(typeof(Main), "OnSubmitServerPassword"), (MainHook)((_, _) => CreateRoom()));
 
-    private static void CreateRoom(MainOrig orig, Main self)
+    internal static void CreateRoom()
     {
         if (!HostSession.IsAvailable)
         {
@@ -50,6 +50,7 @@ internal static class HostMenuPatches
             return;
         pendingPassword = Netplay.ServerPassword ?? string.Empty;
         pendingPort = Netplay.ListenPort;
+        pendingMaxPlayers = AppContext.GetData("tMLPocket.HostMaxPlayers") as int?;
         Main.netMode = NetmodeID.SinglePlayer;
         Main.menuMode = 10;
         launchingRoom = true;
@@ -70,7 +71,7 @@ internal static class HostMenuPatches
             return;
         string password = pendingPassword;
         pendingPassword = null;
-        if (HostSession.StartFromCurrentWorld(password, pendingPort))
+        if (HostSession.StartFromCurrentWorld(password, pendingPort, pendingMaxPlayers))
             Main.NewText(HostSession.ConnectionHint(), Color.LightGreen);
         else
             Main.NewText(HostSession.LastError, Color.OrangeRed);

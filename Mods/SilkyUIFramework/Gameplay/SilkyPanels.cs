@@ -14,6 +14,13 @@ namespace MobileJoystick;
 public sealed partial class MobileExternalUiSystem
 {
 	private static List<(object Ui, float Scale, string Name)> visibleSilkyPanels = new(), drawingSilkyPanels = new();
+	private static readonly Dictionary<object, int> silkyLayerOrder = new(ReferenceEqualityComparer.Instance);
+	private static readonly HashSet<object> finishedSilkyUis = new(ReferenceEqualityComparer.Instance);
+
+	internal static bool IsOpenSilkyPanel(GameInterfaceLayer layer) => SilkyLayerUi(layer) is { } ui
+		&& silkyRoot?.Invoke(ui) is { } root && silkyEnabled?.Invoke(root) == true && silkyInteractable?.Invoke(root) == true;
+
+	private static object SilkyLayerUi(GameInterfaceLayer layer) => layer.Active && silkyLayerType?.IsInstanceOfType(layer) == true ? silkyUi?.Invoke(layer) : null;
 	private static Type silkyLayerType, silkyChildrenOwnerType, silkyBoundsOwnerType;
 	private static readonly List<ExternalUiBounds> drawnSilkyBounds = new();
 	private static readonly Dictionary<Type, string> silkyOwners = new();
@@ -122,6 +129,7 @@ public sealed partial class MobileExternalUiSystem
 	private static void RecordSilkyLayer(GameInterfaceLayer layer)
 	{
 		if (drawingUiLayer == null || silkyLayerType?.IsInstanceOfType(layer) != true || silkyUi?.Invoke(layer) is not { } ui) return;
+		finishedSilkyUis.Add(ui);
 		if (drawingSilkyPanels.Count == 0) drawnSilkyBounds.Clear();
 		drawingSilkyPanels.Add((ui, Main.UIScale, layer.Name));
 		object root = silkyRoot?.Invoke(ui);
@@ -177,7 +185,7 @@ public sealed partial class MobileExternalUiSystem
 	{
 		object top = null;
 		foreach (var (ui, scale, name) in panels) {
-			if (!layerOrder.TryGetValue(name, out int order) || order < minLayer || panels == visibleSilkyPanels && finishedLayers.Contains(name)) continue;
+			if (!silkyLayerOrder.TryGetValue(ui, out int order) || order < minLayer || panels == visibleSilkyPanels && finishedSilkyUis.Contains(ui)) continue;
 			object root = silkyRoot?.Invoke(ui);
 			if (root != null && silkyEnabled?.Invoke(root) == true && silkyInteractable?.Invoke(root) == true
 				&& silkyGetElement?.Invoke(root, SilkyLocalPoint(ui, point / scale)) is object hit) {

@@ -28,7 +28,7 @@ public sealed class PatchSession : IDisposable
             Compatibility.ConsoleCompatibility.Install(session.hooks);
             if (Environment.GetEnvironmentVariable("TML_DEDICATED_SERVER") == "1")
             {
-                _ = Hosting.DedicatedServer.WatchOwner();
+                session.hooks.Add(Hosting.DedicatedServer.InstallServerListener());
                 return session;
             }
             Touch.TouchInputPatch.Apply(session.hooks, game);
@@ -43,8 +43,11 @@ public sealed class PatchSession : IDisposable
             // The frame timing lifecycle must wrap hosting's lifecycle during reloads.
             if (!enabled.Contains("mobile-hosting"))
                 session.hooks.Add(Hosting.DedicatedServer.Install());
-            else if (Hosting.Patcher.Initialize(IntPtr.Zero, 0) != 0)
-                bridge.ShowToast("轻量联机初始化失败，已回退为普通客户端");
+            if (Hosting.Patcher.Initialize(IntPtr.Zero, 0) != 0 && enabled.Contains("mobile-hosting"))
+                session.hooks.Add(Hosting.DedicatedServer.Install());
+            AppContext.SetData("tMLPocket.StartDedicatedHost", (Action)Hosting.DedicatedServer.StartRoom);
+            AppContext.SetData("tMLPocket.StartIntegratedHost", (Action)Hosting.Patcher.StartIntegrated);
+            AppContext.SetData("tMLPocket.CanStartIntegratedHost", (Func<bool>)Hosting.Patcher.CanStartIntegrated);
             int frameCap = Environment.GetEnvironmentVariable("TML_GAME_FRAME_RATE_CAP") switch
             {
                 "0" => 0,
@@ -97,6 +100,13 @@ public sealed class PatchSession : IDisposable
         var present = typeof(GraphicsDevice).GetMethod("Present", flags, null, Type.EmptyTypes, null)!;
         hooks.Add(new Hook(present, (PresentHook)((original, device) =>
         {
+            // An invisible layer may stop consuming buffers. Keep pumping game-thread
+            // uploads and callbacks without waiting for a swap or the display's vsync.
+            if (Environment.GetEnvironmentVariable("TML_BACKGROUND_MOD_LOAD") == "1")
+            {
+                Thread.Sleep(16);
+                return;
+            }
             Performance.AdpfPatch.OnBeforePresent(bridge);
             long presentStart = Stopwatch.GetTimestamp();
             if (FullscreenPresentPatch.PresentPrefix(device, bridge, out bool presented))
@@ -139,6 +149,9 @@ public sealed class PatchSession : IDisposable
 
     public void Dispose()
     {
+        AppContext.SetData("tMLPocket.StartDedicatedHost", null);
+        AppContext.SetData("tMLPocket.StartIntegratedHost", null);
+        AppContext.SetData("tMLPocket.CanStartIntegratedHost", null);
         FrameStatistics.Unpublish();
         Performance.AdpfPatch.Shutdown();
         Performance.PerfPatchManager.Shutdown();
