@@ -43,12 +43,16 @@ internal static class ModLoadUiSyncPatch
     private delegate void UpdateHook(UpdateOrig orig, object self, GameTime gameTime);
     private delegate void UserInterfaceDrawOrig(UserInterface self, SpriteBatch spriteBatch, GameTime time);
     private delegate void UserInterfaceDrawHook(UserInterfaceDrawOrig orig, UserInterface self, SpriteBatch spriteBatch, GameTime time);
+    private delegate void UpdateAudioOrig(Main self);
+    private delegate void UpdateAudioHook(UpdateAudioOrig orig, Main self);
 
     private static readonly object StateLock = new();
     private static IAndroidBridge? _bridge;
     private static FieldInfo? _ctsField;
     private static FieldInfo? _gotoMenuField;
     private static MethodInfo? _setLoadStageMethod;
+    private static bool _muteMusicDuringLoad = true;
+    private static bool _musicPausedByLoader;
 
     private static volatile object? _activeLoadMods;
     private static volatile bool _syncActive;
@@ -103,8 +107,12 @@ internal static class ModLoadUiSyncPatch
             _ctsField = loadModsType.GetField("_cts", AnyInstance);
             _gotoMenuField = progressType.GetField("gotoMenu", AnyInstance);
             _setLoadStageMethod = setLoadStage;
+            _muteMusicDuringLoad = Environment.GetEnvironmentVariable("TML_MUTE_LOADING_MUSIC") != "0";
+            _musicPausedByLoader = false;
 
-            var created = new List<IDisposable>(7)
+            var updateAudio = typeof(Main).GetMethod("UpdateAudio", AnyInstance, null, Type.EmptyTypes, null);
+
+            var created = new List<IDisposable>(8)
             {
                 new Hook(onActivate, (VoidSelfHook)OnActivateHook),
                 new Hook(onDeactivate, (VoidSelfHook)OnDeactivateHook),
@@ -116,6 +124,8 @@ internal static class ModLoadUiSyncPatch
                 created.Add(new Hook(setSubProgress, (SetSubProgressHook)OnSetSubProgressHook));
             if (update is not null)
                 created.Add(new Hook(update, (UpdateHook)OnUpdateHook));
+            if (updateAudio is not null)
+                created.Add(new Hook(updateAudio, (UpdateAudioHook)OnUpdateAudioHook));
 
             hooks.AddRange(created);
         }
@@ -299,6 +309,33 @@ internal static class ModLoadUiSyncPatch
             return;
 
         orig(self, spriteBatch, time);
+    }
+
+    private static void OnUpdateAudioHook(UpdateAudioOrig orig, Main self)
+    {
+        if (_muteMusicDuringLoad && (Main.showSplash || _syncActive || Main.menuMode == 10002))
+        {
+            try
+            {
+                Main.audioSystem?.PauseAll();
+                Main.curMusic = 0;
+                Main.newMusic = 0;
+                _musicPausedByLoader = true;
+            }
+            catch
+            {
+                // Best-effort mute during splash/mod loading.
+            }
+            return;
+        }
+
+        if (_musicPausedByLoader)
+        {
+            _musicPausedByLoader = false;
+            try { Main.audioSystem?.ResumeAll(); } catch { }
+        }
+
+        orig(self);
     }
 
     private static void StartCancelListener()
