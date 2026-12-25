@@ -685,13 +685,47 @@ public static class ParticleBudgetPatch
     internal static bool TryPatchDoDrawEmptyParticleAndTextBatches(ILContext il) =>
         CountDoDrawEmptyParticleAndTextBatchPatches(il) > 0;
 
+    private static bool HasExternalMethodHooks(System.Reflection.MethodBase? method)
+    {
+        if (method is null)
+        {
+            return false;
+        }
+        IlInspectionResult info = IlConflictGuard.Inspect(method);
+        return info.HasExternalILHooks || info.HasExternalDetours;
+    }
+
     internal static int CountDoDrawEmptyParticleAndTextBatchPatches(ILContext il)
     {
         int patched = 0;
-        patched += TryGuardParticleSystemBatch(il, "ParticleSystem_World_BehindPlayers");
-        patched += TryGuardParticleSystemBatch(il, "ParticleSystem_World_OverPlayers");
-        patched += TryGuardChatBubblesBatch(il);
-        patched += TryGuardCombatAndPopupTextBatch(il);
+        const System.Reflection.BindingFlags anyFlags =
+            System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.Static |
+            System.Reflection.BindingFlags.Public |
+            System.Reflection.BindingFlags.NonPublic;
+
+        System.Reflection.MethodInfo? particleDraw = typeof(ParticleRenderer).GetMethod(
+            "Draw", anyFlags, null, new[] { typeof(SpriteBatch) }, null);
+        if (!HasExternalMethodHooks(particleDraw))
+        {
+            patched += TryGuardParticleSystemBatch(il, "ParticleSystem_World_BehindPlayers");
+            patched += TryGuardParticleSystemBatch(il, "ParticleSystem_World_OverPlayers");
+        }
+
+        System.Reflection.MethodInfo? drawChatBubbles = typeof(Main).GetMethod(
+            "DrawPlayerChatBubbles", anyFlags, null, Type.EmptyTypes, null);
+        if (!HasExternalMethodHooks(drawChatBubbles))
+        {
+            patched += TryGuardChatBubblesBatch(il);
+        }
+
+        System.Reflection.MethodInfo? drawItemPopups = typeof(Main).GetMethod(
+            "DrawItemTextPopups", anyFlags, null, new[] { typeof(float) }, null);
+        if (!HasExternalMethodHooks(drawItemPopups))
+        {
+            patched += TryGuardCombatAndPopupTextBatch(il);
+        }
+
         return patched;
     }
 
@@ -950,8 +984,7 @@ public static class ParticleBudgetPatch
         CombatText[]? combat = Main.combatText;
         if (combat is not null)
         {
-            int limit = Math.Min(100, combat.Length);
-            for (int i = 0; i < limit; i++)
+            for (int i = 0; i < combat.Length; i++)
             {
                 if (combat[i]?.active == true)
                 {

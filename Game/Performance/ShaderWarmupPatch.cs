@@ -1669,18 +1669,50 @@ internal static class ShaderWarmupPatch
     {
         int loadedMods = Math.Max(0, (ModLoader.Mods?.Length ?? 0) - 1);
         long minWarmCacheBytes = ComputeMinWarmVulkanCacheBytes(loadedMods);
+        return HasWarmVulkanPipelineCache(
+            Environment.GetEnvironmentVariable("TML_VULKAN_PIPELINE_CACHE_LOADED_PATH"),
+            Environment.GetEnvironmentVariable("TML_VULKAN_PIPELINE_CACHE"),
+            Environment.GetEnvironmentVariable("TML_ANDROID_CACHE"),
+            minWarmCacheBytes);
+    }
+
+    internal static bool HasWarmVulkanPipelineCache(
+        string? nativeLoadedPath,
+        string? explicitPath,
+        string? cacheDir,
+        long minWarmCacheBytes)
+    {
         try
         {
-            string? explicitPath = Environment.GetEnvironmentVariable("TML_VULKAN_PIPELINE_CACHE");
+            // SDL3 exports TML_VULKAN_PIPELINE_CACHE_LOADED_PATH after vkCreatePipelineCache:
+            // non-empty = exact path validated and accepted by the active Vulkan driver;
+            // empty string "" = driver had no cache or rejected it (must re-warm).
+            if (nativeLoadedPath is not null)
+            {
+                if (nativeLoadedPath.Length == 0)
+                {
+                    return false;
+                }
+                return IsWarmVulkanCacheFile(nativeLoadedPath, minWarmCacheBytes, ExpectedVulkanCacheMagic, MinVulkanCacheFormatVersion);
+            }
+
             if (!string.IsNullOrEmpty(explicitPath))
             {
                 return IsWarmVulkanCacheFile(explicitPath, minWarmCacheBytes, ExpectedVulkanCacheMagic, MinVulkanCacheFormatVersion);
             }
-            // The native cache path is selected after Vulkan reports the physical device. An
-            // arbitrary matching file in the shared directory may belong to another GPU, so it
-            // cannot prove that the active driver can load the cache. Require the runtime to
-            // provide the exact device-specific path instead of falsely skipping warmup.
-            return false;
+
+            if (string.IsNullOrEmpty(cacheDir) || !Directory.Exists(cacheDir))
+            {
+                return false;
+            }
+
+            foreach (string file in Directory.EnumerateFiles(cacheDir, "vk_pipeline_*.bin"))
+            {
+                if (IsWarmVulkanCacheFile(file, minWarmCacheBytes, ExpectedVulkanCacheMagic, MinVulkanCacheFormatVersion))
+                {
+                    return true;
+                }
+            }
         }
         catch
         {
@@ -1725,12 +1757,13 @@ internal static class ShaderWarmupPatch
 
     internal static uint ComputeVulkanCacheCrc32(ReadOnlySpan<byte> data)
     {
+        // Matches SDL_crc32(0, data, len) / standard IEEE 802.3 CRC-32 ("123456789" -> 0xCBF43926).
         uint crc = 0;
         for (int i = 0; i < data.Length; i++)
         {
             uint r = (uint)((byte)crc ^ data[i]);
             for (int bit = 0; bit < 8; bit++)
-                r = ((r & 1) == 0 ? 0u : 0xEDB88320u) ^ (r >> 1);
+                r = ((r & 1) != 0 ? 0u : 0xEDB88320u) ^ (r >> 1);
             crc = (r ^ 0xFF000000u) ^ (crc >> 8);
         }
         return crc;

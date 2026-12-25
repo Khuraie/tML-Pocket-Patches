@@ -540,6 +540,12 @@ internal static class Program
         Assert(ShaderWarmupPatch.ComputeMinWarmVulkanCacheBytes(5) == 64L * 1024L, "Small pack floor must be 64 KiB.");
         Assert(ShaderWarmupPatch.ComputeMinWarmVulkanCacheBytes(40) == 256L * 1024L, "Large pack ceiling must match SDL3 256 KiB.");
 
+        // Known IEEE 802.3 / SDL_crc32 reference vectors (prevents self-referential CRC mismatches).
+        Assert(ShaderWarmupPatch.ComputeVulkanCacheCrc32(ReadOnlySpan<byte>.Empty) == 0u,
+            "Empty payload CRC32 must be 0.");
+        Assert(ShaderWarmupPatch.ComputeVulkanCacheCrc32(System.Text.Encoding.ASCII.GetBytes("123456789")) == 0xCBF43926u,
+            "ComputeVulkanCacheCrc32 must match SDL_crc32 / IEEE 802.3 CRC-32 (0xCBF43926).");
+
         string tmpPath = Path.Combine(Path.GetTempPath(), $"vk_cache_test_{Guid.NewGuid():N}.bin");
         try
         {
@@ -558,6 +564,10 @@ internal static class Program
             File.WriteAllBytes(tmpPath, valid);
             Assert(ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 16 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
                 "Valid 32 KiB VKPC v2 cache with CRC32 must pass vanilla threshold.");
+            Assert(ShaderWarmupPatch.HasWarmVulkanPipelineCache(tmpPath, null, null, 16 * 1024),
+                "Active native-loaded path must satisfy HasWarmVulkanPipelineCache.");
+            Assert(!ShaderWarmupPatch.HasWarmVulkanPipelineCache("", tmpPath, Path.GetDirectoryName(tmpPath), 16 * 1024),
+                "Empty TML_VULKAN_PIPELINE_CACHE_LOADED_PATH (driver rejected/cold) must force re-warm.");
             Assert(!ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 64 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
                 "32 KiB cache below 64 KiB threshold must fail.");
 
