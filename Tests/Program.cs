@@ -566,6 +566,8 @@ internal static class Program
                 "Valid 32 KiB VKPC v2 cache with CRC32 must pass vanilla threshold.");
             Assert(ShaderWarmupPatch.HasWarmVulkanPipelineCache(tmpPath, null, null, 16 * 1024),
                 "Active native-loaded path must satisfy HasWarmVulkanPipelineCache.");
+            Assert(!ShaderWarmupPatch.HasWarmVulkanPipelineCache(tmpPath, null, null, 64 * 1024),
+                "Active native-loaded path below threshold must still trigger re-warm.");
             Assert(!ShaderWarmupPatch.HasWarmVulkanPipelineCache("", tmpPath, Path.GetDirectoryName(tmpPath), 16 * 1024),
                 "Empty TML_VULKAN_PIPELINE_CACHE_LOADED_PATH (driver rejected/cold) must force re-warm.");
             Assert(!ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 64 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
@@ -575,12 +577,16 @@ internal static class Program
             File.WriteAllBytes(tmpPath, valid);
             Assert(!ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 16 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
                 "VKPC v2 cache with forged declared length must fail.");
+            Assert(!ShaderWarmupPatch.HasWarmVulkanPipelineCache(tmpPath, null, null, 16 * 1024),
+                "Native-loaded header check must still reject forged declared length.");
 
             BitConverter.TryWriteBytes(valid.AsSpan(40, 4), (uint)payloadLen);
             valid[ShaderWarmupPatch.VulkanPipelineCacheHeaderBytes] ^= 0xFF;
             File.WriteAllBytes(tmpPath, valid);
             Assert(!ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 16 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
                 "VKPC v2 cache with corrupted payload CRC must fail.");
+            Assert(ShaderWarmupPatch.HasWarmVulkanPipelineCache(tmpPath, null, null, 16 * 1024),
+                "Driver-verified nativeLoadedPath must skip redundant C# payload CRC allocation.");
 
             valid[ShaderWarmupPatch.VulkanPipelineCacheHeaderBytes] ^= 0xFF;
             BitConverter.TryWriteBytes(valid.AsSpan(4, 4), 1u);
@@ -2227,7 +2233,15 @@ internal static class Program
             }
         }
         Assert(origCalls == 3 && unbindCalls == 4,
-            $"Expected 3 orig fallbacks and 4 UnbindBatchedMapTarget calls (3 fallbacks + ObjectDisposedException); got orig={origCalls}, unbind={unbindCalls}.");
+            $"Expected 3 orig fallbacks and 4 UnbindBatchedMapTarget calls (3 fallbacks + SetRenderTarget catch); got orig={origCalls}, unbind={unbindCalls}.");
+        Assert(MinimapExportFastPathPatch.VerifyDrawToMapSectionLayout(),
+            "VerifyDrawToMapSectionLayout must match real Terraria.Main static/instance field types (enables Wave 4.2 sectionFastPath).");
+        foreach (string accessorName in new[] { "MapColorCacheArrayRef", "MapTargetRef", "InitMapRef", "MapSectionTextureRef", "CheckMap" })
+        {
+            MethodInfo? acc = typeof(MinimapExportFastPathPatch).GetMethod(accessorName, BindingFlags.Static | BindingFlags.NonPublic);
+            Assert(acc is not null, $"Missing UnsafeAccessor {accessorName} on MinimapExportFastPathPatch.");
+            RuntimeHelpers.PrepareMethod(acc!.MethodHandle);
+        }
         _ = fastMethod;
     }
 

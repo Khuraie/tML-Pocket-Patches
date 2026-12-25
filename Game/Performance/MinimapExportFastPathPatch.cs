@@ -76,17 +76,17 @@ internal static class MinimapExportFastPathPatch
     private static RenderTarget2D? _batchedMapTarget;
     private static GraphicsDevice? _batchedMapDevice;
 
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_mapColorCacheArray")]
-    private static extern ref Color[]? MapColorCacheArrayRef(Main main);
+    [UnsafeAccessor(UnsafeAccessorKind.StaticField, Name = "_mapColorCacheArray")]
+    private static extern ref Color[]? MapColorCacheArrayRef(Main? main);
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "mapTarget")]
     private static extern ref RenderTarget2D[,]? MapTargetRef(Main main);
 
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "initMap")]
-    private static extern ref bool[,]? InitMapRef(Main main);
+    [UnsafeAccessor(UnsafeAccessorKind.StaticField, Name = "initMap")]
+    private static extern ref bool[,]? InitMapRef(Main? main);
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "mapSectionTexture")]
-    private static extern ref Texture2D? MapSectionTextureRef(Main main);
+    private static extern ref RenderTarget2D? MapSectionTextureRef(Main main);
 
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "checkMap")]
     private static extern bool CheckMap(Main main, int x, int y);
@@ -507,6 +507,22 @@ internal static class MinimapExportFastPathPatch
         }
     }
 
+    internal static bool VerifyDrawToMapSectionLayout()
+    {
+        Type mainType = typeof(Main);
+        FieldInfo? colorCacheField = mainType.GetField("_mapColorCacheArray", AnyFlags);
+        FieldInfo? mapTargetField = mainType.GetField("mapTarget", AnyFlags);
+        FieldInfo? initMapField = mainType.GetField("initMap", AnyFlags);
+        FieldInfo? sectionTexField = mainType.GetField("mapSectionTexture", AnyFlags);
+        MethodInfo? checkMapMethod = mainType.GetMethod("checkMap", AnyFlags, null, new[] { typeof(int), typeof(int) }, null);
+
+        return colorCacheField is { IsStatic: true } && colorCacheField.FieldType == typeof(Color[]) &&
+            mapTargetField is { IsStatic: false } && mapTargetField.FieldType == typeof(RenderTarget2D[,]) &&
+            initMapField is { IsStatic: true } && initMapField.FieldType == typeof(bool[,]) &&
+            sectionTexField is { IsStatic: false } && sectionTexField.FieldType == typeof(RenderTarget2D) &&
+            checkMapMethod is { IsStatic: false } && checkMapMethod.ReturnType == typeof(bool);
+    }
+
     private static bool TryInstallDrawToMapSectionFastPath(List<IDisposable> created, DetourConfig hookOrder)
     {
         try
@@ -516,12 +532,7 @@ internal static class MinimapExportFastPathPatch
                 "DrawToMap_Section", AnyFlags, null, new[] { typeof(int), typeof(int) }, null);
             MethodInfo? doDraw = mainType.GetMethod(
                 "DoDraw", AnyFlags, null, new[] { typeof(GameTime) }, null);
-            if (drawSection is null || !IsUnhooked(drawSection) ||
-                mainType.GetField("_mapColorCacheArray", AnyFlags)?.FieldType != typeof(Color[]) ||
-                mainType.GetField("mapTarget", AnyFlags)?.FieldType != typeof(RenderTarget2D[,]) ||
-                mainType.GetField("initMap", AnyFlags)?.FieldType != typeof(bool[,]) ||
-                mainType.GetField("mapSectionTexture", AnyFlags)?.FieldType != typeof(Texture2D) ||
-                mainType.GetMethod("checkMap", AnyFlags, null, new[] { typeof(int), typeof(int) }, null) is null)
+            if (drawSection is null || !IsUnhooked(drawSection) || !VerifyDrawToMapSectionLayout())
             {
                 return false;
             }
@@ -691,9 +702,11 @@ internal static class MinimapExportFastPathPatch
         Color[]? colorCache = MapColorCacheArrayRef(self);
         RenderTarget2D[,]? mapTargets = MapTargetRef(self);
         bool[,]? initMaps = InitMapRef(self);
-        Texture2D? sectionTex = MapSectionTextureRef(self);
+        RenderTarget2D? sectionTex = MapSectionTextureRef(self);
         if (worldMap is null || colorCache is null || mapTargets is null || initMaps is null ||
-            sectionTex is null || sectionTex.IsDisposed || colorCache.Length < MapSectionWidth * MapSectionHeight)
+            sectionTex is null || sectionTex.IsDisposed ||
+            sectionTex.Width != MapSectionWidth || sectionTex.Height != MapSectionHeight ||
+            colorCache.Length < MapSectionWidth * MapSectionHeight)
         {
             UnbindBatchedMapTarget();
             orig(self, secX, secY);
@@ -750,7 +763,7 @@ internal static class MinimapExportFastPathPatch
             {
                 gd.SetRenderTarget(target);
             }
-            catch (ObjectDisposedException)
+            catch (Exception)
             {
                 UnbindBatchedMapTarget();
                 initMaps[tx, ty] = false;

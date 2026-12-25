@@ -1685,7 +1685,7 @@ internal static class ShaderWarmupPatch
         try
         {
             // SDL3 exports TML_VULKAN_PIPELINE_CACHE_LOADED_PATH after vkCreatePipelineCache:
-            // non-empty = exact path validated and accepted by the active Vulkan driver;
+            // non-empty = exact path validated (including SDL_crc32) and accepted by the active Vulkan driver;
             // empty string "" = driver had no cache or rejected it (must re-warm).
             if (nativeLoadedPath is not null)
             {
@@ -1693,7 +1693,12 @@ internal static class ShaderWarmupPatch
                 {
                     return false;
                 }
-                return IsWarmVulkanCacheFile(nativeLoadedPath, minWarmCacheBytes, ExpectedVulkanCacheMagic, MinVulkanCacheFormatVersion);
+                return IsWarmVulkanCacheFile(
+                    nativeLoadedPath,
+                    minWarmCacheBytes,
+                    ExpectedVulkanCacheMagic,
+                    MinVulkanCacheFormatVersion,
+                    verifyPayloadCrc: false);
             }
 
             if (!string.IsNullOrEmpty(explicitPath))
@@ -1721,7 +1726,12 @@ internal static class ShaderWarmupPatch
         return false;
     }
 
-    internal static bool IsWarmVulkanCacheFile(string path, long minBytes, uint expectedMagic, uint minVersion)
+    internal static bool IsWarmVulkanCacheFile(
+        string path,
+        long minBytes,
+        uint expectedMagic,
+        uint minVersion,
+        bool verifyPayloadCrc = true)
     {
         var info = new FileInfo(path);
         if (!info.Exists || info.Length < minBytes || info.Length < VulkanPipelineCacheHeaderBytes + 32 ||
@@ -1746,6 +1756,10 @@ internal static class ShaderWarmupPatch
         if (declaredLength != payloadLength || declaredLength < 32 || declaredLength > VulkanPipelineCacheMaxBytes)
         {
             return false;
+        }
+        if (!verifyPayloadCrc)
+        {
+            return true;
         }
         byte[] payload = new byte[declaredLength];
         if (fs.Read(payload, 0, payload.Length) != payload.Length)
