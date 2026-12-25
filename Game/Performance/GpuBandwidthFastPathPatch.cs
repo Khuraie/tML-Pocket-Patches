@@ -141,7 +141,7 @@ internal static class GpuBandwidthFastPathPatch
         var order = new DetourConfig("app.com.tmlpocket.perf.gpubandwidth", priority: 902);
 
         bool mapOk = TryInstallDrawToMapCoalesce(created, order);
-        bool filterOk = TryInstallFilterBypass(created, order);
+        bool filterOk = TryInstallFilterBypass(created, order, out string filterStatus);
         int gdHooks = InstallGraphicsDeviceFastPaths(created, order);
         bool tbSortOk = TryInstallTileBatchSortSkip(created, order);
 
@@ -150,7 +150,7 @@ internal static class GpuBandwidthFastPathPatch
             created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfGpuBw] Active: mapCoalesce={(mapOk ? "on" : "off")}, " +
-                $"filterBypass={(filterOk ? "on" : "off")}, " +
+                $"filterBypass={filterStatus}, " +
                 $"gdState={gdHooks}/2, tileSortSkip={(tbSortOk ? "on" : "off")}.");
         }
 
@@ -331,8 +331,9 @@ internal static class GpuBandwidthFastPathPatch
     // #20: FilterManager.CanCapture & BeginCapture visibility-aware bypass
     // =========================================================================
 
-    private static bool TryInstallFilterBypass(List<IDisposable> created, DetourConfig order)
+    private static bool TryInstallFilterBypass(List<IDisposable> created, DetourConfig order, out string status)
     {
+        status = "off";
         try
         {
             Type fm = typeof(FilterManager);
@@ -343,6 +344,7 @@ internal static class GpuBandwidthFastPathPatch
                 fm.GetField("_captureThisFrame", AnyFlags) is null ||
                 fm.GetField("OnPostDraw", AnyFlags) is null)
             {
+                status = "off(missing-field)";
                 return false;
             }
 
@@ -355,15 +357,29 @@ internal static class GpuBandwidthFastPathPatch
                 null,
                 new[] { typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(Color) },
                 null);
-            if (canCapture is null || beginCapture is null || endCapture is null ||
-                HasExternalHooks(beginCapture))
+            if (canCapture is null || beginCapture is null || endCapture is null)
             {
+                status = "off(missing-method)";
+                return false;
+            }
+
+            if (HasExternalHooks(beginCapture))
+            {
+                IlInspectionResult beginInfo = IlConflictGuard.Inspect(beginCapture);
+                Console.WriteLine(
+                    $"[MobilePerfGpuBw] filterBypass skipped: external hook(s) on FilterManager.BeginCapture " +
+                    $"[il={string.Join(", ", beginInfo.ExternalILHookSources)}; detour={string.Join(", ", beginInfo.ExternalDetourSources)}].");
+                status = "off(begin-hook)";
                 return false;
             }
 
             IlInspectionResult canInfo = IlConflictGuard.Inspect(canCapture);
             if (canInfo.HasExternalILHooks)
             {
+                Console.WriteLine(
+                    $"[MobilePerfGpuBw] filterBypass skipped: external ILHook(s) on FilterManager.CanCapture " +
+                    $"[{string.Join(", ", canInfo.ExternalILHookSources)}].");
+                status = "off(can-ilhook)";
                 return false;
             }
 
@@ -373,6 +389,9 @@ internal static class GpuBandwidthFastPathPatch
                 {
                     if (src != InfernumPerfPatch.NoScreenShaderCanCaptureSource)
                     {
+                        Console.WriteLine(
+                            $"[MobilePerfGpuBw] filterBypass skipped: unrecognized FilterManager.CanCapture detour '{src}'.");
+                        status = "off(can-detour)";
                         return false;
                     }
                 }
@@ -381,6 +400,10 @@ internal static class GpuBandwidthFastPathPatch
             IlInspectionResult endInfo = IlConflictGuard.Inspect(endCapture);
             if (endInfo.HasExternalILHooks)
             {
+                Console.WriteLine(
+                    $"[MobilePerfGpuBw] filterBypass skipped: external ILHook(s) on FilterManager.EndCapture " +
+                    $"[{string.Join(", ", endInfo.ExternalILHookSources)}].");
+                status = "off(end-ilhook)";
                 return false;
             }
 
@@ -408,6 +431,9 @@ internal static class GpuBandwidthFastPathPatch
                     }
                     else
                     {
+                        Console.WriteLine(
+                            $"[MobilePerfGpuBw] filterBypass skipped: unrecognized FilterManager.EndCapture detour '{src}'.");
+                        status = "off(end-detour)";
                         return false;
                     }
                 }
@@ -418,11 +444,13 @@ internal static class GpuBandwidthFastPathPatch
             _checkNoxusBossEndCapture = checkNoxusBoss;
             created.Add(new Hook(canCapture, (FilterCanCaptureHook)OnFilterCanCapture, order));
             created.Add(new Hook(beginCapture, (FilterBeginCaptureHook)OnFilterBeginCapture, order));
+            status = "on";
             return true;
         }
         catch (Exception ex)
         {
             Console.WriteLine($"[MobilePerfGpuBw] filterBypass skipped: {ex.Message}");
+            status = "off(exception)";
             return false;
         }
     }
@@ -657,14 +685,15 @@ internal static class GpuBandwidthFastPathPatch
             ReferenceEquals(DeviceCurrentDepthRef(dev), DeviceNextDepthRef(dev)))
         {
             RasterizerState? rs = dev.RasterizerState;
-            bool rtBound = DeviceRenderTargetCountRef(dev) > 0;
+            int rtCount = DeviceRenderTargetCountRef(dev);
+            bool rtBound = rtCount > 0;
             if (ReferenceEquals(dev, _lastRasterDevice) &&
                 rs is not null &&
                 ReferenceEquals(rs, _lastRasterState) &&
                 rtBound == _lastRtBound &&
                 _lastViewportHeight == dev.Viewport.Height &&
                 _lastScissorRectangle == dev.ScissorRectangle &&
-                ReferenceEquals(_lastRenderTarget, rtBound && DeviceRenderTargetCountRef(dev) > 0
+                ReferenceEquals(_lastRenderTarget, rtBound
                     ? DeviceRenderTargetBindingsRef(dev)[0].RenderTarget : null) &&
                 rs.CullMode == _lastCullMode &&
                 rs.FillMode == _lastFillMode &&
@@ -683,7 +712,10 @@ internal static class GpuBandwidthFastPathPatch
                     uint vDirty = Unsafe.As<bool, uint>(ref modV[0]);
                     if ((sDirty | vDirty) == 0UL)
                     {
-                        NotifyEntityReplayDirectDraw?.Invoke();
+                        if (PerfFixes.EntityReplayPatch.IsRecordingActive)
+                        {
+                            NotifyEntityReplayDirectDraw?.Invoke();
+                        }
                         return true;
                     }
                 }

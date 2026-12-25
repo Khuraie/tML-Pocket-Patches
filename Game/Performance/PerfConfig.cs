@@ -130,7 +130,7 @@ public sealed class PerfConfig
 
     public static PerfConfig CreateLowPreset() => new()
     {
-        GcSustainedLowLatency = true,
+        GcSustainedLowLatency = false,
         OffscreenDustCulling = true,
         OffscreenGoreCulling = true,
         MaxActiveDustBudget = LowDustBudget,

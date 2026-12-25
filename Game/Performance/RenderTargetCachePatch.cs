@@ -6,6 +6,7 @@ using System.Threading;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil;
+using Mono.Cecil.Cil;
 using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
@@ -54,6 +55,7 @@ public static class RenderTargetCachePatch
     private static int _dirtyPhaseMask;
     private static int _worldTileMutationEpoch;
     private static bool _waterCleanEmpty;
+    private static bool _backWaterCleanEmpty;
     private static bool _bgCleanEmpty;
     private static bool _wallCleanEmpty;
     private static bool _blackCleanEmpty;
@@ -103,6 +105,7 @@ public static class RenderTargetCachePatch
         typeof(GraphicsDevice).GetField("renderTargetCount", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) is not null;
 
     internal static bool IsWaterCleanEmpty => _waterCleanEmpty;
+    internal static bool IsBackWaterCleanEmpty => _backWaterCleanEmpty;
     internal static bool IsBackgroundCleanEmpty => _bgCleanEmpty;
     internal static bool IsWallCleanEmpty => _wallCleanEmpty;
     internal static bool IsBlackCleanEmpty => _blackCleanEmpty;
@@ -199,13 +202,14 @@ public static class RenderTargetCachePatch
                 hookOrder));
 
             int compositeSkips = InstallEmptyCompositeSkips(created, hookOrder);
+            int rtUnbindSkips = InstallRedundantUnbindSkips(created);
             created.Insert(0, new StateResetDisposable());
 
             Console.WriteLine(
                 $"[MobilePerfRenderTarget] Active: cadence={_cadence}, parking={(_allowRoundRobinParking ? "on" : "mod")}, " +
-                $"emptySkip=(water:{(_allowWaterEmptySkip ? "on" : "mod")},bg:{(_allowBgEmptySkip ? "on" : "mod")}," +
+                $"emptySkip=(water:{(_allowWaterEmptySkip ? "on" : "mod")},backWater:{(_allowWaterEmptySkip ? "on" : "mod")},bg:{(_allowBgEmptySkip ? "on" : "mod")}," +
                 $"wall:{(_allowWallEmptySkip ? "on" : "mod")},black:{(_allowBlackEmptySkip ? "on" : "mod")}), " +
-                $"compositeSkip={compositeSkips}/2, backbufferRestore={BackBufferRestoreStatus}.");
+                $"compositeSkip={compositeSkips}/2, unbindSkip={rtUnbindSkips}/2, backbufferRestore={BackBufferRestoreStatus}.");
             return created;
         }
         catch
@@ -268,9 +272,187 @@ public static class RenderTargetCachePatch
         return installed;
     }
 
+    [ThreadStatic]
+    private static bool _inRenderTiles;
+
+    private static int InstallRedundantUnbindSkips(List<IDisposable> created)
+    {
+        int installed = 0;
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+
+        try
+        {
+            MethodInfo? renderBg = typeof(Main).GetMethod("RenderBackground", flags, null, Type.EmptyTypes, null);
+            if (renderBg is not null)
+            {
+                GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+                    "Main.RenderBackgroundSkipMidUnbind",
+                    renderBg,
+                    TryPatchRenderBackgroundMidUnbind);
+                if (res.Hook is not null)
+                {
+                    created.Add(res.Hook);
+                    installed++;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfRenderTarget] RenderBackground mid-unbind skip skipped: {ex.Message}");
+        }
+
+        try
+        {
+            MethodInfo? renderTiles = typeof(Main).GetMethod("RenderTiles", flags, null, Type.EmptyTypes, null);
+            MethodInfo? renderBlack = typeof(Main).GetMethod("RenderBlack", flags, null, Type.EmptyTypes, null);
+            if (renderTiles is not null && renderBlack is not null &&
+                !IlConflictGuard.Inspect(renderTiles).HasExternalILHooks &&
+                !IlConflictGuard.Inspect(renderTiles).HasExternalDetours &&
+                !IlConflictGuard.Inspect(renderBlack).HasExternalILHooks &&
+                !IlConflictGuard.Inspect(renderBlack).HasExternalDetours)
+            {
+                GuardedHookResult tilesRes = IlConflictGuard.TryInstallILHook(
+                    "Main.RenderTilesMarkBlackNested",
+                    renderTiles,
+                    TryPatchRenderTilesMarkBlackNested);
+                GuardedHookResult blackRes = tilesRes.Hook is not null
+                    ? IlConflictGuard.TryInstallILHook(
+                        "Main.RenderBlackSkipNestedUnbind",
+                        renderBlack,
+                        TryPatchRenderBlackSkipNestedUnbind)
+                    : default!;
+                if (tilesRes.Hook is not null && blackRes.Hook is not null)
+                {
+                    created.Add(tilesRes.Hook);
+                    created.Add(blackRes.Hook);
+                    installed++;
+                }
+                else
+                {
+                    tilesRes.Hook?.Dispose();
+                    blackRes.Hook?.Dispose();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfRenderTarget] RenderBlack nested-unbind skip skipped: {ex.Message}");
+        }
+
+        return installed;
+    }
+
+    internal static bool TryPatchRenderBackgroundMidUnbind(ILContext il)
+    {
+        // Replace: GraphicsDevice.SetRenderTarget(null); immediately followed by GraphicsDevice.SetRenderTarget(backgroundTarget);
+        var instrs = il.Instrs;
+        for (int i = 0; i + 8 < instrs.Count; i++)
+        {
+            if (instrs[i].OpCode == CecilOpCodes.Ldarg_0 &&
+                instrs[i + 1].Operand is MethodReference gd1 && gd1.Name == "get_GraphicsDevice" &&
+                instrs[i + 2].OpCode == CecilOpCodes.Ldnull &&
+                instrs[i + 3].OpCode == CecilOpCodes.Callvirt &&
+                instrs[i + 3].Operand is MethodReference setRt1 && setRt1.Name == "SetRenderTarget" && setRt1.Parameters.Count == 1 &&
+                instrs[i + 4].OpCode == CecilOpCodes.Ldarg_0 &&
+                instrs[i + 5].Operand is MethodReference gd2 && gd2.Name == "get_GraphicsDevice" &&
+                instrs[i + 6].OpCode == CecilOpCodes.Ldarg_0 &&
+                instrs[i + 7].Operand is FieldReference bgField && bgField.Name == "backgroundTarget" &&
+                instrs[i + 8].OpCode == CecilOpCodes.Callvirt &&
+                instrs[i + 8].Operand is MethodReference setRt2 && setRt2.Name == "SetRenderTarget" && setRt2.Parameters.Count == 1)
+            {
+                for (int k = 0; k < 4; k++)
+                {
+                    instrs[i + k].OpCode = CecilOpCodes.Nop;
+                    instrs[i + k].Operand = null;
+                }
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool TryPatchRenderTilesMarkBlackNested(ILContext il)
+    {
+        var c = new ILCursor(il);
+        if (!c.TryGotoNext(MoveType.Before, i =>
+            (i.OpCode == CecilOpCodes.Call || i.OpCode == CecilOpCodes.Callvirt) &&
+            i.Operand is MethodReference mr &&
+            mr.Name == "RenderBlack" &&
+            mr.DeclaringType.FullName == "Terraria.Main"))
+        {
+            return false;
+        }
+
+        // Guard `this.RenderBlack()` with _inRenderTiles = true / false via try/finally.
+        // Include the preceding `ldarg.0` so the evaluation stack is empty at try entry.
+        var callInstr = c.Next!;
+        var afterCall = callInstr.Next;
+        if (afterCall is null || callInstr.Previous?.OpCode != CecilOpCodes.Ldarg_0)
+        {
+            return false;
+        }
+
+        c.Index--; // before `ldarg.0`
+        MethodReference setNested = il.Import(typeof(RenderTargetCachePatch).GetMethod(
+            nameof(SetInRenderTiles), BindingFlags.Static | BindingFlags.NonPublic)!);
+        c.MoveAfterLabels();
+        c.Emit(CecilOpCodes.Ldc_I4_1);
+        var insertedTryStart = c.Prev!;
+        c.Emit(CecilOpCodes.Call, setNested);
+        c.Index += 2; // move past `ldarg.0; call RenderBlack()`
+        c.Emit(CecilOpCodes.Leave, afterCall);
+        c.Emit(CecilOpCodes.Ldc_I4_0);
+        var insertedFinallyStart = c.Prev!;
+        c.Emit(CecilOpCodes.Call, setNested);
+        c.Emit(CecilOpCodes.Endfinally);
+
+        il.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Finally)
+        {
+            TryStart = insertedTryStart,
+            TryEnd = insertedFinallyStart,
+            HandlerStart = insertedFinallyStart,
+            HandlerEnd = afterCall,
+        });
+        return true;
+    }
+
+    internal static bool TryPatchRenderBlackSkipNestedUnbind(ILContext il)
+    {
+        var instrs = il.Instrs;
+        for (int i = 0; i + 3 < instrs.Count; i++)
+        {
+            if (instrs[i].OpCode == CecilOpCodes.Ldarg_0 &&
+                instrs[i + 1].Operand is MethodReference gd && gd.Name == "get_GraphicsDevice" &&
+                instrs[i + 2].OpCode == CecilOpCodes.Ldnull &&
+                instrs[i + 3].OpCode == CecilOpCodes.Callvirt &&
+                instrs[i + 3].Operand is MethodReference setRt && setRt.Name == "SetRenderTarget" && setRt.Parameters.Count == 1)
+            {
+                MethodReference helper = il.Import(typeof(RenderTargetCachePatch).GetMethod(
+                    nameof(UnbindRenderBlackTarget), BindingFlags.Static | BindingFlags.NonPublic)!);
+                instrs[i + 3].OpCode = CecilOpCodes.Call;
+                instrs[i + 3].Operand = helper;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void SetInRenderTiles(bool value) => _inRenderTiles = value;
+
+    private static void UnbindRenderBlackTarget(GraphicsDevice gd, RenderTarget2D? target)
+    {
+        if (!_inRenderTiles || target is not null)
+        {
+            gd.SetRenderTarget(target);
+        }
+    }
+
     private static bool TryPatchDoDrawEmptyTargets(ILContext il)
     {
         int patched = 0;
+        patched += ReplaceTargetSpriteDraw(il, "backWaterTarget", nameof(DrawBackWaterTargetIfNotEmpty));
         patched += ReplaceTargetSpriteDraw(il, "backgroundTarget", nameof(DrawBackgroundTargetIfNotEmpty));
         patched += ReplaceTargetSpriteDraw(il, "waterTarget", nameof(DrawWaterTargetIfNotEmpty));
         patched += TryPatchDoDrawBackBufferRestore(il);
@@ -386,6 +568,12 @@ public static class RenderTargetCachePatch
         return replaced;
     }
 
+    private static void DrawBackWaterTargetIfNotEmpty(SpriteBatch sb, Texture2D tex, Vector2 pos, Color color)
+    {
+        if (_backWaterCleanEmpty) return;
+        sb.Draw(tex, pos, color);
+    }
+
     private static void DrawBackgroundTargetIfNotEmpty(SpriteBatch sb, Texture2D tex, Vector2 pos, Color color)
     {
         if (_bgCleanEmpty) return;
@@ -472,6 +660,31 @@ public static class RenderTargetCachePatch
                (!waterCleanEmpty && IsApproachingEdge(screenPosition, sceneWaterPos, offScreenRange, thresholdFraction, zoomX, zoomY, screenWidth, screenHeight));
     }
 
+    internal static bool IsAnyTargetApproachingEdgeWithBackWater(
+        Vector2 screenPosition,
+        int offScreenRange,
+        Vector2 sceneTilePos,
+        Vector2 sceneTile2Pos,
+        Vector2 sceneWallPos,
+        bool wallCleanEmpty,
+        Vector2 sceneBackgroundPos,
+        bool bgCleanEmpty,
+        bool backWaterCleanEmpty,
+        Vector2 sceneWaterPos,
+        bool waterCleanEmpty,
+        float thresholdFraction = 0.45f,
+        float zoomX = 1f,
+        float zoomY = 1f,
+        int screenWidth = 0,
+        int screenHeight = 0) =>
+        IsAnyTargetApproachingEdge(
+            screenPosition, offScreenRange,
+            sceneTilePos, sceneTile2Pos,
+            sceneWallPos, wallCleanEmpty,
+            sceneBackgroundPos, bgCleanEmpty && backWaterCleanEmpty,
+            sceneWaterPos, waterCleanEmpty,
+            thresholdFraction, zoomX, zoomY, screenWidth, screenHeight);
+
     internal static void NotifyWorldTilesMutated(bool includeLiquid = true)
     {
         unchecked
@@ -496,6 +709,20 @@ public static class RenderTargetCachePatch
         bool hasTiles,
         bool hasWalls,
         bool hasLiquid,
+        bool isAboveSurface) =>
+        ComputeEmptyTransitionDirtyMask(
+            waterCleanEmpty, backWaterCleanEmpty: false, bgCleanEmpty, wallCleanEmpty, blackCleanEmpty,
+            hasTiles, hasWalls, hasLiquid, isAboveSurface);
+
+    internal static int ComputeEmptyTransitionDirtyMask(
+        bool waterCleanEmpty,
+        bool backWaterCleanEmpty,
+        bool bgCleanEmpty,
+        bool wallCleanEmpty,
+        bool blackCleanEmpty,
+        bool hasTiles,
+        bool hasWalls,
+        bool hasLiquid,
         bool isAboveSurface)
     {
         int mask = 0;
@@ -504,7 +731,7 @@ public static class RenderTargetCachePatch
             mask |= PhaseWallsMask;
         }
 
-        if ((waterCleanEmpty && hasLiquid) || (bgCleanEmpty && (!isAboveSurface || hasLiquid)))
+        if (((waterCleanEmpty || backWaterCleanEmpty) && hasLiquid) || (bgCleanEmpty && (!isAboveSurface || hasLiquid)))
         {
             mask |= PhaseBgWaterMask;
         }
@@ -633,7 +860,7 @@ public static class RenderTargetCachePatch
         // mark that target's renderCount phase dirty so round-robin does not park until it runs.
         // Throttle full-viewport scans during continuous surface/sky flight (64px is well inside
         // Main.offScreenRange = 192px) so empty sky targets do not scan ~15k tiles every frame.
-        if (_waterCleanEmpty || _bgCleanEmpty || _wallCleanEmpty || _blackCleanEmpty)
+        if (_waterCleanEmpty || _backWaterCleanEmpty || _bgCleanEmpty || _wallCleanEmpty || _blackCleanEmpty)
         {
             bool shouldRecheckEmpty = _dirtyPhaseMask != 0 ||
                 cameraJumped ||
@@ -647,6 +874,7 @@ public static class RenderTargetCachePatch
                 ViewportScan scan = GetCurrentViewportScan();
                 int transitionMask = ComputeEmptyTransitionDirtyMask(
                     _waterCleanEmpty,
+                    _backWaterCleanEmpty,
                     _bgCleanEmpty,
                     _wallCleanEmpty,
                     _blackCleanEmpty,
@@ -667,7 +895,7 @@ public static class RenderTargetCachePatch
         if (Main.renderCount is >= 0 and <= 3)
         {
             bool approachingEdge = _hasBuiltWorldTargets && !Main.gamePaused &&
-                IsAnyTargetApproachingEdge(
+                IsAnyTargetApproachingEdgeWithBackWater(
                     Main.screenPosition,
                     Main.offScreenRange,
                     Main.sceneTilePos,
@@ -676,6 +904,7 @@ public static class RenderTargetCachePatch
                     _wallCleanEmpty,
                     Main.sceneBackgroundPos,
                     _bgCleanEmpty,
+                    _backWaterCleanEmpty,
                     Main.sceneWaterPos,
                     _waterCleanEmpty,
                     zoomX: currentZoom.X,
@@ -773,6 +1002,7 @@ public static class RenderTargetCachePatch
             (_bgNeedsCalamityLayerGuard && HasCalamityBeforeAllTilesSubscribers()))
         {
             _bgCleanEmpty = false;
+            _backWaterCleanEmpty = false;
             orig(main);
             return;
         }
@@ -780,17 +1010,27 @@ public static class RenderTargetCachePatch
         ViewportScan scan = GetCurrentViewportScan();
         if (scan.IsAboveSurface && !scan.HasLiquid)
         {
-            if (_bgCleanEmpty)
+            if (_bgCleanEmpty && (!_allowWaterEmptySkip || _backWaterCleanEmpty))
             {
                 return;
             }
 
             orig(main);
             _bgCleanEmpty = true;
+            _backWaterCleanEmpty = _allowWaterEmptySkip;
             return;
         }
 
         _bgCleanEmpty = false;
+        if (!scan.HasLiquid && _allowWaterEmptySkip)
+        {
+            // Underground dry frame: RenderBackground still clears backWaterTarget and renders backgroundTarget.
+            orig(main);
+            _backWaterCleanEmpty = true;
+            return;
+        }
+
+        _backWaterCleanEmpty = false;
         orig(main);
     }
 
@@ -1063,6 +1303,7 @@ public static class RenderTargetCachePatch
     private static void ClearEmptyFlags()
     {
         _waterCleanEmpty = false;
+        _backWaterCleanEmpty = false;
         _bgCleanEmpty = false;
         _wallCleanEmpty = false;
         _blackCleanEmpty = false;

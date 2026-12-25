@@ -173,12 +173,13 @@ public static class TileDrawBatchPatch
 
             int loaderMasks = InstallLoaderDrawHookBitmasks(created, hookOrder);
             bool musicMaskActive = TryInstallSceneMetricsMusicGuard(created, hookOrder);
+            bool solidTileBatchGuard = TryInstallSolidTileBatchSkip(created);
 
             created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfTileBatch] Active: zeroAllocVb={vbHooks}/2, sortedDiscard={discardHooks}/2, " +
                 $"emptyPassGuards={tileDrawingHooks}/3, loaderBitmasks={loaderMasks}/8, " +
-                $"musicBoxGuard={(musicMaskActive ? "on" : "off")}.");
+                $"musicBoxGuard={(musicMaskActive ? "on" : "off")}, solidTileBatchGuard={(solidTileBatchGuard ? "on" : "off")}.");
             return created;
         }
         catch
@@ -504,6 +505,100 @@ public static class TileDrawBatchPatch
         }
 
         return installed;
+    }
+
+    [ThreadStatic]
+    private static bool _solidTileBatchBegun;
+
+    private static bool TryInstallSolidTileBatchSkip(List<IDisposable> created)
+    {
+        try
+        {
+            MethodInfo? target = typeof(Main).GetMethod("DoDraw_Tiles_Solid", AnyFlags, null, Type.EmptyTypes, null);
+            if (target is null)
+            {
+                return false;
+            }
+
+            GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+                "Main.DoDrawTilesSolidEmptyTileBatchSkip",
+                target,
+                TryApplySkipEmptySolidTileBatch,
+                skipIfExternalILHook: false);
+            if (res.Hook is not null)
+            {
+                created.Add(res.Hook);
+                return true;
+            }
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfTileBatch] Skipped DoDraw_Tiles_Solid empty TileBatch guard ({ex.Message}).");
+            return false;
+        }
+    }
+
+    internal static bool TryApplySkipEmptySolidTileBatch(ILContext il)
+    {
+        MethodReference beginHelper = il.Import(PerfPatchManager.Method(
+            typeof(TileDrawBatchPatch),
+            nameof(BeginSolidTileBatchIfNeeded),
+            typeof(TileBatch),
+            typeof(RasterizerState),
+            typeof(Matrix)));
+        MethodReference endHelper = il.Import(PerfPatchManager.Method(
+            typeof(TileDrawBatchPatch),
+            nameof(EndSolidTileBatchIfNeeded),
+            typeof(TileBatch)));
+
+        int beginReplaced = 0;
+        int endReplaced = 0;
+        for (int i = 0; i < il.Instrs.Count; i++)
+        {
+            Mono.Cecil.Cil.Instruction ins = il.Instrs[i];
+            if (ins.OpCode == CecilOpCodes.Callvirt &&
+                ins.Operand is MethodReference mr &&
+                mr.DeclaringType.FullName == typeof(TileBatch).FullName)
+            {
+                if (mr.Name == "Begin" && mr.Parameters.Count == 2 && beginReplaced == 0)
+                {
+                    ins.OpCode = CecilOpCodes.Call;
+                    ins.Operand = beginHelper;
+                    beginReplaced++;
+                }
+                else if (mr.Name == "End" && mr.Parameters.Count == 0 && endReplaced == 0)
+                {
+                    ins.OpCode = CecilOpCodes.Call;
+                    ins.Operand = endHelper;
+                    endReplaced++;
+                }
+            }
+        }
+
+        return beginReplaced == 1 && endReplaced == 1;
+    }
+
+    private static void BeginSolidTileBatchIfNeeded(TileBatch batch, RasterizerState rasterizer, Matrix transform)
+    {
+        if (Main.drawToScreen)
+        {
+            _solidTileBatchBegun = true;
+            batch.Begin(rasterizer, transform);
+            return;
+        }
+
+        _solidTileBatchBegun = false;
+    }
+
+    private static void EndSolidTileBatchIfNeeded(TileBatch batch)
+    {
+        if (_solidTileBatchBegun)
+        {
+            _solidTileBatchBegun = false;
+            batch.End();
+        }
     }
 
     private static bool TryInstallSceneMetricsMusicGuard(List<IDisposable> created, DetourConfig order)

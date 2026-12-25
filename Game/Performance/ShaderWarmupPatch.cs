@@ -1645,6 +1645,8 @@ internal static class ShaderWarmupPatch
 
     internal const uint ExpectedVulkanCacheMagic = 0x43504B56u; // "VKPC"
     internal const uint MinVulkanCacheFormatVersion = 2u;
+    internal const int VulkanPipelineCacheHeaderBytes = 48;
+    internal const int VulkanPipelineCacheMaxBytes = 32 * 1024 * 1024;
 
     internal static long ComputeMinWarmVulkanCacheBytes(int loadedModCount)
     {
@@ -1674,18 +1676,11 @@ internal static class ShaderWarmupPatch
             {
                 return IsWarmVulkanCacheFile(explicitPath, minWarmCacheBytes, ExpectedVulkanCacheMagic, MinVulkanCacheFormatVersion);
             }
-            string? cacheDir = Environment.GetEnvironmentVariable("TML_ANDROID_CACHE");
-            if (string.IsNullOrEmpty(cacheDir) || !Directory.Exists(cacheDir))
-            {
-                return false;
-            }
-            foreach (string file in Directory.EnumerateFiles(cacheDir, "vk_pipeline_*.bin"))
-            {
-                if (IsWarmVulkanCacheFile(file, minWarmCacheBytes, ExpectedVulkanCacheMagic, MinVulkanCacheFormatVersion))
-                {
-                    return true;
-                }
-            }
+            // The native cache path is selected after Vulkan reports the physical device. An
+            // arbitrary matching file in the shared directory may belong to another GPU, so it
+            // cannot prove that the active driver can load the cache. Require the runtime to
+            // provide the exact device-specific path instead of falsely skipping warmup.
+            return false;
         }
         catch
         {
@@ -1697,19 +1692,48 @@ internal static class ShaderWarmupPatch
     internal static bool IsWarmVulkanCacheFile(string path, long minBytes, uint expectedMagic, uint minVersion)
     {
         var info = new FileInfo(path);
-        if (!info.Exists || info.Length < minBytes)
+        if (!info.Exists || info.Length < minBytes || info.Length < VulkanPipelineCacheHeaderBytes + 32 ||
+            info.Length > VulkanPipelineCacheHeaderBytes + VulkanPipelineCacheMaxBytes)
         {
             return false;
         }
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        Span<byte> header = stackalloc byte[8];
-        if (fs.Read(header) < 8)
+        byte[] header = new byte[VulkanPipelineCacheHeaderBytes];
+        if (fs.Read(header, 0, header.Length) != header.Length)
         {
             return false;
         }
-        uint magic = BitConverter.ToUInt32(header.Slice(0, 4));
-        uint version = BitConverter.ToUInt32(header.Slice(4, 4));
-        return magic == expectedMagic && version >= minVersion;
+        uint magic = BitConverter.ToUInt32(header, 0);
+        uint version = BitConverter.ToUInt32(header, 4);
+        if (magic != expectedMagic || version != minVersion)
+        {
+            return false;
+        }
+        long payloadLength = info.Length - VulkanPipelineCacheHeaderBytes;
+        uint declaredLength = BitConverter.ToUInt32(header, 40);
+        if (declaredLength != payloadLength || declaredLength < 32 || declaredLength > VulkanPipelineCacheMaxBytes)
+        {
+            return false;
+        }
+        byte[] payload = new byte[declaredLength];
+        if (fs.Read(payload, 0, payload.Length) != payload.Length)
+        {
+            return false;
+        }
+        return ComputeVulkanCacheCrc32(payload) == BitConverter.ToUInt32(header, 44);
+    }
+
+    internal static uint ComputeVulkanCacheCrc32(ReadOnlySpan<byte> data)
+    {
+        uint crc = 0;
+        for (int i = 0; i < data.Length; i++)
+        {
+            uint r = (uint)((byte)crc ^ data[i]);
+            for (int bit = 0; bit < 8; bit++)
+                r = ((r & 1) == 0 ? 0u : 0xEDB88320u) ^ (r >> 1);
+            crc = (r ^ 0xFF000000u) ^ (crc >> 8);
+        }
+        return crc;
     }
 
     private static bool StampMatches(string path, string expected)

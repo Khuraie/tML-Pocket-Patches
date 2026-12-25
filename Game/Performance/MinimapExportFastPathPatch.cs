@@ -6,11 +6,17 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using ReLogic.Threading;
 using Terraria;
 using Terraria.Graphics.Light;
 using Terraria.Map;
+using CecilOpCodes = Mono.Cecil.Cil.OpCodes;
+using EmitOpCodes = System.Reflection.Emit.OpCodes;
 
 namespace MobileLauncher.Patches.Performance;
 
@@ -57,9 +63,33 @@ internal static class MinimapExportFastPathPatch
     [ThreadStatic]
     private static ulong[]? _nativeScanBuffer;
 
+    private delegate void DrawToMapSectionOrig(Main self, int secX, int secY);
+    private delegate void DrawToMapSectionHook(DrawToMapSectionOrig orig, Main self, int secX, int secY);
+
+    private const int MapSectionWidth = 200;
+    private const int MapSectionHeight = 150;
+
     private static Func<ushort>? _getSkyPosition;
     private static bool _allowSkyFastPath;
     private static bool _layoutVerified;
+    private static bool _sectionBatchActive;
+    private static RenderTarget2D? _batchedMapTarget;
+    private static GraphicsDevice? _batchedMapDevice;
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_mapColorCacheArray")]
+    private static extern ref Color[]? MapColorCacheArrayRef(Main main);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "mapTarget")]
+    private static extern ref RenderTarget2D[,]? MapTargetRef(Main main);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "initMap")]
+    private static extern ref bool[,]? InitMapRef(Main main);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "mapSectionTexture")]
+    private static extern ref Texture2D? MapSectionTextureRef(Main main);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "checkMap")]
+    private static extern bool CheckMap(Main main, int x, int y);
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeLightMap")]
     private static extern ref LightMap ActiveLightMapRef(LightingEngine engine);
@@ -140,8 +170,11 @@ internal static class MinimapExportFastPathPatch
             created.Add(new StateResetDisposable());
             created.Add(res.Hook);
 
+            bool sectionFast = TryInstallDrawToMapSectionFastPath(created, hookOrder);
+
             Console.WriteLine(
-                $"[MobilePerfMinimap] Active: zeroChangeSkip=on, skyFastPath={(_allowSkyFastPath ? "on" : "off")}, nativeRust={(NativeRenderKernels.IsAvailable ? "on" : "off")}.");
+                $"[MobilePerfMinimap] Active: zeroChangeSkip=on, skyFastPath={(_allowSkyFastPath ? "on" : "off")}, " +
+                $"sectionFastPath={(sectionFast ? "on" : "off")}, nativeRust={(NativeRenderKernels.IsAvailable ? "on" : "off")}.");
             return created;
         }
         catch (Exception ex)
@@ -199,8 +232,8 @@ internal static class MinimapExportFastPathPatch
                 typeof(MapHelper),
                 skipVisibility: true);
             ILGenerator il = dm.GetILGenerator();
-            il.Emit(OpCodes.Ldsfld, field);
-            il.Emit(OpCodes.Ret);
+            il.Emit(EmitOpCodes.Ldsfld, field);
+            il.Emit(EmitOpCodes.Ret);
             return dm.CreateDelegate<Func<ushort>>();
         }
         catch
@@ -474,11 +507,311 @@ internal static class MinimapExportFastPathPatch
         }
     }
 
+    private static bool TryInstallDrawToMapSectionFastPath(List<IDisposable> created, DetourConfig hookOrder)
+    {
+        try
+        {
+            Type mainType = typeof(Main);
+            MethodInfo? drawSection = mainType.GetMethod(
+                "DrawToMap_Section", AnyFlags, null, new[] { typeof(int), typeof(int) }, null);
+            MethodInfo? doDraw = mainType.GetMethod(
+                "DoDraw", AnyFlags, null, new[] { typeof(GameTime) }, null);
+            if (drawSection is null || !IsUnhooked(drawSection) ||
+                mainType.GetField("_mapColorCacheArray", AnyFlags)?.FieldType != typeof(Color[]) ||
+                mainType.GetField("mapTarget", AnyFlags)?.FieldType != typeof(RenderTarget2D[,]) ||
+                mainType.GetField("initMap", AnyFlags)?.FieldType != typeof(bool[,]) ||
+                mainType.GetField("mapSectionTexture", AnyFlags)?.FieldType != typeof(Texture2D) ||
+                mainType.GetMethod("checkMap", AnyFlags, null, new[] { typeof(int), typeof(int) }, null) is null)
+            {
+                return false;
+            }
+
+            created.Add(new Hook(drawSection, (DrawToMapSectionHook)OnDrawToMapSectionFast, hookOrder));
+
+            if (doDraw is not null)
+            {
+                GuardedHookResult batchRes = IlConflictGuard.TryInstallILHook(
+                    "Minimap.BatchMapSectionsInDoDraw",
+                    doDraw,
+                    TryPatchDoDrawMapSectionBatch,
+                    skipIfExternalILHook: false);
+                if (batchRes.Hook is not null)
+                {
+                    created.Add(batchRes.Hook);
+                }
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfMinimap] DrawToMap_Section fast path skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    internal static bool TryPatchDoDrawMapSectionBatch(ILContext il)
+    {
+        var instrs = il.Instrs;
+        int callIdx = -1;
+        for (int i = 0; i < instrs.Count; i++)
+        {
+            if (instrs[i].Operand is MethodReference mr &&
+                mr.Name == "DrawToMap_Section" &&
+                mr.DeclaringType.FullName == "Terraria.Main")
+            {
+                callIdx = i;
+                break;
+            }
+        }
+
+        if (callIdx < 0)
+        {
+            return false;
+        }
+
+        // Find the loop-exit call to `TimeLogger.DetailedDrawTime(3)` immediately after the while loop.
+        int detailedIdx = -1;
+        for (int k = callIdx + 1; k < Math.Min(instrs.Count, callIdx + 30); k++)
+        {
+            if (instrs[k].OpCode == CecilOpCodes.Call &&
+                instrs[k].Operand is MethodReference mr &&
+                mr.Name == "DetailedDrawTime" &&
+                k > 0 && instrs[k - 1].MatchLdcI4(3))
+            {
+                detailedIdx = k - 1;
+                break;
+            }
+        }
+
+        // Walk back to the loop header (first instruction whose operand targets the while condition or `call GetNextMapDraw`).
+        int loopStartIdx = -1;
+        for (int k = callIdx - 1; k >= Math.Max(0, callIdx - 25); k--)
+        {
+            if (instrs[k].OpCode == CecilOpCodes.Callvirt &&
+                instrs[k].Operand is MethodReference mr &&
+                mr.Name == "Start" &&
+                mr.DeclaringType.FullName == "System.Diagnostics.Stopwatch")
+            {
+                loopStartIdx = k + 1;
+                break;
+            }
+        }
+
+        if (loopStartIdx < 0 || detailedIdx <= callIdx || loopStartIdx >= callIdx)
+        {
+            return false;
+        }
+
+        Instruction afterLoop = instrs[detailedIdx];
+        MethodReference beginBatch = il.Import(typeof(MinimapExportFastPathPatch).GetMethod(
+            nameof(BeginMapSectionBatch), BindingFlags.Static | BindingFlags.NonPublic)!);
+        MethodReference endBatch = il.Import(typeof(MinimapExportFastPathPatch).GetMethod(
+            nameof(EndMapSectionBatch), BindingFlags.Static | BindingFlags.NonPublic)!);
+
+        var c = new ILCursor(il) { Index = loopStartIdx };
+        c.MoveAfterLabels();
+        c.Emit(CecilOpCodes.Call, beginBatch);
+        Instruction tryStart = c.Prev!;
+
+        var endCursor = new ILCursor(il) { Index = il.Instrs.IndexOf(afterLoop) };
+        endCursor.Emit(CecilOpCodes.Leave, afterLoop);
+        Instruction leaveInstr = endCursor.Prev!;
+        endCursor.Emit(CecilOpCodes.Call, endBatch);
+        Instruction finallyStart = endCursor.Prev!;
+        endCursor.Emit(CecilOpCodes.Endfinally);
+
+        // Retarget any branch inside the try block that exited directly to `afterLoop` (e.g. `bge.s`
+        // on the 5 ms Stopwatch check) so it exits cleanly through `leaveInstr` -> `finally`.
+        int tryStartIdx = il.Instrs.IndexOf(tryStart);
+        int leaveIdx = il.Instrs.IndexOf(leaveInstr);
+        for (int k = tryStartIdx; k < leaveIdx; k++)
+        {
+            Instruction ins = il.Instrs[k];
+            if (ReferenceEquals(ins.Operand, afterLoop))
+            {
+                ins.Operand = leaveInstr;
+            }
+            else if (ins.Operand is ILLabel label && ReferenceEquals(label.Target, afterLoop))
+            {
+                label.Target = leaveInstr;
+            }
+        }
+
+        il.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Finally)
+        {
+            TryStart = tryStart,
+            TryEnd = finallyStart,
+            HandlerStart = finallyStart,
+            HandlerEnd = afterLoop,
+        });
+        return true;
+    }
+
+    internal static void BeginMapSectionBatch()
+    {
+        _sectionBatchActive = true;
+        _batchedMapTarget = null;
+        _batchedMapDevice = null;
+    }
+
+    internal static void EndMapSectionBatch()
+    {
+        _sectionBatchActive = false;
+        UnbindBatchedMapTarget();
+    }
+
+    internal static void UnbindBatchedMapTarget()
+    {
+        RenderTarget2D? bound = _batchedMapTarget;
+        GraphicsDevice? gd = _batchedMapDevice;
+        _batchedMapTarget = null;
+        _batchedMapDevice = null;
+        if (bound is not null && gd is not null && !gd.IsDisposed)
+        {
+            gd.SetRenderTarget(null);
+        }
+    }
+
+    internal static void RecordBatchedMapTargetBound(RenderTarget2D target, GraphicsDevice gd)
+    {
+        if (_sectionBatchActive)
+        {
+            _batchedMapTarget = target;
+            _batchedMapDevice = gd;
+        }
+    }
+
+    internal static bool HasBatchedMapTargetForTest => _batchedMapTarget is not null;
+    internal static bool IsSectionBatchActiveForTest => _sectionBatchActive;
+
+    private static void OnDrawToMapSectionFast(DrawToMapSectionOrig orig, Main self, int secX, int secY)
+    {
+        WorldMap? worldMap = Main.Map;
+        Color[]? colorCache = MapColorCacheArrayRef(self);
+        RenderTarget2D[,]? mapTargets = MapTargetRef(self);
+        bool[,]? initMaps = InitMapRef(self);
+        Texture2D? sectionTex = MapSectionTextureRef(self);
+        if (worldMap is null || colorCache is null || mapTargets is null || initMaps is null ||
+            sectionTex is null || sectionTex.IsDisposed || colorCache.Length < MapSectionWidth * MapSectionHeight)
+        {
+            UnbindBatchedMapTarget();
+            orig(self, secX, secY);
+            return;
+        }
+
+        int texMaxW = Main.textureMaxWidth;
+        int texMaxH = Main.textureMaxHeight;
+        if (texMaxW <= 0 || texMaxH <= 0)
+        {
+            UnbindBatchedMapTarget();
+            orig(self, secX, secY);
+            return;
+        }
+
+        int xStart = secX * MapSectionWidth;
+        int xEnd = xStart + MapSectionWidth;
+        int yStart = secY * MapSectionHeight;
+        int yEnd = yStart + MapSectionHeight;
+        int tx = xStart / texMaxW;
+        int ty = yStart / texMaxH;
+        int dstX = xStart % texMaxW;
+        int dstY = yStart % texMaxH;
+
+        if (!CheckMap(self, tx, ty))
+        {
+            return;
+        }
+
+        MapTile[,]? mapTiles = WorldMapTilesRef(worldMap);
+        if (mapTiles is null || xStart < 0 || yStart < 0 ||
+            xEnd > mapTiles.GetLength(0) || yEnd > mapTiles.GetLength(1))
+        {
+            UnbindBatchedMapTarget();
+            orig(self, secX, secY);
+            return;
+        }
+
+        // Column-major traversal matches WorldMap._tiles[x, y] layout while writing into the 120 KiB L2-resident cache.
+        FillMapSectionColorCacheColumnMajor(mapTiles, colorCache, xStart, yStart);
+
+        RenderTarget2D target = mapTargets[tx, ty];
+        GraphicsDevice gd = self.GraphicsDevice;
+        if (gd is null || gd.IsDisposed || target is null || target.IsDisposed)
+        {
+            initMaps[tx, ty] = false;
+            return;
+        }
+
+        bool reuseTarget = _sectionBatchActive && ReferenceEquals(_batchedMapTarget, target) && ReferenceEquals(_batchedMapDevice, gd);
+        if (!reuseTarget)
+        {
+            try
+            {
+                gd.SetRenderTarget(target);
+            }
+            catch (ObjectDisposedException)
+            {
+                UnbindBatchedMapTarget();
+                initMaps[tx, ty] = false;
+                return;
+            }
+
+            // Track immediately after bind succeeds so any early return (e.g. sectionTex.IsDisposed)
+            // still unbinds cleanly in EndMapSectionBatch().
+            RecordBatchedMapTargetBound(target, gd);
+        }
+
+        if (sectionTex.IsDisposed)
+        {
+            if (!_sectionBatchActive)
+            {
+                gd.SetRenderTarget(null);
+            }
+            return;
+        }
+
+        SpriteBatch sb = Main.spriteBatch;
+        sb.Begin(SpriteSortMode.Immediate, BlendState.AlphaBlend);
+        try
+        {
+            sectionTex.SetData(colorCache, 0, MapSectionWidth * MapSectionHeight);
+            sb.Draw(sectionTex, new Vector2(dstX, dstY), Color.White);
+        }
+        finally
+        {
+            sb.End();
+        }
+
+        if (!_sectionBatchActive)
+        {
+            gd.SetRenderTarget(null);
+        }
+    }
+
+    internal static void FillMapSectionColorCacheColumnMajor(MapTile[,] mapTiles, Color[] dst, int xStart, int yStart)
+    {
+        int xEnd = xStart + MapSectionWidth;
+        int yEnd = yStart + MapSectionHeight;
+        for (int x = xStart; x < xEnd; x++)
+        {
+            int colOffset = x - xStart;
+            for (int y = yStart; y < yEnd; y++)
+            {
+                MapTile mapTile = mapTiles[x, y];
+                dst[(y - yStart) * MapSectionWidth + colOffset] = MapHelper.GetMapTileXnaColor(ref mapTile);
+            }
+        }
+    }
+
     private static void ResetState()
     {
         _getSkyPosition = null;
         _allowSkyFastPath = false;
         _layoutVerified = false;
+        _sectionBatchActive = false;
+        _batchedMapTarget = null;
+        _batchedMapDevice = null;
         SharedContext.Colors = Array.Empty<Vector3>();
         SharedContext.MapTiles = null!;
         SharedContext.WorldTiles = default;

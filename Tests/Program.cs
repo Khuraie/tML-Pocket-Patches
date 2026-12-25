@@ -82,6 +82,11 @@ internal static class Program
         TestFrameState();
         TestFancyLightingAndWarmupFixes();
         TestPatchTextLocalization();
+        TestWave1And4LowRamGcSustainedLowLatency();
+        TestBackWaterCleanEmptyAndRenderUnbind();
+        TestEmptyDrawBatchGuardsMatchGameIl();
+        TestMapSectionFastPathAndDoDrawStopwatches();
+        TestPortedExperimentalLiquidAndReplay();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -538,15 +543,36 @@ internal static class Program
         string tmpPath = Path.Combine(Path.GetTempPath(), $"vk_cache_test_{Guid.NewGuid():N}.bin");
         try
         {
-            byte[] valid = new byte[32 * 1024];
+            const int payloadLen = 32 * 1024;
+            byte[] valid = new byte[ShaderWarmupPatch.VulkanPipelineCacheHeaderBytes + payloadLen];
+            for (int i = 0; i < payloadLen; i++)
+            {
+                valid[ShaderWarmupPatch.VulkanPipelineCacheHeaderBytes + i] = (byte)(i * 31 + 7);
+            }
+            uint crc = ShaderWarmupPatch.ComputeVulkanCacheCrc32(
+                valid.AsSpan(ShaderWarmupPatch.VulkanPipelineCacheHeaderBytes, payloadLen));
             BitConverter.TryWriteBytes(valid.AsSpan(0, 4), ShaderWarmupPatch.ExpectedVulkanCacheMagic);
             BitConverter.TryWriteBytes(valid.AsSpan(4, 4), 2u);
+            BitConverter.TryWriteBytes(valid.AsSpan(40, 4), (uint)payloadLen);
+            BitConverter.TryWriteBytes(valid.AsSpan(44, 4), crc);
             File.WriteAllBytes(tmpPath, valid);
             Assert(ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 16 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
-                "Valid 32 KiB VKPC v2 cache must pass vanilla threshold.");
+                "Valid 32 KiB VKPC v2 cache with CRC32 must pass vanilla threshold.");
             Assert(!ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 64 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
                 "32 KiB cache below 64 KiB threshold must fail.");
 
+            BitConverter.TryWriteBytes(valid.AsSpan(40, 4), (uint)(payloadLen - 4));
+            File.WriteAllBytes(tmpPath, valid);
+            Assert(!ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 16 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
+                "VKPC v2 cache with forged declared length must fail.");
+
+            BitConverter.TryWriteBytes(valid.AsSpan(40, 4), (uint)payloadLen);
+            valid[ShaderWarmupPatch.VulkanPipelineCacheHeaderBytes] ^= 0xFF;
+            File.WriteAllBytes(tmpPath, valid);
+            Assert(!ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 16 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
+                "VKPC v2 cache with corrupted payload CRC must fail.");
+
+            valid[ShaderWarmupPatch.VulkanPipelineCacheHeaderBytes] ^= 0xFF;
             BitConverter.TryWriteBytes(valid.AsSpan(4, 4), 1u);
             File.WriteAllBytes(tmpPath, valid);
             Assert(!ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 16 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
@@ -1962,6 +1988,276 @@ internal static class Program
         {
             Assert(rng.WithModifier((ulong)idx).Next(98, 100) == expected[idx],
                 $"FastRandom shimmer vector mismatch at index {idx}.");
+        }
+    }
+
+    private static void TestWave1And4LowRamGcSustainedLowLatency()
+    {
+        Assert(!PerfConfig.CreateLowPreset().GcSustainedLowLatency,
+            "Low preset must disable GcSustainedLowLatency.");
+        Assert(PerfConfig.CreateRecommendedPreset().GcSustainedLowLatency,
+            "Recommended preset must keep GcSustainedLowLatency enabled.");
+        Assert(PerfConfig.CreateHighPreset().GcSustainedLowLatency,
+            "High preset must keep GcSustainedLowLatency enabled.");
+        Assert(PerfConfig.CreateFlagshipPreset().GcSustainedLowLatency,
+            "Flagship preset must keep GcSustainedLowLatency enabled.");
+
+        Assert(!GcTuningPatch.ShouldUseSustainedLowLatency("balanced", "0", is64BitProcess: false, totalAvailableMemoryBytes: 3600L * 1024 * 1024),
+            "32-bit process must disable SustainedLowLatency.");
+        Assert(!GcTuningPatch.ShouldUseSustainedLowLatency("balanced", "0", is64BitProcess: true, totalAvailableMemoryBytes: 1024L * 1024 * 1024),
+            "<=1280 MiB heap cap (<=4 GiB phone) must disable SustainedLowLatency.");
+        Assert(!GcTuningPatch.ShouldUseSustainedLowLatency("balanced", "0", is64BitProcess: true, totalAvailableMemoryBytes: 1280L * 1024 * 1024),
+            "Exact 1280 MiB boundary must disable SustainedLowLatency.");
+        Assert(GcTuningPatch.ShouldUseSustainedLowLatency("balanced", "0", is64BitProcess: true, totalAvailableMemoryBytes: 3600L * 1024 * 1024),
+            "6 GiB phone (~3.6 GiB heap hard limit) must keep SustainedLowLatency enabled.");
+        Assert(!GcTuningPatch.ShouldUseSustainedLowLatency("power-saving", "0", is64BitProcess: true, totalAvailableMemoryBytes: 8L * 1024 * 1024 * 1024),
+            "power-saving profile must disable SustainedLowLatency.");
+        Assert(!GcTuningPatch.ShouldUseSustainedLowLatency("balanced", "7", is64BitProcess: true, totalAvailableMemoryBytes: 8L * 1024 * 1024 * 1024),
+            "GCConserveMemory>=7 must disable SustainedLowLatency.");
+    }
+
+    private static bool ProbeIlHookMatch(MethodInfo method, Func<ILContext, bool> manipulator)
+    {
+        try
+        {
+            using var hook = new ILHook(method, il =>
+            {
+                if (!manipulator(il))
+                {
+                    throw new InvalidOperationException("IL pattern did not match");
+                }
+            });
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TestBackWaterCleanEmptyAndRenderUnbind()
+    {
+        int mask = RenderTargetCachePatch.ComputeEmptyTransitionDirtyMask(
+            waterCleanEmpty: false,
+            backWaterCleanEmpty: true,
+            bgCleanEmpty: false,
+            wallCleanEmpty: false,
+            blackCleanEmpty: false,
+            hasTiles: false,
+            hasWalls: false,
+            hasLiquid: true,
+            isAboveSurface: false);
+        Assert(mask == RenderTargetCachePatch.PhaseBgWaterMask,
+            "BackWater liquid transition must dirty PhaseBgWaterMask independently from foreground waterTarget.");
+
+        Assert(RenderTargetCachePatch.IsAnyTargetApproachingEdgeWithBackWater(
+                screenPosition: new Vector2(500f, 500f),
+                offScreenRange: 192,
+                sceneTilePos: new Vector2(308f, 308f),
+                sceneTile2Pos: new Vector2(308f, 308f),
+                sceneWallPos: new Vector2(308f, 308f),
+                wallCleanEmpty: true,
+                sceneBackgroundPos: new Vector2(100f, 308f),
+                bgCleanEmpty: true,
+                backWaterCleanEmpty: false,
+                sceneWaterPos: new Vector2(308f, 308f),
+                waterCleanEmpty: true),
+            "Non-empty backWaterTarget must keep checking sceneBackgroundPos edge even when bgCleanEmpty is true.");
+
+        Assert(!RenderTargetCachePatch.IsAnyTargetApproachingEdgeWithBackWater(
+                screenPosition: new Vector2(500f, 500f),
+                offScreenRange: 192,
+                sceneTilePos: new Vector2(308f, 308f),
+                sceneTile2Pos: new Vector2(308f, 308f),
+                sceneWallPos: new Vector2(308f, 308f),
+                wallCleanEmpty: true,
+                sceneBackgroundPos: new Vector2(100f, 308f),
+                bgCleanEmpty: true,
+                backWaterCleanEmpty: true,
+                sceneWaterPos: new Vector2(308f, 308f),
+                waterCleanEmpty: true),
+            "Clean-empty bg + backWater targets may skip sceneBackgroundPos edge check.");
+
+        const BindingFlags instFlags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        MethodInfo renderBg = typeof(Main).GetMethod("RenderBackground", instFlags, null, Type.EmptyTypes, null)!;
+        MethodInfo renderTiles = typeof(Main).GetMethod("RenderTiles", instFlags, null, Type.EmptyTypes, null)!;
+        MethodInfo renderBlack = typeof(Main).GetMethod("RenderBlack", instFlags, null, Type.EmptyTypes, null)!;
+        Assert(ProbeIlHookMatch(renderBg, RenderTargetCachePatch.TryPatchRenderBackgroundMidUnbind),
+            "RenderBackground mid-unbind IL patch must match tModLoader Main.RenderBackground.");
+        Assert(ProbeIlHookMatch(renderTiles, RenderTargetCachePatch.TryPatchRenderTilesMarkBlackNested),
+            "RenderTiles nested-black IL patch must match tModLoader Main.RenderTiles.");
+        Assert(ProbeIlHookMatch(renderBlack, RenderTargetCachePatch.TryPatchRenderBlackSkipNestedUnbind),
+            "RenderBlack nested-unbind IL patch must match tModLoader Main.RenderBlack.");
+    }
+
+    private static void TestEmptyDrawBatchGuardsMatchGameIl()
+    {
+        const BindingFlags instFlags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        MethodInfo drawTilesSolid = typeof(Main).GetMethod("DoDraw_Tiles_Solid", instFlags, null, Type.EmptyTypes, null)!;
+        MethodInfo doDraw = typeof(Main).GetMethod("DoDraw", instFlags, null, new[] { typeof(GameTime) }, null)!;
+
+        Assert(ProbeIlHookMatch(drawTilesSolid, TileDrawBatchPatch.TryApplySkipEmptySolidTileBatch),
+            "DoDraw_Tiles_Solid empty TileBatch guard must match tModLoader IL.");
+        int uiBatchMatches = 0;
+        Assert(ProbeIlHookMatch(doDraw, il =>
+        {
+            uiBatchMatches = ParticleBudgetPatch.CountDoDrawEmptyParticleAndTextBatchPatches(il);
+            return uiBatchMatches == 4;
+        }), $"DoDraw empty particle/chat/combat batch guards must match all 4 sites (matched {uiBatchMatches}).");
+    }
+
+    private static void TestMapSectionFastPathAndDoDrawStopwatches()
+    {
+        const BindingFlags instFlags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        MethodInfo doDraw = typeof(Main).GetMethod("DoDraw", instFlags, null, new[] { typeof(GameTime) }, null)!;
+        Assert(ProbeIlHookMatch(doDraw, HotLoopPoolingPatch.TryApplyDoDrawStopwatchPool),
+            "DoDraw Stopwatch pooling IL patch must match tModLoader Main.DoDraw.");
+        Assert(ProbeIlHookMatch(doDraw, MinimapExportFastPathPatch.TryPatchDoDrawMapSectionBatch),
+            "DoDraw map-section batch IL patch must match tModLoader Main.DoDraw.");
+
+        // Verify all new Main.DoDraw ILHooks compose cleanly when stacked together.
+        using (var h1 = new ILHook(doDraw, il => Assert(HotLoopPoolingPatch.TryApplyDoDrawStopwatchPool(il), "Stacked DoDraw Stopwatch failed.")))
+        using (var h2 = new ILHook(doDraw, il => Assert(MinimapExportFastPathPatch.TryPatchDoDrawMapSectionBatch(il), "Stacked DoDraw map-section batch failed.")))
+        using (var h3 = new ILHook(doDraw, il => Assert(ParticleBudgetPatch.TryPatchDoDrawEmptyParticleAndTextBatches(il), "Stacked DoDraw empty UI batches failed.")))
+        {
+            Assert(h1.IsApplied && h2.IsApplied && h3.IsApplied, "All stacked Main.DoDraw ILHooks must apply cleanly.");
+        }
+
+        var mapTiles = new Terraria.Map.MapTile[200, 150];
+        var expected = new Color[200 * 150];
+        var actual = new Color[200 * 150];
+        for (int x = 0; x < 200; x++)
+        {
+            for (int y = 0; y < 150; y++)
+            {
+                mapTiles[x, y] = Terraria.Map.MapTile.Create((ushort)((x + y) % 10), (byte)((x * 3 + y * 5) & 0xFF), (byte)((x ^ y) & 0x1F));
+            }
+        }
+
+        FieldInfo colorLookupField = typeof(Terraria.Map.MapHelper).GetField("colorLookup", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)!;
+        object? savedLookup = colorLookupField.GetValue(null);
+        var syntheticLookup = new Color[32];
+        for (int i = 0; i < syntheticLookup.Length; i++)
+        {
+            syntheticLookup[i] = new Color((byte)(i * 7), (byte)(i * 11), (byte)(i * 13), (byte)255);
+        }
+        colorLookupField.SetValue(null, syntheticLookup);
+        try
+        {
+            int idx = 0;
+            for (int y = 0; y < 150; y++)
+            {
+                for (int x = 0; x < 200; x++)
+                {
+                    Terraria.Map.MapTile tile = mapTiles[x, y];
+                    expected[idx++] = Terraria.Map.MapHelper.GetMapTileXnaColor(ref tile);
+                }
+            }
+
+            MinimapExportFastPathPatch.FillMapSectionColorCacheColumnMajor(mapTiles, actual, 0, 0);
+            Assert(actual.SequenceEqual(expected),
+                "Column-major DrawToMap_Section color cache fill must match vanilla row-major pixels identically.");
+        }
+        finally
+        {
+            colorLookupField.SetValue(null, savedLookup);
+        }
+
+        // Verify batched map-target fallback/disposed/unbind invariants (Wave 4 review fix).
+        var fakeTarget = Fixture<RenderTarget2D>();
+        var fakeDevice = Fixture<GraphicsDevice>();
+        typeof(GraphicsDevice).GetProperty(nameof(GraphicsDevice.IsDisposed))!.SetValue(fakeDevice, true);
+        MinimapExportFastPathPatch.BeginMapSectionBatch();
+        MinimapExportFastPathPatch.RecordBatchedMapTargetBound(fakeTarget, fakeDevice);
+        Assert(MinimapExportFastPathPatch.IsSectionBatchActiveForTest && MinimapExportFastPathPatch.HasBatchedMapTargetForTest,
+            "RecordBatchedMapTargetBound must track bound target immediately inside an active batch.");
+        MinimapExportFastPathPatch.UnbindBatchedMapTarget();
+        Assert(MinimapExportFastPathPatch.IsSectionBatchActiveForTest && !MinimapExportFastPathPatch.HasBatchedMapTargetForTest,
+            "UnbindBatchedMapTarget (fallback/ObjectDisposedException) must clear tracked target while keeping batch active.");
+        MinimapExportFastPathPatch.RecordBatchedMapTargetBound(fakeTarget, fakeDevice);
+        MinimapExportFastPathPatch.EndMapSectionBatch();
+        Assert(!MinimapExportFastPathPatch.IsSectionBatchActiveForTest && !MinimapExportFastPathPatch.HasBatchedMapTargetForTest,
+            "EndMapSectionBatch must end batch and clear tracked target.");
+
+        // Outside a batch, RecordBatchedMapTargetBound must not cache anything.
+        MinimapExportFastPathPatch.RecordBatchedMapTargetBound(fakeTarget, fakeDevice);
+        Assert(!MinimapExportFastPathPatch.HasBatchedMapTargetForTest,
+            "RecordBatchedMapTargetBound outside an active batch must remain a no-op.");
+
+        // Verify OnDrawToMapSectionFast IL invokes UnbindBatchedMapTarget before every fallback orig call and ObjectDisposedException return.
+        var fastMethod = typeof(MinimapExportFastPathPatch).GetMethod("OnDrawToMapSectionFast", BindingFlags.Static | BindingFlags.NonPublic)!;
+        string? dllPath = typeof(MinimapExportFastPathPatch).Assembly.Location;
+        using var asm = Mono.Cecil.AssemblyDefinition.ReadAssembly(dllPath);
+        var fastDef = asm.MainModule.GetType("MobileLauncher.Patches.Performance.MinimapExportFastPathPatch")
+            .Methods.First(m => m.Name == "OnDrawToMapSectionFast");
+        int unbindCalls = 0;
+        int origCalls = 0;
+        var ins = fastDef.Body.Instructions;
+        for (int i = 0; i < ins.Count; i++)
+        {
+            if (ins[i].Operand is Mono.Cecil.MethodReference mr && mr.Name == "UnbindBatchedMapTarget")
+            {
+                unbindCalls++;
+            }
+            if (ins[i].Operand is Mono.Cecil.MethodReference origMr && origMr.Name == "Invoke" &&
+                origMr.DeclaringType.Name == "DrawToMapSectionOrig")
+            {
+                origCalls++;
+                // Check immediately preceding call is UnbindBatchedMapTarget.
+                bool precededByUnbind = false;
+                for (int k = i - 1; k >= Math.Max(0, i - 6); k--)
+                {
+                    if (ins[k].Operand is Mono.Cecil.MethodReference pm && pm.Name == "UnbindBatchedMapTarget")
+                    {
+                        precededByUnbind = true;
+                        break;
+                    }
+                }
+                Assert(precededByUnbind, "Every orig(...) fallback in OnDrawToMapSectionFast must call UnbindBatchedMapTarget first.");
+            }
+        }
+        Assert(origCalls == 3 && unbindCalls == 4,
+            $"Expected 3 orig fallbacks and 4 UnbindBatchedMapTarget calls (3 fallbacks + ObjectDisposedException); got orig={origCalls}, unbind={unbindCalls}.");
+        _ = fastMethod;
+    }
+
+    private static void TestPortedExperimentalLiquidAndReplay()
+    {
+        var areaA = new Rectangle(10, 20, 160, 90);
+        var areaB = new Rectangle(200, 20, 160, 90);
+        var rA = new EngineFastPathPatch.LiquidVisibility();
+        var rB = new EngineFastPathPatch.LiquidVisibility();
+        var keyA = new EngineFastPathPatch.LiquidPrepareKey(areaA, Tick: 12u, TileEpoch: 1, LiquidEpoch: 2, FilterEpoch: 0);
+        var keyB = new EngineFastPathPatch.LiquidPrepareKey(areaB, Tick: 12u, TileEpoch: 1, LiquidEpoch: 2, FilterEpoch: 0);
+        rA.Prepared = keyA;
+        rB.Prepared = keyB;
+        Assert(rA.CanReuse(keyA, areaA) && rB.CanReuse(keyB, areaB),
+            "Alternating liquid renderers must retain independent preparation keys.");
+        Assert(!rA.CanReuse(keyA with { FilterEpoch = 1 }, areaA),
+            "Wave-filter epoch bump must invalidate liquid preparation key.");
+        Assert(!rA.CanReuse(keyA, areaB),
+            "Mismatched renderer backing area must prevent reuse.");
+
+        Type entityShotType = typeof(EntityReplayPatch).GetNestedType("EntityShot", BindingFlags.NonPublic)!;
+        object shot = Activator.CreateInstance(entityShotType)!;
+        var verts = (VertexPositionColorTexture[])entityShotType.GetField("Vertices")!.GetValue(shot)!;
+        var texs = (Texture2D[])entityShotType.GetField("Textures")!.GetValue(shot)!;
+        var lights = (Array)entityShotType.GetField("Lights")!.GetValue(shot)!;
+        Assert(verts.Length == 0 && texs.Length == 0 && lights.Length == 0,
+            "EXP-010 lazy EntityShot buffers must start empty.");
+        Assert(!EntityReplayPatch.IsAnyReplayActive,
+            "IsAnyReplayActive must default false when replay patch is inactive.");
+        Assert(!EntityReplayPatch.IsRecordingActive,
+            "IsRecordingActive must be false when no recording is in flight.");
+        EntityReplayPatch.IsAnyReplayActive = true;
+        try
+        {
+            Assert(!EntityReplayPatch.IsRecordingActive,
+                "IsRecordingActive must remain false between recordings even when replay is installed.");
+        }
+        finally
+        {
+            EntityReplayPatch.IsAnyReplayActive = false;
         }
     }
 

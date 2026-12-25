@@ -55,10 +55,10 @@ internal static class EntityReplayPatch
         public int ProjectileSpriteDirection;
         public Vector2 ProjectileZoom;
         public float Limit;
-        public VertexPositionColorTexture[] Vertices = new VertexPositionColorTexture[16];
-        public Texture2D[] Textures = new Texture2D[4];
+        public VertexPositionColorTexture[] Vertices = Array.Empty<VertexPositionColorTexture>();
+        public Texture2D[] Textures = Array.Empty<Texture2D>();
         public int Sprites;
-        public CapturedLight[] Lights = new CapturedLight[2];
+        public CapturedLight[] Lights = Array.Empty<CapturedLight>();
         public int LightCount;
         public Vector2[] Trail = Array.Empty<Vector2>();
         public float[] TrailRotation = Array.Empty<float>();
@@ -147,6 +147,9 @@ internal static class EntityReplayPatch
     private static int _framesInTick;
     private static float _emaFramesPerTick = 1f;
     private static bool _active;
+    internal static volatile bool IsAnyReplayActive;
+    internal static bool IsRecordingActive =>
+        IsAnyReplayActive && (_capturingEntity is not null || _capturingPlayer is not null || _pendingPlayer is not null || _dustRecording);
 
     // PlayerReplay state
     private static PlayerShot?[]? _playerShots;
@@ -283,6 +286,7 @@ internal static class EntityReplayPatch
 
             InstallPlayerReplay(created, order);
             InstallDustReplay(created, order);
+            IsAnyReplayActive = true;
 
             created.Insert(0, new AssetMemoryPatch.CallbackDisposable(Reset));
             Console.WriteLine($"[MobilePerfReplay] Active (entity=on, player={(_playerActive ? "on" : "off")}, dust={(_dustActive ? "on" : "off")}, nativeRust={(NativeRenderKernels.IsAvailable ? "on" : "off")}).");
@@ -481,7 +485,7 @@ internal static class EntityReplayPatch
         {
             if (entityShot.LightCount == entityShot.Lights.Length)
             {
-                Array.Resize(ref entityShot.Lights, entityShot.LightCount * 2);
+                Array.Resize(ref entityShot.Lights, Math.Max(2, entityShot.LightCount * 2));
             }
             entityShot.Lights[entityShot.LightCount++] = new CapturedLight { X = i, Y = j, R = r, G = g, B = b };
         }
@@ -759,13 +763,14 @@ internal static class EntityReplayPatch
         {
             return;
         }
-        if (shot.Vertices.Length < k * 4)
-        {
-            shot.Vertices = new VertexPositionColorTexture[Math.Max(k * 4, shot.Vertices.Length * 2)];
-        }
         if (shot.Textures.Length < k)
         {
-            shot.Textures = new Texture2D[Math.Max(k, shot.Textures.Length * 2)];
+            // Preserve the four-sprite starting capacity and doubling rule without first
+            // allocating a smaller pair for a large draw. Each texture has four vertices.
+            int capacity = Math.Max(4, shot.Textures.Length);
+            if (k > capacity) capacity = Math.Max(k, capacity * 2);
+            shot.Vertices = new VertexPositionColorTexture[capacity * 4];
+            shot.Textures = new Texture2D[capacity];
         }
 
         Span<VertexPositionColorTexture> source = VerticesOf(batch).Slice(r.Start * 4, k * 4);
@@ -1005,6 +1010,9 @@ internal static class EntityReplayPatch
         if (result < Main.maxDust)
         {
             _dustBorn = true;
+            // A birth already rules out replay. Stop collecting metadata and copying this
+            // batch, but let the original draw finish and the next draw start a fresh capture.
+            _dustRecording = false;
         }
         return result;
     }
@@ -1242,6 +1250,7 @@ internal static class EntityReplayPatch
     private static void Reset()
     {
         _active = false;
+        IsAnyReplayActive = false;
         _playerActive = false;
         _dustActive = false;
         _npcShots = null;

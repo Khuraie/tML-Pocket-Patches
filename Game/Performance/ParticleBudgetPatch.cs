@@ -179,6 +179,16 @@ public static class ParticleBudgetPatch
                 }
             }
 
+            GuardedHookResult emptyUiBatches = IlConflictGuard.TryInstallILHook(
+                "ParticleBudget.DoDrawEmptyUiBatches",
+                PerfPatchManager.Method(typeof(Main), "DoDraw", typeof(GameTime)),
+                TryPatchDoDrawEmptyParticleAndTextBatches,
+                skipIfExternalILHook: false);
+            if (emptyUiBatches.Hook is not null)
+            {
+                created.Add(emptyUiBatches.Hook);
+            }
+
             created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfParticle] Active: dustCull={(needDustCull ? "on" : "off")}, " +
@@ -671,6 +681,299 @@ public static class ParticleBudgetPatch
     internal static bool CanCullParticle(ABasicParticle particle) =>
         particle.GetType().Assembly == typeof(ABasicParticle).Assembly &&
         Math.Abs(particle.Scale.X) <= 1f && Math.Abs(particle.Scale.Y) <= 1f;
+
+    internal static bool TryPatchDoDrawEmptyParticleAndTextBatches(ILContext il) =>
+        CountDoDrawEmptyParticleAndTextBatchPatches(il) > 0;
+
+    internal static int CountDoDrawEmptyParticleAndTextBatchPatches(ILContext il)
+    {
+        int patched = 0;
+        patched += TryGuardParticleSystemBatch(il, "ParticleSystem_World_BehindPlayers");
+        patched += TryGuardParticleSystemBatch(il, "ParticleSystem_World_OverPlayers");
+        patched += TryGuardChatBubblesBatch(il);
+        patched += TryGuardCombatAndPopupTextBatch(il);
+        return patched;
+    }
+
+    private static int FindSpriteBatchStatementStart(Mono.Collections.Generic.Collection<Instruction> instrs, int beginIdx)
+    {
+        for (int k = beginIdx - 1; k >= Math.Max(0, beginIdx - 24); k--)
+        {
+            if (instrs[k].OpCode == OpCodes.Ldsfld &&
+                instrs[k].Operand is FieldReference sbStatic &&
+                sbStatic.Name == "spriteBatch" &&
+                sbStatic.DeclaringType.FullName == "Terraria.Main")
+            {
+                return k;
+            }
+
+            if (instrs[k].OpCode == OpCodes.Ldarg_0 &&
+                k + 1 < instrs.Count &&
+                instrs[k + 1].Operand is FieldReference sbRef &&
+                sbRef.Name == "spriteBatch")
+            {
+                return k;
+            }
+        }
+
+        return -1;
+    }
+
+    private static int TryGuardParticleSystemBatch(ILContext il, string fieldName)
+    {
+        var instrs = il.Instrs;
+        for (int i = 0; i < instrs.Count; i++)
+        {
+            if (instrs[i].Operand is not FieldReference fr ||
+                fr.Name != fieldName ||
+                fr.DeclaringType.FullName != "Terraria.Main")
+            {
+                continue;
+            }
+
+            int beginIdx = -1;
+            for (int k = i - 1; k >= Math.Max(0, i - 18); k--)
+            {
+                if (instrs[k].OpCode == OpCodes.Callvirt &&
+                    instrs[k].Operand is MethodReference mr &&
+                    mr.Name == "Begin" &&
+                    mr.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch")
+                {
+                    beginIdx = k;
+                    break;
+                }
+            }
+
+            int endIdx = -1;
+            for (int k = i + 1; k < Math.Min(instrs.Count, i + 24); k++)
+            {
+                if (instrs[k].OpCode == OpCodes.Callvirt &&
+                    instrs[k].Operand is MethodReference mr &&
+                    mr.Name == "End" &&
+                    mr.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch")
+                {
+                    endIdx = k;
+                    break;
+                }
+            }
+
+            if (beginIdx < 0 || endIdx < 0 || endIdx + 1 >= instrs.Count)
+            {
+                continue;
+            }
+
+            int stmtStart = FindSpriteBatchStatementStart(instrs, beginIdx);
+            if (stmtStart < 0)
+            {
+                continue;
+            }
+
+            Instruction afterEnd = instrs[endIdx + 1];
+            var c = new ILCursor(il) { Index = stmtStart };
+            c.MoveAfterLabels();
+            c.Emit(OpCodes.Ldsfld, fr);
+            c.Emit(OpCodes.Call, il.Import(typeof(ParticleBudgetPatch).GetMethod(
+                nameof(HasParticlesToDraw), System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!));
+            c.Emit(OpCodes.Brfalse, afterEnd);
+            return 1;
+        }
+
+        return 0;
+    }
+
+    private static int TryGuardChatBubblesBatch(ILContext il)
+    {
+        var instrs = il.Instrs;
+        for (int i = 0; i < instrs.Count; i++)
+        {
+            if (instrs[i].Operand is not MethodReference mr ||
+                mr.Name != "DrawPlayerChatBubbles" ||
+                mr.DeclaringType.FullName != "Terraria.Main")
+            {
+                continue;
+            }
+
+            int beginIdx = -1;
+            for (int k = i - 1; k >= Math.Max(0, i - 24); k--)
+            {
+                if (instrs[k].OpCode == OpCodes.Callvirt &&
+                    instrs[k].Operand is MethodReference b &&
+                    b.Name == "Begin" &&
+                    b.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch")
+                {
+                    beginIdx = k;
+                    break;
+                }
+            }
+
+            int endIdx = -1;
+            for (int k = i + 1; k < Math.Min(instrs.Count, i + 10); k++)
+            {
+                if (instrs[k].OpCode == OpCodes.Callvirt &&
+                    instrs[k].Operand is MethodReference e &&
+                    e.Name == "End" &&
+                    e.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch")
+                {
+                    endIdx = k;
+                    break;
+                }
+            }
+
+            if (beginIdx < 0 || endIdx < 0 || endIdx + 1 >= instrs.Count)
+            {
+                continue;
+            }
+
+            int stmtStart = FindSpriteBatchStatementStart(instrs, beginIdx);
+            if (stmtStart < 0)
+            {
+                continue;
+            }
+
+            Instruction afterEnd = instrs[endIdx + 1];
+            var c = new ILCursor(il) { Index = stmtStart };
+            c.MoveAfterLabels();
+            c.Emit(OpCodes.Call, il.Import(typeof(ParticleBudgetPatch).GetMethod(
+                nameof(HasAnyChatBubble), System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!));
+            c.Emit(OpCodes.Brfalse, afterEnd);
+            return 1;
+        }
+
+        return 0;
+    }
+
+    private static int TryGuardCombatAndPopupTextBatch(ILContext il)
+    {
+        var instrs = il.Instrs;
+        for (int i = 0; i < instrs.Count; i++)
+        {
+            if (instrs[i].Operand is not MethodReference mr ||
+                mr.Name != "DrawItemTextPopups" ||
+                mr.DeclaringType.FullName != "Terraria.Main")
+            {
+                continue;
+            }
+
+            int setZoomIdx = -1;
+            for (int k = i + 1; k < Math.Min(instrs.Count, i + 8); k++)
+            {
+                if (instrs[k].Operand is MethodReference z && z.Name == "SetZoom_UI")
+                {
+                    setZoomIdx = k;
+                    break;
+                }
+            }
+
+            int endIdx = -1;
+            if (setZoomIdx >= 0)
+            {
+                for (int k = setZoomIdx + 1; k < Math.Min(instrs.Count, setZoomIdx + 8); k++)
+                {
+                    if (instrs[k].OpCode == OpCodes.Callvirt &&
+                        instrs[k].Operand is MethodReference e &&
+                        e.Name == "End" &&
+                        e.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch")
+                    {
+                        endIdx = k;
+                        break;
+                    }
+                }
+            }
+
+            int beginIdx = -1;
+            for (int k = i - 1; k >= Math.Max(0, i - 400); k--)
+            {
+                if (instrs[k].OpCode == OpCodes.Callvirt &&
+                    instrs[k].Operand is MethodReference b &&
+                    b.Name == "Begin" &&
+                    b.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch")
+                {
+                    beginIdx = k;
+                    break;
+                }
+            }
+
+            if (beginIdx < 0 || setZoomIdx < 0 || endIdx < 0 || endIdx + 1 >= instrs.Count)
+            {
+                continue;
+            }
+
+            int stmtStart = FindSpriteBatchStatementStart(instrs, beginIdx);
+            if (stmtStart < 0)
+            {
+                continue;
+            }
+
+            Instruction afterEnd = instrs[endIdx + 1];
+            var setZoomRef = (MethodReference)instrs[setZoomIdx].Operand;
+            var c = new ILCursor(il) { Index = stmtStart };
+            c.MoveAfterLabels();
+            c.Emit(OpCodes.Call, il.Import(typeof(ParticleBudgetPatch).GetMethod(
+                nameof(HasAnyCombatOrPopupText), System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!));
+            ILLabel runBatch = c.DefineLabel();
+            c.Emit(OpCodes.Brtrue, runBatch);
+            c.Emit(OpCodes.Call, setZoomRef);
+            c.Emit(OpCodes.Br, afterEnd);
+            c.MarkLabel(runBatch);
+            return 1;
+        }
+
+        return 0;
+    }
+
+    private static bool HasParticlesToDraw(ParticleRenderer? renderer) =>
+        renderer?.Particles is { Count: > 0 };
+
+    private static bool HasAnyChatBubble()
+    {
+        Player[]? players = Main.player;
+        if (players is null)
+        {
+            return false;
+        }
+
+        int limit = Math.Min(255, players.Length);
+        for (int i = 0; i < limit; i++)
+        {
+            Player? p = players[i];
+            if (p is not null && p.active && !p.dead && p.chatOverhead.timeLeft > 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasAnyCombatOrPopupText()
+    {
+        CombatText[]? combat = Main.combatText;
+        if (combat is not null)
+        {
+            int limit = Math.Min(100, combat.Length);
+            for (int i = 0; i < limit; i++)
+            {
+                if (combat[i]?.active == true)
+                {
+                    return true;
+                }
+            }
+        }
+
+        PopupText[]? popups = Main.popupText;
+        if (popups is not null)
+        {
+            for (int i = 0; i < popups.Length; i++)
+            {
+                if (popups[i]?.active == true)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
 
     private static bool ShouldDrawGore(int index)
     {
