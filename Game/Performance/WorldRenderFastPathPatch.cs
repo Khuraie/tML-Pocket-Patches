@@ -527,13 +527,18 @@ internal static class WorldRenderFastPathPatch
         float shimmerAlpha,
         bool remixWorld,
         bool inSubworldOrScenario,
+        float zoomX,
+        float zoomY,
         int x,
         int y,
         double worldSurface,
         int maxTilesX,
         int maxTilesY)
     {
-        if (drawToScreen || shimmerAlpha != 0f || remixWorld || inSubworldOrScenario)
+        // DrawBackgroundBlackFill only fills [0..screenWidth, value..value2] under GameViewMatrix,
+        // so zoomed-out cameras (< 1x) or rows near its maxTilesY - 180 bottom cutoff must not cull.
+        if (drawToScreen || shimmerAlpha != 0f || remixWorld || inSubworldOrScenario ||
+            zoomX < 1f || zoomY < 1f)
         {
             return false;
         }
@@ -541,7 +546,7 @@ internal static class WorldRenderFastPathPatch
         // Stay strictly below DrawBackgroundBlackFill's worldSurface + 2 seam and inside 1-tile parallax border.
         return y > (int)worldSurface + 3 &&
             x > 1 && x < maxTilesX - 2 &&
-            y < maxTilesY - 2;
+            y < maxTilesY - 190;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -561,11 +566,14 @@ internal static class WorldRenderFastPathPatch
     {
         bool inSubworldOrScenario = RenderTargetCachePatch.IsInsideSubworldOrUnknown() ||
             (InnoVaultPerfInspector.CanInspectScenarios && InnoVaultPerfInspector.IsScenarioEnvironmentActive());
+        Vector2 zoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
         if (!CanCullDirtBgCoord(
                 Main.drawToScreen,
                 Main.shimmerAlpha,
                 Main.remixWorld,
                 inSubworldOrScenario,
+                zoom.X,
+                zoom.Y,
                 x,
                 y,
                 Main.worldSurface,
@@ -1771,22 +1779,64 @@ internal static class WorldRenderFastPathPatch
         bool hasTint = tint.X != 1f || tint.Y != 1f || tint.Z != 1f;
         bool isInactive = tileCache.IsActuated;
         bool shouldShine = !isInactive && ShouldTileShineFast(typeCache, tileCache.TileFrameX);
+        bool canCollapseSingleQuad = drawData.tileSpriteEffect == SpriteEffects.None;
 
         if (tileCache.IsTileFullbright)
         {
             Color fullColor = default;
             fullColor.PackedValue = ComputeFullbrightSlicePacked(
                 baseLight, tint, hasTint, isInactive, shouldShine, tileCache, typeCache);
-            sb.Draw(
-                drawData.drawTexture,
-                normalTilePosition,
-                new Rectangle(baseSrcX, baseSrcY, 16, 16),
-                fullColor,
-                0f,
-                Vector2.Zero,
-                1f,
-                drawData.tileSpriteEffect,
-                0f);
+            if (canCollapseSingleQuad)
+            {
+                sb.Draw(
+                    drawData.drawTexture,
+                    normalTilePosition,
+                    new Rectangle(baseSrcX, baseSrcY, 16, 16),
+                    fullColor,
+                    0f,
+                    Vector2.Zero,
+                    1f,
+                    SpriteEffects.None,
+                    0f);
+                return;
+            }
+
+            if (use9Slice)
+            {
+                for (int i = 0; i < 9; i++)
+                {
+                    int sx = Slice9X[i];
+                    int sy = Slice9Y[i];
+                    sb.Draw(
+                        drawData.drawTexture,
+                        new Vector2(normalTilePosition.X + sx, normalTilePosition.Y + sy),
+                        new Rectangle(baseSrcX + sx, baseSrcY + sy, Slice9W[i], Slice9H[i]),
+                        fullColor,
+                        0f,
+                        Vector2.Zero,
+                        1f,
+                        drawData.tileSpriteEffect,
+                        0f);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < 4; i++)
+                {
+                    int sx = Slice4X[i];
+                    int sy = Slice4Y[i];
+                    sb.Draw(
+                        drawData.drawTexture,
+                        new Vector2(normalTilePosition.X + sx, normalTilePosition.Y + sy),
+                        new Rectangle(baseSrcX + sx, baseSrcY + sy, 8, 8),
+                        fullColor,
+                        0f,
+                        Vector2.Zero,
+                        1f,
+                        drawData.tileSpriteEffect,
+                        0f);
+                }
+            }
             return;
         }
 
@@ -1804,17 +1854,18 @@ internal static class WorldRenderFastPathPatch
         }
 
         Span<uint> packed = stackalloc uint[9];
-        if (TryPackUniformSlices(
-                slices.AsSpan(0, sliceCount),
-                baseLight,
-                tint,
-                hasTint,
-                isInactive,
-                shouldShine,
-                tileCache,
-                typeCache,
-                packed,
-                out uint uniformPacked))
+        bool allUniform = TryPackUniformSlices(
+            slices.AsSpan(0, sliceCount),
+            baseLight,
+            tint,
+            hasTint,
+            isInactive,
+            shouldShine,
+            tileCache,
+            typeCache,
+            packed,
+            out uint uniformPacked);
+        if (allUniform && canCollapseSingleQuad)
         {
             Color uniformColor = default;
             uniformColor.PackedValue = uniformPacked;
@@ -1826,7 +1877,7 @@ internal static class WorldRenderFastPathPatch
                 0f,
                 Vector2.Zero,
                 1f,
-                drawData.tileSpriteEffect,
+                SpriteEffects.None,
                 0f);
             return;
         }

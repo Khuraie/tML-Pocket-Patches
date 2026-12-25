@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -30,6 +31,7 @@ public static class RenderTargetCachePatch
     private const int ExtraScanMarginPixels = 64;
     private const int EmptyRecheckFrameInterval = 4;
     private const float EmptyRecheckMovePixelsSq = 64f * 64f;
+    private const int StationaryTargetMaxHits = 15;
     internal const int PhaseTilesMask = 1 << 0;
     internal const int PhaseWallsMask = 1 << 1;
     internal const int PhaseBgWaterMask = 1 << 2;
@@ -52,6 +54,7 @@ public static class RenderTargetCachePatch
     private struct StationaryTargetKey
     {
         public bool Valid;
+        public int Hits;
         public Vector2 ScreenPos;
         public Vector2 Zoom;
         public int OffScreenRange;
@@ -60,6 +63,17 @@ public static class RenderTargetCachePatch
         public int LightEpoch;
         public uint ExtraHash;
     }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeLightMap")]
+    private static extern ref LightMap? LightingActiveMapRef(LightingEngine engine);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_workingLightMap")]
+    private static extern ref LightMap? LightingWorkingMapRef(LightingEngine engine);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeProcessedArea")]
+    private static extern ref Rectangle LightingActiveAreaRef(LightingEngine engine);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_workingProcessedArea")]
+    private static extern ref Rectangle LightingWorkingAreaRef(LightingEngine engine);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_colors")]
+    private static extern ref Vector3[]? LightMapColorsRef(LightMap map);
 
     private static int _cadence;
     private static bool _thermalCadenceStepDown;
@@ -70,6 +84,7 @@ public static class RenderTargetCachePatch
     private static int _worldTileMutationEpoch;
     private static int _lightPresentEpoch;
     private static bool _hasLightingPresentHook;
+    private static bool _hasLightMapDiffAccessors;
     private static StationaryTargetKey _wallStationaryKey;
     private static StationaryTargetKey _bgStationaryKey;
     private static StationaryTargetKey _blackStationaryKey;
@@ -234,6 +249,13 @@ public static class RenderTargetCachePatch
                 null);
             if (lightingPresent is not null)
             {
+                const BindingFlags fieldAny = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+                _hasLightMapDiffAccessors =
+                    typeof(LightingEngine).GetField("_activeLightMap", fieldAny)?.FieldType == typeof(LightMap) &&
+                    typeof(LightingEngine).GetField("_workingLightMap", fieldAny)?.FieldType == typeof(LightMap) &&
+                    typeof(LightingEngine).GetField("_activeProcessedArea", fieldAny)?.FieldType == typeof(Rectangle) &&
+                    typeof(LightingEngine).GetField("_workingProcessedArea", fieldAny)?.FieldType == typeof(Rectangle) &&
+                    typeof(LightMap).GetField("_colors", fieldAny)?.FieldType == typeof(Vector3[]);
                 created.Add(new Hook(lightingPresent, (LightingPresentHook)OnLightingPresent, hookOrder));
                 _hasLightingPresentHook = true;
             }
@@ -1081,33 +1103,45 @@ public static class RenderTargetCachePatch
     private static bool IsTargetReady(RenderTarget2D? target) =>
         target is not null && !target.IsDisposed && !target.IsContentLost;
 
-    private static bool TryReuseStationary(in StationaryTargetKey key, bool targetReady, uint extraHash)
+    private static bool TryReuseStationary(ref StationaryTargetKey key, bool targetReady, uint extraHash)
     {
+        if (key.Hits >= StationaryTargetMaxHits)
+        {
+            return false;
+        }
+
         Vector2 currentZoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
-        return CanReuseStationaryTarget(
-            _hasLightingPresentHook,
-            Lighting.UsingNewLighting,
-            targetReady,
-            key.Valid,
-            key.ScreenPos,
-            Main.screenPosition,
-            key.Zoom,
-            currentZoom,
-            key.OffScreenRange,
-            Main.offScreenRange,
-            key.LightMode,
-            Lighting.Mode,
-            key.TileEpoch,
-            Volatile.Read(ref _worldTileMutationEpoch),
-            key.LightEpoch,
-            Volatile.Read(ref _lightPresentEpoch),
-            key.ExtraHash,
-            extraHash);
+        if (!CanReuseStationaryTarget(
+                _hasLightingPresentHook,
+                Lighting.UsingNewLighting,
+                targetReady,
+                key.Valid,
+                key.ScreenPos,
+                Main.screenPosition,
+                key.Zoom,
+                currentZoom,
+                key.OffScreenRange,
+                Main.offScreenRange,
+                key.LightMode,
+                Lighting.Mode,
+                key.TileEpoch,
+                Volatile.Read(ref _worldTileMutationEpoch),
+                key.LightEpoch,
+                Volatile.Read(ref _lightPresentEpoch),
+                key.ExtraHash,
+                extraHash))
+        {
+            return false;
+        }
+
+        key.Hits++;
+        return true;
     }
 
     private static void RecordStationary(ref StationaryTargetKey key, uint extraHash)
     {
         key.Valid = _hasLightingPresentHook && Lighting.UsingNewLighting;
+        key.Hits = 0;
         key.ScreenPos = Main.screenPosition;
         key.Zoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
         key.OffScreenRange = Main.offScreenRange;
@@ -1117,10 +1151,93 @@ public static class RenderTargetCachePatch
         key.ExtraHash = extraHash;
     }
 
+    internal static bool DidLightMapChange(
+        Rectangle activeArea,
+        Rectangle workingArea,
+        Vector3[]? activeColors,
+        Vector3[]? workingColors)
+    {
+        if (activeArea != workingArea || activeArea.Width <= 0 || activeArea.Height <= 0)
+        {
+            return true;
+        }
+
+        long countLong = (long)activeArea.Width * activeArea.Height;
+        if (countLong <= 0 || countLong > int.MaxValue ||
+            activeColors is null || workingColors is null ||
+            activeColors.Length < (int)countLong || workingColors.Length < (int)countLong)
+        {
+            return true;
+        }
+
+        int count = (int)countLong;
+        return !MemoryMarshal.AsBytes(activeColors.AsSpan(0, count))
+            .SequenceEqual(MemoryMarshal.AsBytes(workingColors.AsSpan(0, count)));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static uint MixHash(uint h, uint value) => (h ^ value) * 16777619u;
+
+    internal static uint ComputeBackgroundStationaryHash(
+        bool hasCaveParallax,
+        bool showInvisibleWalls,
+        bool backgroundEnabled,
+        uint tileColorPacked,
+        int undergroundBackground,
+        float globalBrightness)
+    {
+        uint flags = (hasCaveParallax ? 1u : 0u) |
+            (showInvisibleWalls ? 2u : 0u) |
+            (backgroundEnabled ? 4u : 0u);
+        uint h = MixHash(2166136261u, flags);
+        h = MixHash(h, tileColorPacked);
+        h = MixHash(h, (uint)undergroundBackground);
+        h = MixHash(h, BitConverter.SingleToUInt32Bits(globalBrightness));
+        return h;
+    }
+
+    internal static bool HasActiveWallCracks(HitTile? hitter)
+    {
+        HitTile.HitTileObject?[]? data = hitter?.data;
+        if (data is null)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < data.Length; i++)
+        {
+            HitTile.HitTileObject? entry = data[i];
+            if (entry is not null && entry.type == 2 && entry.damage >= 20)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static void OnLightingPresent(LightingPresentOrig orig, LightingEngine self)
     {
-        orig(self);
-        Interlocked.Increment(ref _lightPresentEpoch);
+        bool changed = true;
+        if (_hasLightMapDiffAccessors && self is not null)
+        {
+            LightMap? activeMap = LightingActiveMapRef(self);
+            LightMap? workingMap = LightingWorkingMapRef(self);
+            if (activeMap is not null && workingMap is not null)
+            {
+                changed = DidLightMapChange(
+                    LightingActiveAreaRef(self),
+                    LightingWorkingAreaRef(self),
+                    LightMapColorsRef(activeMap),
+                    LightMapColorsRef(workingMap));
+            }
+        }
+
+        orig(self!);
+        if (changed)
+        {
+            Interlocked.Increment(ref _lightPresentEpoch);
+        }
     }
 
     private static void OnRenderBackground(MainNoArgOrig orig, Main main)
@@ -1162,11 +1279,15 @@ public static class RenderTargetCachePatch
                 (Main.screenPosition.Y + Main.screenHeight + Main.offScreenRange) < (Main.maxTilesY - 220) * 16f &&
                 IsTargetReady(main.backgroundTarget) &&
                 IsTargetReady(main.backWaterTarget);
-            uint bgHash = (Main.caveParallax != 0f ? 1u : 0u) |
-                (Main.ShouldShowInvisibleWalls() ? 2u : 0u) ^
-                (Main.tileColor.PackedValue * 2654435761u);
+            uint bgHash = ComputeBackgroundStationaryHash(
+                Main.caveParallax != 0f,
+                Main.ShouldShowInvisibleWalls(),
+                Main.BackgroundEnabled,
+                Main.tileColor.PackedValue,
+                Main.undergroundBackground,
+                Lighting.GlobalBrightness);
 
-            if (canCacheStationary && _backWaterCleanEmpty && TryReuseStationary(in _bgStationaryKey, targetReady: true, bgHash))
+            if (canCacheStationary && _backWaterCleanEmpty && TryReuseStationary(ref _bgStationaryKey, targetReady: true, bgHash))
             {
                 return;
             }
@@ -1176,7 +1297,14 @@ public static class RenderTargetCachePatch
             _backWaterCleanEmpty = true;
             if (canCacheStationary && IsTargetReady(main.backgroundTarget) && IsTargetReady(main.backWaterTarget))
             {
-                RecordStationary(ref _bgStationaryKey, bgHash);
+                uint postBgHash = ComputeBackgroundStationaryHash(
+                    Main.caveParallax != 0f,
+                    Main.ShouldShowInvisibleWalls(),
+                    Main.BackgroundEnabled,
+                    Main.tileColor.PackedValue,
+                    Main.undergroundBackground,
+                    Lighting.GlobalBrightness);
+                RecordStationary(ref _bgStationaryKey, postBgHash);
             }
             else
             {
@@ -1216,13 +1344,18 @@ public static class RenderTargetCachePatch
 
         _wallCleanEmpty = false;
         Player? localPlayer = Main.LocalPlayer;
-        bool noMiningCracksAnim = localPlayer is not null && localPlayer.itemAnimation == 0;
+        bool noWallCracks = localPlayer is not null &&
+            localPlayer.itemAnimation == 0 &&
+            !HasActiveWallCracks(localPlayer.hitTile) &&
+            !HasActiveWallCracks(localPlayer.hitReplace);
         bool wallTargetReady = IsTargetReady(main.wallTarget);
-        uint wallHash = Main.ShouldShowInvisibleWalls() ? 1u : 0u;
+        uint wallHash = MixHash(
+            Main.ShouldShowInvisibleWalls() ? 1u : 0u,
+            BitConverter.SingleToUInt32Bits(Lighting.GlobalBrightness));
         if (WorldRenderFastPathPatch.CanTrustAnimatedWallTracking &&
             !WorldRenderFastPathPatch.LastWallsHadAnimated &&
-            noMiningCracksAnim &&
-            TryReuseStationary(in _wallStationaryKey, wallTargetReady, wallHash))
+            noWallCracks &&
+            TryReuseStationary(ref _wallStationaryKey, wallTargetReady, wallHash))
         {
             return;
         }
@@ -1230,7 +1363,7 @@ public static class RenderTargetCachePatch
         orig(main);
         if (WorldRenderFastPathPatch.CanTrustAnimatedWallTracking &&
             !WorldRenderFastPathPatch.LastWallsHadAnimated &&
-            noMiningCracksAnim &&
+            noWallCracks &&
             IsTargetReady(main.wallTarget))
         {
             RecordStationary(ref _wallStationaryKey, wallHash);
@@ -1270,8 +1403,10 @@ public static class RenderTargetCachePatch
 
         _blackCleanEmpty = false;
         bool canCacheBlack = Liquid.numLiquid == 0 && Main.shimmerAlpha == 0f && IsTargetReady(main.blackTarget);
-        uint blackHash = Main.tileColor.PackedValue ^ (Main.ShouldShowInvisibleWalls() ? 0x80000000u : 0u);
-        if (canCacheBlack && TryReuseStationary(in _blackStationaryKey, targetReady: true, blackHash))
+        uint blackHash = MixHash(
+            MixHash(Main.tileColor.PackedValue, Main.ShouldShowInvisibleWalls() ? 1u : 0u),
+            BitConverter.SingleToUInt32Bits(Lighting.GlobalBrightness));
+        if (canCacheBlack && TryReuseStationary(ref _blackStationaryKey, targetReady: true, blackHash))
         {
             return;
         }
@@ -1736,6 +1871,7 @@ public static class RenderTargetCachePatch
     {
         _cadence = 0;
         _hasLightingPresentHook = false;
+        _hasLightMapDiffAccessors = false;
         _lightPresentEpoch = 0;
         _allowWaterEmptySkip = true;
         _allowBgEmptySkip = true;

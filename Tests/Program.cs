@@ -2394,20 +2394,25 @@ internal static class Program
             "Gradient slices must NOT collapse and must preserve per-slice packed colors.");
 
         // Wave A S2: Main.DrawBackground dirt-layer cull bounds + IL hook pattern match.
-        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(true, 0f, false, false, 100, 400, 300.0, 4200, 1200),
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(true, 0f, false, false, 1f, 1f, 100, 400, 300.0, 4200, 1200),
             "drawToScreen must disable dirt-layer culling.");
-        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0.1f, false, false, 100, 400, 300.0, 4200, 1200),
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0.1f, false, false, 1f, 1f, 100, 400, 300.0, 4200, 1200),
             "Shimmer must disable dirt-layer culling.");
-        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, true, false, 100, 400, 300.0, 4200, 1200),
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, true, false, 1f, 1f, 100, 400, 300.0, 4200, 1200),
             "Remix world must disable dirt-layer culling.");
-        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, true, 100, 400, 300.0, 4200, 1200),
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, true, 1f, 1f, 100, 400, 300.0, 4200, 1200),
             "Subworld/scenario must disable dirt-layer culling.");
-        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 100, 303, 300.0, 4200, 1200),
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 0.75f, 1f, 100, 400, 300.0, 4200, 1200) &&
+            !WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 0.8f, 100, 400, 300.0, 4200, 1200),
+            "Zoomed-out camera (< 1x) must disable dirt-layer culling so DrawBackgroundBlackFill never exposes edges.");
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 100, 303, 300.0, 4200, 1200),
             "Rows <= worldSurface + 3 must preserve surface seam.");
-        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1, 400, 300.0, 4200, 1200),
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 100, 1010, 300.0, 4200, 1200),
+            "Rows >= maxTilesY - 190 must stay above DrawBackgroundBlackFill's underworld cutoff.");
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 1, 400, 300.0, 4200, 1200),
             "Border columns x <= 1 must stay uncullable for parallax neighbor safety.");
-        Assert(WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 100, 304, 300.0, 4200, 1200),
-            "Interior dirt-layer row below worldSurface + 3 must be eligible for culling.");
+        Assert(WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 100, 304, 300.0, 4200, 1200),
+            "Interior dirt-layer row below worldSurface + 3 at >= 1x zoom must be eligible for culling.");
         using (var bgDmd = new MonoMod.Utils.DynamicMethodDefinition(
             typeof(Main).GetMethod("DrawBackground", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, Type.EmptyTypes, null)!))
         using (var bgIl = new ILContext(bgDmd.Definition))
@@ -2416,7 +2421,7 @@ internal static class Program
                 "Main.DrawBackground dirt-layer cull IL pattern must match game IL."));
         }
 
-        // Wave A S3: RenderTargetCachePatch stationary target reuse guards.
+        // Wave A S3: RenderTargetCachePatch stationary target reuse, LightMap diff, bgHash, and wall-crack guards.
         Assert(RenderTargetCachePatch.CanReuseStationaryTarget(
                 true, true, true, true,
                 new Vector2(100.25f, 200.5f), new Vector2(100.255f, 200.505f),
@@ -2441,6 +2446,33 @@ internal static class Program
                 Vector2.One, Vector2.One, 192, 192,
                 LightMode.Color, LightMode.Color, 5, 5, 10, 11, 7u, 7u),
             "LightingEngine.Present epoch bump must invalidate stationary cache.");
+        var lmA = new Vector3[16];
+        var lmB = new Vector3[16];
+        for (int i = 0; i < 16; i++) lmA[i] = lmB[i] = new Vector3(0.25f, 0.5f, 0.75f);
+        var lmArea = new Rectangle(10, 20, 4, 4);
+        Assert(!RenderTargetCachePatch.DidLightMapChange(lmArea, lmArea, lmA, lmB),
+            "Bit-identical active/working lightmaps with matching area must report unchanged.");
+        lmB[15] = new Vector3(0.26f, 0.5f, 0.75f);
+        Assert(RenderTargetCachePatch.DidLightMapChange(lmArea, lmArea, lmA, lmB),
+            "Any changed light cell must trigger LightMap diff.");
+        lmB[15] = lmA[15];
+        Assert(RenderTargetCachePatch.DidLightMapChange(lmArea, new Rectangle(11, 20, 4, 4), lmA, lmB),
+            "Shifted lighting area must trigger LightMap diff immediately.");
+        uint bgH1 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(true, false, true, 0xFF808080u, 3, 1f);
+        uint bgH2 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(true, false, false, 0xFF808080u, 3, 1f);
+        uint bgH3 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(true, false, true, 0xFF808080u, 4, 1f);
+        uint bgH4 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(true, false, true, 0xFF808080u, 3, 0.9f);
+        Assert(bgH1 != bgH2 && bgH1 != bgH3 && bgH1 != bgH4,
+            "Background stationary hash must distinguish BackgroundEnabled, undergroundBackground, and GlobalBrightness.");
+        var hitTile = new HitTile();
+        Assert(!RenderTargetCachePatch.HasActiveWallCracks(hitTile),
+            "Fresh HitTile must have no active wall cracks.");
+        hitTile.data[0].type = 1; hitTile.data[0].damage = 50;
+        Assert(!RenderTargetCachePatch.HasActiveWallCracks(hitTile),
+            "Tile cracks (type=1) must not trigger wall-crack invalidation.");
+        hitTile.data[1].type = 2; hitTile.data[1].damage = 20;
+        Assert(RenderTargetCachePatch.HasActiveWallCracks(hitTile),
+            "Wall cracks (type=2, damage>=20) must disable stationary wall RT reuse.");
 
         // Wave A B2: CanSkipSurfaceSky shallow underground cutoff & zoom-out guard.
         Assert(!SimulationAndWorldFastPathPatch.CanSkipSurfaceSky(
@@ -2523,6 +2555,11 @@ internal static class Program
             (typeof(TileDrawBatchPatch), "SceneMetricsLiquidCountsRef"),
             (typeof(TileDrawBatchPatch), "SceneMetricsOreFinderListRef"),
             (typeof(SimulationAndWorldFastPathPatch), "WaterfallFindCountRef"),
+            (typeof(RenderTargetCachePatch), "LightingActiveMapRef"),
+            (typeof(RenderTargetCachePatch), "LightingWorkingMapRef"),
+            (typeof(RenderTargetCachePatch), "LightingActiveAreaRef"),
+            (typeof(RenderTargetCachePatch), "LightingWorkingAreaRef"),
+            (typeof(RenderTargetCachePatch), "LightMapColorsRef"),
         })
         {
             MethodInfo? m = declType.GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic);

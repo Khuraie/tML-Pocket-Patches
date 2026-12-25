@@ -75,6 +75,8 @@ public static class TileDrawBatchPatch
     private const byte SceneFlagDesertSand = 1 << 3;
     private const byte SceneFlagOreFinder = 1 << 4;
     private const int SceneMetricsStationaryMaxHits = 4;
+    private const int SceneMetricsMaxCachedBiomeCoords = 512;
+    private const int SceneMetricsMaxCachedVisualCoords = 256;
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_tileCounts")]
     private static extern ref int[] SceneMetricsTileCountsRef(SceneMetrics self);
@@ -1085,7 +1087,16 @@ public static class TileDrawBatchPatch
 
                     if (recordCache && (isSpecial || (flags & SceneFlagNearbyEffects) != 0))
                     {
-                        _smBiomeLiveCoords.Add(new Point(i, j));
+                        if (_smBiomeLiveCoords.Count < SceneMetricsMaxCachedBiomeCoords)
+                        {
+                            _smBiomeLiveCoords.Add(new Point(i, j));
+                        }
+                        else
+                        {
+                            recordCache = false;
+                            _smBiomeLiveCoords.Clear();
+                            _smVisualLiveCoords.Clear();
+                        }
                     }
                 }
             }
@@ -1126,7 +1137,16 @@ public static class TileDrawBatchPatch
 
                     if (recordCache && (isVisual || (flags & SceneFlagNearbyEffects) != 0))
                     {
-                        _smVisualLiveCoords.Add(new Point(k, l));
+                        if (_smVisualLiveCoords.Count < SceneMetricsMaxCachedVisualCoords)
+                        {
+                            _smVisualLiveCoords.Add(new Point(k, l));
+                        }
+                        else
+                        {
+                            recordCache = false;
+                            _smBiomeLiveCoords.Clear();
+                            _smVisualLiveCoords.Clear();
+                        }
                     }
                 }
             }
@@ -1211,7 +1231,6 @@ public static class TileDrawBatchPatch
             }
 
             bool hasGlobalHooks = globalHooks.Length > 0;
-            hasGlobalHooksOut = hasGlobalHooks;
 
             int tileCount = TileLoader.TileCount;
             if (tileCount <= 0)
@@ -1250,15 +1269,18 @@ public static class TileDrawBatchPatch
             if (result.Hook is null)
             {
                 maskField = Array.Empty<bool>();
+                hasGlobalHooksOut = true;
                 return false;
             }
 
+            hasGlobalHooksOut = hasGlobalHooks;
             created.Add(result.Hook);
             return true;
         }
         catch (Exception ex)
         {
             maskField = Array.Empty<bool>();
+            hasGlobalHooksOut = true;
             Console.WriteLine($"[MobilePerfTileBatch] Skipped {patchName} ({ex.Message}).");
             return false;
         }
@@ -1288,7 +1310,6 @@ public static class TileDrawBatchPatch
             }
 
             bool hasGlobalHooks = globalHooks.Length > 0;
-            hasGlobalHooksOut = hasGlobalHooks;
 
             int wallCount = WallLoader.WallCount;
             if (wallCount <= 0)
@@ -1331,15 +1352,18 @@ public static class TileDrawBatchPatch
             if (result.Hook is null)
             {
                 maskField = Array.Empty<bool>();
+                hasGlobalHooksOut = true;
                 return false;
             }
 
+            hasGlobalHooksOut = hasGlobalHooks;
             created.Add(result.Hook);
             return true;
         }
         catch (Exception ex)
         {
             maskField = Array.Empty<bool>();
+            hasGlobalHooksOut = true;
             Console.WriteLine($"[MobilePerfTileBatch] Skipped {patchName} ({ex.Message}).");
             return false;
         }
