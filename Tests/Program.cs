@@ -409,6 +409,11 @@ internal static class Program
         accumField.SetValue(fakeGame, TimeSpan.FromMilliseconds(33.3));
         FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame);
         Assert((TimeSpan)accumField.GetValue(fakeGame)! == TimeSpan.FromMilliseconds(33.3), "Non-fixed-timestep Game must leave accumulatedElapsedTime untouched.");
+
+        // Cap fixed-step catch-up after 2 updates without a draw so >16.7ms ticks cannot spiral to 20 updates/draw.
+        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(1), "First update in a frame must not cap fixed-step catch-up.");
+        Assert(FrameRate.Patcher.ShouldCapFixedStepCatchUp(2), "Second consecutive update without a draw must clear remaining catch-up debt.");
+        Assert(FrameRate.Patcher.ShouldCapFixedStepCatchUp(20), "Runaway catch-up spiral must clear remaining catch-up debt.");
     }
 
     private static void TestFullscreenPortraitNormalization()

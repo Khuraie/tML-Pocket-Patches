@@ -20,7 +20,11 @@ namespace MobileLauncher.Patches.FrameRate;
 public static class Patcher
 {
     internal const int UnlimitedNativeTargetFps = 240;
+    internal const int MaxFixedStepUpdatesPerDraw = 2;
     private const double OneSixtiethSeconds = 1.0 / 60.0;
+
+    internal static bool ShouldCapFixedStepCatchUp(int updatesSinceLastPresent) =>
+        updatesSinceLastPresent >= MaxFixedStepUpdatesPerDraw;
 
     internal struct ThirtyFpsSpiralBreaker
     {
@@ -132,7 +136,12 @@ public static class Patcher
         if (timingHook == null && foregroundFrameCap == 60 && !Main.dedServ)
         {
             updatesSinceLastPresent++;
-            if (breakThirtyFpsLockNextUpdate)
+            bool capCatchUp = IsForeground &&
+                !Main.gameMenu &&
+                !Main.gamePaused &&
+                !Performance.ModLoadFastPathPatch.IsLoadingOrSplash &&
+                ShouldCapFixedStepCatchUp(updatesSinceLastPresent);
+            if (breakThirtyFpsLockNextUpdate || capCatchUp)
             {
                 breakThirtyFpsLockNextUpdate = false;
                 if (gameTime != null && gameTime.ElapsedGameTime.TotalSeconds > OneSixtiethSeconds)
