@@ -14,6 +14,7 @@ using Terraria.GameContent.Drawing;
 using Terraria.Graphics;
 using Terraria.ID;
 using Terraria.ModLoader;
+using Terraria.WorldBuilding;
 using CecilOpCodes = Mono.Cecil.Cil.OpCodes;
 using EmitOpCodes = System.Reflection.Emit.OpCodes;
 
@@ -38,6 +39,9 @@ public static class TileDrawBatchPatch
     private delegate void TileDrawingDrawCustomOrig(TileDrawing self, bool solidLayer);
     private delegate void TileDrawingDrawCustomHook(TileDrawingDrawCustomOrig orig, TileDrawing self, bool solidLayer);
 
+    private delegate void ScanAndExportOrig(SceneMetrics self, SceneMetricsScanSettings settings);
+    private delegate void ScanAndExportHook(ScanAndExportOrig orig, SceneMetrics self, SceneMetricsScanSettings settings);
+
     private static Func<TileBatch, GraphicsDevice>? _getTileBatchGraphicsDevice;
     private static Func<GraphicsDevice, VertexBufferBinding[]?>? _getDeviceVertexBufferBindings;
     private static Func<GraphicsDevice, int>? _getDeviceVertexBufferCount;
@@ -55,12 +59,47 @@ public static class TileDrawBatchPatch
     private static bool[] _wallPostDrawMask = Array.Empty<bool>();
     private static bool[] _wallModifyLightMask = Array.Empty<bool>();
     private static bool[] _modMusicBoxMask = Array.Empty<bool>();
+    private static Dictionary<int, Dictionary<int, int>>? _tileToMusic;
     private static bool _hasModMusicBoxes;
     private static bool _hasGlobalTilePreDraw;
     private static bool _hasGlobalTilePostDraw;
     private static bool _hasGlobalTileDrawEffects;
+    private static bool _hasGlobalTileNearbyEffects = true;
     private static bool _hasGlobalWallPreDraw;
     private static bool _hasGlobalWallPostDraw;
+
+    // ---- A2: SceneMetrics fast scan + safe 4-scan stationary cache ----
+    private const byte SceneFlagBiomeSpecial = 1 << 0;
+    private const byte SceneFlagVisualSpecial = 1 << 1;
+    private const byte SceneFlagNearbyEffects = 1 << 2;
+    private const byte SceneFlagDesertSand = 1 << 3;
+    private const byte SceneFlagOreFinder = 1 << 4;
+    private const int SceneMetricsStationaryMaxHits = 4;
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_tileCounts")]
+    private static extern ref int[] SceneMetricsTileCountsRef(SceneMetrics self);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_liquidCounts")]
+    private static extern ref int[] SceneMetricsLiquidCountsRef(SceneMetrics self);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_oreFinderTileLocations")]
+    private static extern ref List<Point> SceneMetricsOreFinderListRef(SceneMetrics self);
+
+    private static Action<SceneMetrics>? _sceneExportTileCountsToMain;
+    private static Action<SceneMetrics>? _sceneUpdateOreFinderData;
+    private static byte[] _sceneSpecialMask = Array.Empty<byte>();
+    private static SceneMetrics? _smCachedInstance;
+    private static bool _smCacheValid;
+    private static bool _smCachedHasBiome;
+    private static Rectangle _smCachedBiomeRect;
+    private static bool _smCachedHasVisual;
+    private static Rectangle _smCachedVisualRect;
+    private static bool _smCachedScanOre;
+    private static int _smCachedTileEpoch;
+    private static int _smCacheHits;
+    private static int[] _smTileCountsSnapshot = Array.Empty<int>();
+    private static int[] _smLiquidCountsSnapshot = Array.Empty<int>();
+    private static readonly List<Point> _smBiomeLiveCoords = new(64);
+    private static readonly List<Point> _smVisualLiveCoords = new(32);
+    private static readonly List<Point> _smOreLocationsSnapshot = new(128);
 
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
@@ -172,14 +211,14 @@ public static class TileDrawBatchPatch
             }
 
             int loaderMasks = InstallLoaderDrawHookBitmasks(created, hookOrder);
-            bool musicMaskActive = TryInstallSceneMetricsMusicGuard(created, hookOrder);
+            string sceneMetricsMode = TryInstallSceneMetricsFastOrMusicGuard(created, hookOrder);
             bool solidTileBatchGuard = TryInstallSolidTileBatchSkip(created);
 
             created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfTileBatch] Active: zeroAllocVb={vbHooks}/2, sortedDiscard={discardHooks}/2, " +
                 $"emptyPassGuards={tileDrawingHooks}/3, loaderBitmasks={loaderMasks}/8, " +
-                $"musicBoxGuard={(musicMaskActive ? "on" : "off")}, solidTileBatchGuard={(solidTileBatchGuard ? "on" : "off")}.");
+                $"sceneMetrics={sceneMetricsMode}, solidTileBatchGuard={(solidTileBatchGuard ? "on" : "off")}.");
             return created;
         }
         catch
@@ -270,6 +309,9 @@ public static class TileDrawBatchPatch
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool MayHaveWallPostDraw(int type) => _hasGlobalWallPostDraw || HasWallPostDraw(type);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool MayHaveTileDrawEffects(int type) => _hasGlobalTileDrawEffects || HasTileDrawEffects(type);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool MayHaveTileDrawHooks(int type) =>
@@ -499,7 +541,7 @@ public static class TileDrawBatchPatch
                 nameof(HasTileNearbyEffects),
                 returnsTrueOnSkip: false,
                 ref _tileNearbyEffectsMask,
-                out _))
+                out _hasGlobalTileNearbyEffects))
         {
             installed++;
         }
@@ -601,15 +643,17 @@ public static class TileDrawBatchPatch
         }
     }
 
-    private static bool TryInstallSceneMetricsMusicGuard(List<IDisposable> created, DetourConfig order)
+    private static string TryInstallSceneMetricsFastOrMusicGuard(List<IDisposable> created, DetourConfig order)
     {
         try
         {
             FieldInfo? musicField = typeof(MusicLoader).GetField("tileToMusic", AnyFlags);
             if (musicField?.GetValue(null) is not Dictionary<int, Dictionary<int, int>> tileToMusic)
             {
-                return false;
+                return "off";
             }
+
+            _tileToMusic = tileToMusic;
 
             int maxTileType = Math.Max(TileLoader.TileCount, TileID.Count);
             bool hasEntries = false;
@@ -646,6 +690,18 @@ public static class TileDrawBatchPatch
                 null,
                 new[] { typeof(SceneMetricsScanSettings) },
                 null);
+            if (scanMethod is null)
+            {
+                return "off";
+            }
+
+            IlInspectionResult scanInspect = IlConflictGuard.Inspect(scanMethod);
+            if (!scanInspect.HasExternalDetours && !scanInspect.HasExternalILHooks &&
+                TryInstallSceneMetricsFastScan(created, order, scanMethod))
+            {
+                return _hasGlobalTileNearbyEffects ? "fast-no-cache" : "fast+cache";
+            }
+
             GuardedHookResult result = IlConflictGuard.TryInstallILHook(
                 "SceneMetrics.ModMusicBoxGuard",
                 scanMethod,
@@ -655,19 +711,479 @@ public static class TileDrawBatchPatch
             {
                 _modMusicBoxMask = Array.Empty<bool>();
                 _hasModMusicBoxes = false;
-                return false;
+                return "off";
             }
 
             created.Add(result.Hook);
-            return true;
+            return "music-il";
         }
         catch (Exception ex)
         {
             _modMusicBoxMask = Array.Empty<bool>();
             _hasModMusicBoxes = false;
-            Console.WriteLine($"[MobilePerfTileBatch] Skipped SceneMetrics.ModMusicBoxGuard ({ex.Message}).");
+            Console.WriteLine($"[MobilePerfTileBatch] Skipped SceneMetrics fast/guard ({ex.Message}).");
+            return "off";
+        }
+    }
+
+    private static bool TryInstallSceneMetricsFastScan(
+        List<IDisposable> created, DetourConfig order, MethodInfo scanMethod)
+    {
+        try
+        {
+            Type smType = typeof(SceneMetrics);
+            MethodInfo? exportCounts = smType.GetMethod("ExportTileCountsToMain", AnyFlags, null, Type.EmptyTypes, null);
+            MethodInfo? updateOre = smType.GetMethod("UpdateOreFinderData", AnyFlags, null, Type.EmptyTypes, null);
+            if (exportCounts is null || updateOre is null ||
+                smType.GetField("_tileCounts", AnyFlags)?.FieldType != typeof(int[]) ||
+                smType.GetField("_liquidCounts", AnyFlags)?.FieldType != typeof(int[]) ||
+                smType.GetField("_oreFinderTileLocations", AnyFlags)?.FieldType != typeof(List<Point>))
+            {
+                return false;
+            }
+
+            int tileCount = TileLoader.TileCount;
+            if (tileCount <= 0)
+            {
+                return false;
+            }
+
+            byte[] mask = new byte[tileCount];
+            int[] biomeSpecialIds = { 42, 49, 91, 215, 372, 405, 506, 646 };
+            for (int i = 0; i < biomeSpecialIds.Length; i++)
+            {
+                int id = biomeSpecialIds[i];
+                if ((uint)id < (uint)mask.Length) mask[id] |= SceneFlagBiomeSpecial;
+            }
+
+            int[] visualSpecialIds = { 139, 207, 410, 480, 509, 657, 658 };
+            for (int i = 0; i < visualSpecialIds.Length; i++)
+            {
+                int id = visualSpecialIds[i];
+                if ((uint)id < (uint)mask.Length) mask[id] |= SceneFlagVisualSpecial;
+            }
+
+            bool[] clocks = TileID.Sets.Clock;
+            bool[] desertSand = TileID.Sets.isDesertBiomeSand;
+            short[] orePriority = Main.tileOreFinderPriority;
+            bool[] modMusic = _modMusicBoxMask;
+            for (int t = 0; t < tileCount; t++)
+            {
+                if ((uint)t < (uint)clocks.Length && clocks[t]) mask[t] |= SceneFlagVisualSpecial;
+                if (_hasModMusicBoxes && (uint)t < (uint)modMusic.Length && modMusic[t]) mask[t] |= SceneFlagVisualSpecial;
+                if (HasTileNearbyEffects(t)) mask[t] |= SceneFlagNearbyEffects;
+                if ((uint)t < (uint)desertSand.Length && desertSand[t]) mask[t] |= SceneFlagDesertSand;
+                if ((uint)t < (uint)orePriority.Length && orePriority[t] != 0) mask[t] |= SceneFlagOreFinder;
+            }
+
+            _sceneExportTileCountsToMain = (Action<SceneMetrics>)Delegate.CreateDelegate(typeof(Action<SceneMetrics>), exportCounts);
+            _sceneUpdateOreFinderData = (Action<SceneMetrics>)Delegate.CreateDelegate(typeof(Action<SceneMetrics>), updateOre);
+            _sceneSpecialMask = mask;
+            created.Add(new Hook(scanMethod, (ScanAndExportHook)OnScanAndExportToMain, order));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _sceneExportTileCountsToMain = null;
+            _sceneUpdateOreFinderData = null;
+            _sceneSpecialMask = Array.Empty<byte>();
+            Console.WriteLine($"[MobilePerfTileBatch] SceneMetrics fast scan skipped ({ex.Message}).");
             return false;
         }
+    }
+
+    private static void EvaluateBiomeSpecialTile(
+        SceneMetrics self,
+        Tile tile,
+        ushort type,
+        ref int waterCandles,
+        ref int peaceCandles,
+        ref int shadowCandles)
+    {
+        switch (type)
+        {
+            case 215:
+                if (tile.TileFrameY < 36) self.HasCampfire = true;
+                break;
+            case 49:
+                if (tile.TileFrameX < 18) waterCandles++;
+                break;
+            case 372:
+                if (tile.TileFrameX < 18) peaceCandles++;
+                break;
+            case 646:
+                if (tile.TileFrameX < 18) shadowCandles++;
+                break;
+            case 405:
+                if (tile.TileFrameX < 54) self.HasCampfire = true;
+                break;
+            case 506:
+                if (tile.TileFrameX < 72) self.HasCatBast = true;
+                break;
+            case 42:
+                if (tile.TileFrameY >= 324 && tile.TileFrameY <= 358) self.HasHeartLantern = true;
+                if (tile.TileFrameY >= 252 && tile.TileFrameY <= 286) self.HasStarInBottle = true;
+                break;
+            case 91:
+                if (tile.TileFrameX >= 396 || tile.TileFrameY >= 54)
+                {
+                    int bannerId = tile.TileFrameX / 18 - 21;
+                    for (int fy = tile.TileFrameY; fy >= 54; fy -= 54)
+                    {
+                        bannerId += 111;
+                    }
+                    int bannerItem = Item.BannerToItem(bannerId);
+                    if (ItemID.Sets.BannerStrength.IndexInRange(bannerItem) &&
+                        ItemID.Sets.BannerStrength[bannerItem].Enabled)
+                    {
+                        self.NPCBannerBuff[bannerId] = true;
+                        self.hasBanner = true;
+                    }
+                }
+                break;
+        }
+    }
+
+    private static void EvaluateVisualSpecialTile(SceneMetrics self, Tile tile, ushort type)
+    {
+        if ((uint)type < (uint)TileID.Sets.Clock.Length && TileID.Sets.Clock[type])
+        {
+            self.HasClock = true;
+        }
+
+        switch (type)
+        {
+            case 139:
+                if (tile.TileFrameX >= 36) self.ActiveMusicBox = tile.TileFrameY / 36;
+                break;
+            case 207:
+                if (tile.TileFrameY >= 72)
+                {
+                    self.ActiveFountainColor = (tile.TileFrameX / 36) switch
+                    {
+                        0 => 0,
+                        1 => 12,
+                        2 => 3,
+                        3 => 5,
+                        4 => 2,
+                        5 => 10,
+                        6 => 4,
+                        7 => 9,
+                        8 => 8,
+                        9 => 6,
+                        _ => -1,
+                    };
+                }
+                break;
+            case 410:
+                if (tile.TileFrameY >= 56) self.ActiveMonolithType = tile.TileFrameX / 36;
+                break;
+            case 509:
+                if (tile.TileFrameY >= 56) self.ActiveMonolithType = 4;
+                break;
+            case 480:
+                if (tile.TileFrameY >= 54) self.BloodMoonMonolith = true;
+                break;
+            case 657:
+                if (tile.TileFrameY >= 54) self.EchoMonolith = true;
+                break;
+            case 658:
+                self.ShimmerMonolithState = tile.TileFrameY / 54;
+                break;
+        }
+
+        if (_hasModMusicBoxes && tile.TileFrameX == 36 &&
+            (uint)type < (uint)_modMusicBoxMask.Length && _modMusicBoxMask[type] &&
+            _tileToMusic is not null &&
+            _tileToMusic.TryGetValue(type, out Dictionary<int, int>? byFrameY) &&
+            byFrameY.TryGetValue(tile.TileFrameY, out int musicId))
+        {
+            self.ActiveMusicBox = musicId;
+        }
+    }
+
+    private static void OnScanAndExportToMain(ScanAndExportOrig orig, SceneMetrics self, SceneMetricsScanSettings settings)
+    {
+        if (Main.dedServ || self is null || _sceneExportTileCountsToMain is null || _sceneUpdateOreFinderData is null)
+        {
+            orig(self!, settings);
+            return;
+        }
+
+        int[] tileCounts = SceneMetricsTileCountsRef(self);
+        int[] liquidCounts = SceneMetricsLiquidCountsRef(self);
+        List<Point> oreLocations = SceneMetricsOreFinderListRef(self);
+        byte[] specialMask = _sceneSpecialMask;
+        if (tileCounts is null || liquidCounts is null || oreLocations is null || specialMask.Length < tileCounts.Length)
+        {
+            orig(self, settings);
+            return;
+        }
+
+        bool hasBiome = settings.BiomeScanCenterPositionInWorld.HasValue;
+        Rectangle biomeRect = default;
+        if (hasBiome)
+        {
+            Point center = settings.BiomeScanCenterPositionInWorld!.Value.ToTileCoordinates();
+            biomeRect = WorldUtils.ClampToWorld(new Rectangle(
+                center.X - Main.buffScanAreaWidth / 2,
+                center.Y - Main.buffScanAreaHeight / 2,
+                Main.buffScanAreaWidth,
+                Main.buffScanAreaHeight));
+        }
+
+        bool hasVisual = settings.VisualScanArea.HasValue;
+        Rectangle visualRect = hasVisual ? WorldUtils.ClampToWorld(settings.VisualScanArea!.Value) : default;
+
+        bool canUseCache = !_hasGlobalTileNearbyEffects && Liquid.numLiquid == 0;
+        int tileEpoch = RenderTargetCachePatch.WorldTileMutationEpoch;
+        Tilemap tiles = Main.tile;
+
+        // Stationary 4-scan cache: reuse tile/liquid counts while live-replaying the 0-20 cached
+        // special & ModTile.NearbyEffects coordinates directly from Main.tile for 0-frame toggle latency.
+        if (canUseCache &&
+            _smCacheValid &&
+            _smCacheHits < SceneMetricsStationaryMaxHits &&
+            ReferenceEquals(self, _smCachedInstance) &&
+            _smCachedHasBiome == hasBiome &&
+            _smCachedBiomeRect == biomeRect &&
+            _smCachedHasVisual == hasVisual &&
+            _smCachedVisualRect == visualRect &&
+            _smCachedScanOre == settings.ScanOreFinderData &&
+            _smCachedTileEpoch == tileEpoch &&
+            _smTileCountsSnapshot.Length == tileCounts.Length &&
+            _smLiquidCountsSnapshot.Length == liquidCounts.Length)
+        {
+            _smCacheHits++;
+            self.Reset();
+            int waterCandles = 0, peaceCandles = 0, shadowCandles = 0;
+            if (settings.ScanOreFinderData)
+            {
+                oreLocations.Clear();
+                for (int i = 0; i < _smOreLocationsSnapshot.Count; i++)
+                {
+                    oreLocations.Add(_smOreLocationsSnapshot[i]);
+                }
+            }
+
+            SystemLoader.ResetNearbyTileEffects();
+            Array.Copy(_smTileCountsSnapshot, tileCounts, tileCounts.Length);
+            Array.Copy(_smLiquidCountsSnapshot, liquidCounts, liquidCounts.Length);
+
+            for (int i = 0; i < _smBiomeLiveCoords.Count; i++)
+            {
+                Point p = _smBiomeLiveCoords[i];
+                Tile t = tiles[p.X, p.Y];
+                if (!t.HasTile) continue;
+                ushort type = t.TileType;
+                byte flags = (uint)type < (uint)specialMask.Length ? specialMask[type] : (byte)(SceneFlagBiomeSpecial | SceneFlagNearbyEffects);
+                if ((flags & SceneFlagBiomeSpecial) != 0)
+                {
+                    EvaluateBiomeSpecialTile(self, t, type, ref waterCandles, ref peaceCandles, ref shadowCandles);
+                }
+                if ((flags & SceneFlagNearbyEffects) != 0)
+                {
+                    TileLoader.NearbyEffects(p.X, p.Y, type, closer: false);
+                }
+            }
+
+            for (int i = 0; i < _smVisualLiveCoords.Count; i++)
+            {
+                Point p = _smVisualLiveCoords[i];
+                Tile t = tiles[p.X, p.Y];
+                if (!t.HasTile) continue;
+                ushort type = t.TileType;
+                byte flags = (uint)type < (uint)specialMask.Length ? specialMask[type] : (byte)(SceneFlagVisualSpecial | SceneFlagNearbyEffects);
+                if ((flags & SceneFlagVisualSpecial) != 0)
+                {
+                    EvaluateVisualSpecialTile(self, t, type);
+                }
+                if ((flags & SceneFlagNearbyEffects) != 0)
+                {
+                    TileLoader.NearbyEffects(p.X, p.Y, type, closer: true);
+                }
+            }
+
+            self.WaterCandleCount = waterCandles;
+            self.PeaceCandleCount = peaceCandles;
+            self.ShadowCandleCount = shadowCandles;
+            _sceneExportTileCountsToMain(self);
+            self.CanPlayCreditsRoll = self.ActiveMusicBox == 85;
+            if (settings.ScanOreFinderData)
+            {
+                _sceneUpdateOreFinderData(self);
+            }
+            SystemLoader.TileCountsAvailable(tileCounts);
+            return;
+        }
+
+        // Full fast scan (no redundant tileRectangle.Contains checks; single byte-mask dispatch per tile).
+        self.Reset();
+        int numWater = 0, numPeace = 0, numShadow = 0;
+        bool scanOre = settings.ScanOreFinderData;
+        if (scanOre)
+        {
+            oreLocations.Clear();
+        }
+        SystemLoader.ResetNearbyTileEffects();
+
+        bool recordCache = canUseCache;
+        if (recordCache)
+        {
+            _smBiomeLiveCoords.Clear();
+            _smVisualLiveCoords.Clear();
+        }
+
+        bool hasGlobalNearby = _hasGlobalTileNearbyEffects;
+        if (hasBiome)
+        {
+            int left = biomeRect.Left, right = biomeRect.Right;
+            int top = biomeRect.Top, bottom = biomeRect.Bottom;
+            for (int i = left; i < right; i++)
+            {
+                for (int j = top; j < bottom; j++)
+                {
+                    Tile tile = tiles[i, j];
+                    if (!tile.HasTile)
+                    {
+                        if (tile.LiquidAmount > 0)
+                        {
+                            liquidCounts[tile.LiquidType]++;
+                        }
+                        continue;
+                    }
+
+                    ushort type = tile.TileType;
+                    byte flags = (uint)type < (uint)specialMask.Length ? specialMask[type] : (byte)0xFF;
+                    if (flags == 0 && !hasGlobalNearby)
+                    {
+                        tileCounts[type]++;
+                        continue;
+                    }
+
+                    if ((flags & SceneFlagDesertSand) == 0 || !WorldGen.oceanDepths(i, j))
+                    {
+                        tileCounts[type]++;
+                    }
+
+                    bool isSpecial = (flags & SceneFlagBiomeSpecial) != 0;
+                    if (isSpecial)
+                    {
+                        EvaluateBiomeSpecialTile(self, tile, type, ref numWater, ref numPeace, ref numShadow);
+                    }
+
+                    if (scanOre && (flags & SceneFlagOreFinder) != 0)
+                    {
+                        oreLocations.Add(new Point(i, j));
+                    }
+
+                    bool isNearby = hasGlobalNearby || (flags & SceneFlagNearbyEffects) != 0;
+                    if (isNearby)
+                    {
+                        TileLoader.NearbyEffects(i, j, type, closer: false);
+                    }
+
+                    if (recordCache && (isSpecial || (flags & SceneFlagNearbyEffects) != 0))
+                    {
+                        _smBiomeLiveCoords.Add(new Point(i, j));
+                    }
+                }
+            }
+        }
+
+        if (hasVisual)
+        {
+            int left = visualRect.Left, right = visualRect.Right;
+            int top = visualRect.Top, bottom = visualRect.Bottom;
+            for (int k = left; k < right; k++)
+            {
+                for (int l = top; l < bottom; l++)
+                {
+                    Tile tile2 = tiles[k, l];
+                    if (!tile2.HasTile)
+                    {
+                        continue;
+                    }
+
+                    ushort type = tile2.TileType;
+                    byte flags = (uint)type < (uint)specialMask.Length ? specialMask[type] : (byte)0xFF;
+                    if ((flags & (SceneFlagVisualSpecial | SceneFlagNearbyEffects)) == 0 && !hasGlobalNearby)
+                    {
+                        continue;
+                    }
+
+                    bool isVisual = (flags & SceneFlagVisualSpecial) != 0;
+                    if (isVisual)
+                    {
+                        EvaluateVisualSpecialTile(self, tile2, type);
+                    }
+
+                    bool isNearby = hasGlobalNearby || (flags & SceneFlagNearbyEffects) != 0;
+                    if (isNearby)
+                    {
+                        TileLoader.NearbyEffects(k, l, type, closer: true);
+                    }
+
+                    if (recordCache && (isVisual || (flags & SceneFlagNearbyEffects) != 0))
+                    {
+                        _smVisualLiveCoords.Add(new Point(k, l));
+                    }
+                }
+            }
+        }
+
+        if (recordCache)
+        {
+            if (_smTileCountsSnapshot.Length != tileCounts.Length)
+            {
+                _smTileCountsSnapshot = new int[tileCounts.Length];
+            }
+            if (_smLiquidCountsSnapshot.Length != liquidCounts.Length)
+            {
+                _smLiquidCountsSnapshot = new int[liquidCounts.Length];
+            }
+            Array.Copy(tileCounts, _smTileCountsSnapshot, tileCounts.Length);
+            Array.Copy(liquidCounts, _smLiquidCountsSnapshot, liquidCounts.Length);
+            _smOreLocationsSnapshot.Clear();
+            if (scanOre)
+            {
+                for (int i = 0; i < oreLocations.Count; i++) _smOreLocationsSnapshot.Add(oreLocations[i]);
+            }
+            _smCachedInstance = self;
+            _smCachedHasBiome = hasBiome;
+            _smCachedBiomeRect = biomeRect;
+            _smCachedHasVisual = hasVisual;
+            _smCachedVisualRect = visualRect;
+            _smCachedScanOre = scanOre;
+            _smCachedTileEpoch = tileEpoch;
+            _smCacheHits = 0;
+            _smCacheValid = true;
+        }
+        else
+        {
+            _smCacheValid = false;
+        }
+
+        self.WaterCandleCount = numWater;
+        self.PeaceCandleCount = numPeace;
+        self.ShadowCandleCount = numShadow;
+        _sceneExportTileCountsToMain(self);
+        self.CanPlayCreditsRoll = self.ActiveMusicBox == 85;
+        if (scanOre)
+        {
+            _sceneUpdateOreFinderData(self);
+        }
+        SystemLoader.TileCountsAvailable(tileCounts);
+    }
+
+    internal static void OnWorldUnload()
+    {
+        _smCacheValid = false;
+        _smCachedInstance = null;
+        _smCacheHits = 0;
+        _smBiomeLiveCoords.Clear();
+        _smVisualLiveCoords.Clear();
+        _smOreLocationsSnapshot.Clear();
     }
 
     private static bool TryInstallTileLoaderBitmask(
@@ -1239,12 +1755,20 @@ public static class TileDrawBatchPatch
         _wallPostDrawMask = Array.Empty<bool>();
         _wallModifyLightMask = Array.Empty<bool>();
         _modMusicBoxMask = Array.Empty<bool>();
+        _tileToMusic = null;
         _hasModMusicBoxes = false;
         _hasGlobalTilePreDraw = false;
         _hasGlobalTilePostDraw = false;
         _hasGlobalTileDrawEffects = false;
+        _hasGlobalTileNearbyEffects = true;
         _hasGlobalWallPreDraw = false;
         _hasGlobalWallPostDraw = false;
+        _sceneExportTileCountsToMain = null;
+        _sceneUpdateOreFinderData = null;
+        _sceneSpecialMask = Array.Empty<byte>();
+        _smTileCountsSnapshot = Array.Empty<int>();
+        _smLiquidCountsSnapshot = Array.Empty<int>();
+        OnWorldUnload();
     }
 
     private sealed class StateResetDisposable : IDisposable

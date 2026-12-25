@@ -307,6 +307,20 @@ public static class AdpfPatch
     internal static (bool IsLoading, AndroidGameStateMode Mode) ResolveGameStateAfterModLoadExit(int remainingLoadingDepth) =>
         (remainingLoadingDepth > 0, AndroidGameStateMode.GameplayInterruptible);
 
+    internal static void NotifyModLoadExit(IAndroidBridge? bridge, int remainingLoadingDepth)
+    {
+        if (bridge is null)
+        {
+            return;
+        }
+
+        // Explicitly clear Content/modLoading before restoring GameplayInterruptible so
+        // AndroidBridge.modLoading never stays latched true across gameplay.
+        bridge.SetGameState(isLoading: false, AndroidGameStateMode.Content);
+        var (isLoading, mode) = ResolveGameStateAfterModLoadExit(remainingLoadingDepth);
+        bridge.SetGameState(isLoading, mode);
+    }
+
     private static void OnModLoaderLoad(LoadOrig orig, CancellationToken token)
     {
         // Cancellation can recursively load just the built-in mod before the outer call returns.
@@ -320,8 +334,7 @@ public static class AdpfPatch
         {
             if (Interlocked.Decrement(ref _modLoadingDepth) == 0)
             {
-                var (isLoading, mode) = ResolveGameStateAfterModLoadExit(Volatile.Read(ref _loadingDepth));
-                _bridge?.SetGameState(isLoading, mode);
+                NotifyModLoadExit(_bridge, Volatile.Read(ref _loadingDepth));
             }
         }
     }

@@ -97,12 +97,15 @@ internal static class DecoupledWorldScalePatch
     private static MethodInfo? _endCaptureMethod;
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_captureThisFrame")]
     private static extern ref bool CaptureThisFrame(FilterManager manager);
-    private static FieldInfo? _filterOnPostDrawField;
+    private static bool _hasFilterOnPostDrawField;
     private static bool _endCaptureHooksInspected;
     private static bool _checkLuminanceModifiers;
     private static bool _checkInfernumEndCapture;
     private static bool _checkNoxusBossEndCapture;
+    private static bool _checkInnoVaultCapture;
     private static bool _hasUnknownEndCaptureHook;
+
+    internal static void InvalidateEndCaptureInspection() => _endCaptureHooksInspected = false;
 
     internal static float ActiveWorldScale => _activeScale;
 
@@ -177,7 +180,7 @@ internal static class DecoupledWorldScalePatch
         var created = new List<IDisposable>();
         try
         {
-            _filterOnPostDrawField = typeof(FilterManager).GetField("OnPostDraw", AnyFlags);
+            _hasFilterOnPostDrawField = typeof(FilterManager).GetField("OnPostDraw", AnyFlags)?.FieldType == typeof(Action);
             _hasInternalViewportField = typeof(GraphicsDevice).GetField("INTERNAL_viewport", AnyFlags)?.FieldType == typeof(Viewport);
 
             // Priority 950 runs strictly outer to GpuBandwidthFastPathPatch.FilterBypass (902)
@@ -188,7 +191,7 @@ internal static class DecoupledWorldScalePatch
             MethodInfo canCapture = typeof(FilterManager).GetMethod(nameof(FilterManager.CanCapture), AnyFlags, null, Type.EmptyTypes, null)!;
             MethodInfo beginCapture = typeof(FilterManager).GetMethod(nameof(FilterManager.BeginCapture), AnyFlags, null, new[] { typeof(RenderTarget2D), typeof(Color) }, null)!;
             MethodInfo endCapture = typeof(FilterManager).GetMethod(nameof(FilterManager.EndCapture), AnyFlags, null, new[] { typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(Color) }, null)!;
-            if (typeof(FilterManager).GetField("_captureThisFrame", AnyFlags)?.FieldType != typeof(bool) || _filterOnPostDrawField is null ||
+            if (typeof(FilterManager).GetField("_captureThisFrame", AnyFlags)?.FieldType != typeof(bool) || !_hasFilterOnPostDrawField ||
                 typeof(EffectPass).GetField("parentEffect", AnyFlags)?.FieldType != typeof(Effect))
                 throw new MissingFieldException("Unsupported capture or effect layout");
             _beginCaptureMethod = beginCapture;
@@ -555,13 +558,33 @@ internal static class DecoupledWorldScalePatch
             _checkLuminanceModifiers = false;
             _checkInfernumEndCapture = false;
             _checkNoxusBossEndCapture = false;
+            _checkInnoVaultCapture = false;
             _hasUnknownEndCaptureHook = false;
             if (_beginCaptureMethod is not null)
             {
                 IlInspectionResult begin = IlConflictGuard.Inspect(_beginCaptureMethod);
-                _hasUnknownEndCaptureHook = begin.HasExternalILHooks || begin.HasExternalDetours;
+                if (begin.HasExternalILHooks)
+                {
+                    _hasUnknownEndCaptureHook = true;
+                }
+                else if (begin.HasExternalDetours)
+                {
+                    foreach (string src in begin.ExternalDetourSources)
+                    {
+                        if (src == InnoVaultPerfInspector.FilterBeginCaptureSource &&
+                            InnoVaultPerfInspector.CanInspectCapture)
+                        {
+                            _checkInnoVaultCapture = true;
+                        }
+                        else
+                        {
+                            _hasUnknownEndCaptureHook = true;
+                            break;
+                        }
+                    }
+                }
             }
-            if (_endCaptureMethod is not null)
+            if (!_hasUnknownEndCaptureHook && _endCaptureMethod is not null)
             {
                 IlInspectionResult info = IlConflictGuard.Inspect(_endCaptureMethod);
                 if (info.HasExternalILHooks)
@@ -587,6 +610,11 @@ internal static class DecoupledWorldScalePatch
                         {
                             _checkNoxusBossEndCapture = true;
                         }
+                        else if (src == InnoVaultPerfInspector.FilterEndCaptureSource &&
+                                 InnoVaultPerfInspector.CanInspectCapture)
+                        {
+                            _checkInnoVaultCapture = true;
+                        }
                         else
                         {
                             _hasUnknownEndCaptureHook = true;
@@ -598,6 +626,11 @@ internal static class DecoupledWorldScalePatch
         }
 
         if (_hasUnknownEndCaptureHook)
+        {
+            return true;
+        }
+
+        if (_checkInnoVaultCapture && InnoVaultPerfInspector.HasActiveScreenCapture())
         {
             return true;
         }
@@ -622,9 +655,14 @@ internal static class DecoupledWorldScalePatch
             return true;
         }
 
-        if (_filterOnPostDrawField?.GetValue(self) is not null)
+        if (_hasFilterOnPostDrawField)
         {
-            return true;
+            Action? onPostDraw = GpuBandwidthFastPathPatch.GetFilterOnPostDraw(self);
+            if (onPostDraw is not null &&
+                !(_checkInnoVaultCapture && InnoVaultPerfInspector.IsOnlyKeepCaptureAlive(onPostDraw)))
+            {
+                return true;
+            }
         }
 
         Player[]? players = Main.player;

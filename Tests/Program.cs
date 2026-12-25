@@ -87,6 +87,7 @@ internal static class Program
         TestEmptyDrawBatchGuardsMatchGameIl();
         TestMapSectionFastPathAndDoDrawStopwatches();
         TestPortedExperimentalLiquidAndReplay();
+        TestWave0AndWorldPerfOptimizations();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -2283,6 +2284,262 @@ internal static class Program
         {
             EntityReplayPatch.IsAnyReplayActive = false;
         }
+    }
+
+    private sealed class RecordingGameStateBridge : IAndroidBridge
+    {
+        public readonly List<(bool IsLoading, AndroidGameStateMode Mode)> Calls = new();
+        public string FilesDirectory => "";
+        public string CacheDirectory => "";
+        public void RunOnUiThread(Action action) => action();
+        public bool OpenUrl(string url) => false;
+        public string? GetClipboardText() => null;
+        public void SetClipboardText(string text) { }
+        public void SetOrientation(bool landscape) { }
+        public bool TryGetDisplaySize(out int width, out int height) { width = 0; height = 0; return false; }
+        public void SetFullscreen(bool fullscreen) { }
+        public void SetImeVisible(bool visible) { }
+        public void ShowToast(string message, bool longDuration = false) { }
+        public void SetGameState(bool isLoading, AndroidGameStateMode mode = AndroidGameStateMode.GameplayInterruptible) =>
+            Calls.Add((isLoading, mode));
+        public bool HasPermission(string permission) => false;
+        public void RequestPermission(string permission, int requestCode) { }
+        public ValueTask<string?> PromptTextAsync(string title, bool password, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<string?>(null);
+        public void PumpEvents() { }
+        public AndroidEventQueue Events { get; } = new();
+    }
+
+    private static void TestWave0AndWorldPerfOptimizations()
+    {
+        // Wave 0 R1: AdpfPatch.NotifyModLoadExit clears Content first, then restores GameplayInterruptible.
+        var bridge = new RecordingGameStateBridge();
+        AdpfPatch.NotifyModLoadExit(bridge, remainingLoadingDepth: 0);
+        Assert(bridge.Calls.Count == 2 &&
+            bridge.Calls[0] == (false, AndroidGameStateMode.Content) &&
+            bridge.Calls[1] == (false, AndroidGameStateMode.GameplayInterruptible),
+            "Mod-load exit with depth 0 must clear Content before restoring non-loading GameplayInterruptible.");
+        bridge.Calls.Clear();
+        AdpfPatch.NotifyModLoadExit(bridge, remainingLoadingDepth: 1);
+        Assert(bridge.Calls.Count == 2 &&
+            bridge.Calls[0] == (false, AndroidGameStateMode.Content) &&
+            bridge.Calls[1] == (true, AndroidGameStateMode.GameplayInterruptible),
+            "Mod-load exit with active world load must clear Content while keeping GameplayInterruptible loading=true.");
+
+        // Wave 0 R3: ModLoadFastPathPatch.ComputeThrottleSleepMs settling / busy-frame backoff / steady trickle.
+        Assert(ModLoadFastPathPatch.ComputeThrottleSleepMs(1, 16.0, inWorldSettling: true) == 50,
+            "Deferred combat JIT must back off to 50 ms during initial world settle.");
+        Assert(ModLoadFastPathPatch.ComputeThrottleSleepMs(1, 19.5, inWorldSettling: false) == 50,
+            "Deferred combat JIT must back off to 50 ms when LastFrameMs > 18 ms.");
+        Assert(ModLoadFastPathPatch.ComputeThrottleSleepMs(2, 16.5, inWorldSettling: false) == 16 &&
+            ModLoadFastPathPatch.ComputeThrottleSleepMs(3, 16.5, inWorldSettling: false) == 0,
+            "Steady-state deferred combat JIT must sleep 16 ms every 2 methods.");
+
+        // Wave 0 R4: ParticleBudgetPatch safe Main.maxDustToDraw bound & high-water scan.
+        Assert(ParticleBudgetPatch.ComputeSafeMaxDustToDraw(1500, 120, 6000) == 1500,
+            "Low active high-water must clamp Main.maxDustToDraw to effective budget.");
+        Assert(ParticleBudgetPatch.ComputeSafeMaxDustToDraw(1500, 4200, 6000) == 4200,
+            "Active high-index dust above budget must keep Main.maxDustToDraw >= activeHighWater.");
+        Assert(ParticleBudgetPatch.ComputeSafeMaxDustToDraw(0, 120, 6000) == 6000,
+            "Unlimited budget (0) must preserve vanilla Main.maxDustToDraw.");
+        Assert(ParticleBudgetPatch.ComputeSafeMaxDustToDraw(1500, 6500, 6000) == 6000,
+            "High-water above vanilla cap must clamp to vanilla cap.");
+        var dustArr = new Dust[6001];
+        dustArr[250] = new Dust { active = true };
+        dustArr[1800] = new Dust { active = true };
+        int obs = -1, spw = 0;
+        bool cnt = false;
+        Assert(!ParticleBudgetPatch.IsDustBudgetFull(dustArr, 1500, 1500, ref obs, ref spw, ref cnt, out int hi) &&
+            obs == 1 && hi == 250,
+            "Bounded IsDustBudgetFull scan must stop at scanLimit and report highestActive.");
+        cnt = false; obs = -1;
+        Assert(!ParticleBudgetPatch.IsDustBudgetFull(dustArr, 1500, 6000, ref obs, ref spw, ref cnt, out hi) &&
+            obs == 2 && hi == 1800,
+            "Full probe scan must find active high-slot dust at index 1800.");
+
+        // Wave A A1: InnoVault KeepCaptureAlive single-subscriber vs multicast check.
+        Action keepAlive = () => { };
+        Action otherSubscriber = () => { };
+        Assert(InnoVaultPerfInspector.IsOnlyKeepCaptureAlive(null, keepAlive),
+            "Null OnPostDraw must be treated as idle.");
+        Assert(InnoVaultPerfInspector.IsOnlyKeepCaptureAlive(keepAlive, keepAlive),
+            "Single KeepCaptureAlive subscriber must be treated as idle.");
+        Action? combined = keepAlive + otherSubscriber;
+        Assert(!InnoVaultPerfInspector.IsOnlyKeepCaptureAlive(combined, keepAlive),
+            "Multicast OnPostDraw with another subscriber must NOT be treated as idle.");
+        combined -= otherSubscriber;
+        Assert(InnoVaultPerfInspector.IsOnlyKeepCaptureAlive(combined, keepAlive),
+            "Removing the real subscriber leaves KeepCaptureAlive idle again.");
+        Assert(!InnoVaultPerfInspector.IsOnlyKeepCaptureAlive(otherSubscriber, keepAlive),
+            "Non-KeepCaptureAlive single subscriber must remain active.");
+
+        // Wave A S1-A: DrawSingleTile_SlicedBlock fullbright averaging & uniform/saturated collapse.
+        Tile plainTile = default;
+        uint fullbrightDark = WorldRenderFastPathPatch.ComputeFullbrightSlicePacked(
+            Vector3.Zero, Vector3.One, hasTint: false, isInactive: false, shouldShine: false, plainTile, 1);
+        Assert((fullbrightDark & 0xFFu) == 127u && ((fullbrightDark >> 8) & 0xFFu) == 127u && ((fullbrightDark >> 16) & 0xFFu) == 127u,
+            "Fullbright sliced block must average (1 + tileLight) * 0.5f, not snap to pure white.");
+        Span<uint> packedBuf = stackalloc uint[9];
+        Vector3[] saturatedSlices = new Vector3[9];
+        for (int i = 0; i < 9; i++) saturatedSlices[i] = new Vector3(1.0f + i * 0.05f, 1.1f, 1.2f);
+        Assert(WorldRenderFastPathPatch.TryPackUniformSlices(
+                saturatedSlices, Vector3.One, Vector3.One, false, false, false, plainTile, 1, packedBuf, out uint satPacked) &&
+            satPacked == 0xFFFFFFFFu,
+            "Saturated sunlit slices (>1.0f) clamping to 255 must collapse to a single quad.");
+        Vector3[] gradientSlices = new Vector3[9];
+        for (int i = 0; i < 9; i++) gradientSlices[i] = new Vector3(i * 0.1f);
+        Assert(!WorldRenderFastPathPatch.TryPackUniformSlices(
+                gradientSlices, new Vector3(0.5f), Vector3.One, false, false, false, plainTile, 1, packedBuf, out _) &&
+            packedBuf[0] != packedBuf[8],
+            "Gradient slices must NOT collapse and must preserve per-slice packed colors.");
+
+        // Wave A S2: Main.DrawBackground dirt-layer cull bounds + IL hook pattern match.
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(true, 0f, false, false, 100, 400, 300.0, 4200, 1200),
+            "drawToScreen must disable dirt-layer culling.");
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0.1f, false, false, 100, 400, 300.0, 4200, 1200),
+            "Shimmer must disable dirt-layer culling.");
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, true, false, 100, 400, 300.0, 4200, 1200),
+            "Remix world must disable dirt-layer culling.");
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, true, 100, 400, 300.0, 4200, 1200),
+            "Subworld/scenario must disable dirt-layer culling.");
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 100, 303, 300.0, 4200, 1200),
+            "Rows <= worldSurface + 3 must preserve surface seam.");
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1, 400, 300.0, 4200, 1200),
+            "Border columns x <= 1 must stay uncullable for parallax neighbor safety.");
+        Assert(WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 100, 304, 300.0, 4200, 1200),
+            "Interior dirt-layer row below worldSurface + 3 must be eligible for culling.");
+        using (var bgDmd = new MonoMod.Utils.DynamicMethodDefinition(
+            typeof(Main).GetMethod("DrawBackground", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, Type.EmptyTypes, null)!))
+        using (var bgIl = new ILContext(bgDmd.Definition))
+        {
+            bgIl.Invoke(il => Assert(WorldRenderFastPathPatch.TryPatchDrawBackgroundDirtCull(il),
+                "Main.DrawBackground dirt-layer cull IL pattern must match game IL."));
+        }
+
+        // Wave A S3: RenderTargetCachePatch stationary target reuse guards.
+        Assert(RenderTargetCachePatch.CanReuseStationaryTarget(
+                true, true, true, true,
+                new Vector2(100.25f, 200.5f), new Vector2(100.255f, 200.505f),
+                Vector2.One, Vector2.One, 192, 192,
+                LightMode.Color, LightMode.Color, 5, 5, 10, 10, 7u, 7u),
+            "Matching stationary snapshot must allow reuse.");
+        Assert(!RenderTargetCachePatch.CanReuseStationaryTarget(
+                true, true, false, true,
+                new Vector2(100f, 200f), new Vector2(100f, 200f),
+                Vector2.One, Vector2.One, 192, 192,
+                LightMode.Color, LightMode.Color, 5, 5, 10, 10, 7u, 7u),
+            "Disposed/IsContentLost target must never reuse stationary cache.");
+        Assert(!RenderTargetCachePatch.CanReuseStationaryTarget(
+                true, true, true, true,
+                new Vector2(100.0f, 200.0f), new Vector2(100.02f, 200.0f),
+                Vector2.One, Vector2.One, 192, 192,
+                LightMode.Color, LightMode.Color, 5, 5, 10, 10, 7u, 7u),
+            "Sub-pixel camera creep >= 0.01f must invalidate stationary cache.");
+        Assert(!RenderTargetCachePatch.CanReuseStationaryTarget(
+                true, true, true, true,
+                new Vector2(100f, 200f), new Vector2(100f, 200f),
+                Vector2.One, Vector2.One, 192, 192,
+                LightMode.Color, LightMode.Color, 5, 5, 10, 11, 7u, 7u),
+            "LightingEngine.Present epoch bump must invalidate stationary cache.");
+
+        // Wave A B2: CanSkipSurfaceSky shallow underground cutoff & zoom-out guard.
+        Assert(!SimulationAndWorldFastPathPatch.CanSkipSurfaceSky(
+                topY: (300f + 3f) * 16f, bottomY: (300f + 70f) * 16f, worldSurface: 300.0, maxTilesY: 2400, zoomY: 1f, activeSkies: 0),
+            "Surface transition band (<= (worldSurface + 2)*16 + 32) must still draw surface sky.");
+        Assert(SimulationAndWorldFastPathPatch.CanSkipSurfaceSky(
+                topY: (300f + 5f) * 16f, bottomY: (300f + 70f) * 16f, worldSurface: 300.0, maxTilesY: 2400, zoomY: 1f, activeSkies: 0),
+            "Shallow underground at 1x zoom well above underworld must skip surface sky.");
+        Assert(!SimulationAndWorldFastPathPatch.CanSkipSurfaceSky(
+                topY: (300f + 5f) * 16f, bottomY: (300f + 70f) * 16f, worldSurface: 300.0, maxTilesY: 2400, zoomY: 0.75f, activeSkies: 0),
+            "Zoomed-out camera at shallow underground must retain conservative +400px margin.");
+        Assert(!SimulationAndWorldFastPathPatch.CanSkipSurfaceSky(
+                topY: (300f + 5f) * 16f, bottomY: (2400f - 180f) * 16f, worldSurface: 300.0, maxTilesY: 2400, zoomY: 1f, activeSkies: 0),
+            "Near-underworld bottomY must not use tightened surface cutoff.");
+
+        // Wave B B4: WorldGen.CheckRoom O(1) visited table & IL match.
+        SimulationAndWorldFastPathPatch.ResetRoomVisitedTableForTest();
+        int[] rx = new int[3200];
+        int[] ry = new int[3200];
+        int nRoom = 0;
+        for (int i = 0; i < 800; i++)
+        {
+            Assert(!SimulationAndWorldFastPathPatch.TryMarkRoomTileVisited(100 + (i % 40), 200 + (i / 40), nRoom, 750, rx, ry),
+                "Fresh room tile must report not visited.");
+            rx[nRoom] = 100 + (i % 40);
+            ry[nRoom] = 200 + (i / 40);
+            nRoom++;
+        }
+        Assert(SimulationAndWorldFastPathPatch.TryMarkRoomTileVisited(100, 200, nRoom, 750, rx, ry),
+            "Duplicate room tile must be detected in O(1).");
+        // Grow past 2048 when a mod increases maxRoomTiles.
+        for (int i = 800; i < 2600; i++)
+        {
+            Assert(!SimulationAndWorldFastPathPatch.TryMarkRoomTileVisited(500 + (i % 100), 300 + (i / 100), nRoom, 3000, rx, ry),
+                "Table must resize dynamically when mod raises maxRoomTiles > 2048.");
+            rx[nRoom] = 500 + (i % 100);
+            ry[nRoom] = 300 + (i / 100);
+            nRoom++;
+        }
+        Assert(SimulationAndWorldFastPathPatch.TryMarkRoomTileVisited(100, 200, nRoom, 3000, rx, ry) &&
+            SimulationAndWorldFastPathPatch.TryMarkRoomTileVisited(500, 308, nRoom, 3000, rx, ry),
+            "Resized table must re-index pre-resize and post-resize tiles cleanly.");
+        // External mutation sync: simulate another caller overwriting roomX/roomY and changing numRoomTiles.
+        rx[0] = 777; ry[0] = 888;
+        Assert(SimulationAndWorldFastPathPatch.TryMarkRoomTileVisited(777, 888, numRoomTiles: 1, maxRoomTiles: 750, rx, ry),
+            "Mismatched numRoomTiles must re-sync from roomX/roomY.");
+        // Fresh scan reset (numRoomTiles == 0).
+        Assert(!SimulationAndWorldFastPathPatch.TryMarkRoomTileVisited(777, 888, numRoomTiles: 0, maxRoomTiles: 750, rx, ry),
+            "numRoomTiles == 0 must bump generation and clear prior room tiles.");
+        using (var roomDmd = new MonoMod.Utils.DynamicMethodDefinition(
+            typeof(WorldGen).GetMethod(nameof(WorldGen.CheckRoom), BindingFlags.Static | BindingFlags.Public, null, new[] { typeof(int), typeof(int) }, null)!))
+        using (var roomIl = new ILContext(roomDmd.Definition))
+        {
+            roomIl.Invoke(il => Assert(SimulationAndWorldFastPathPatch.TryPatchCheckRoomVisitedLookup(il),
+                "WorldGen.CheckRoom O(1) visited IL pattern must match game IL."));
+        }
+
+        // Wave C1: Non-glowing vanilla vine classification.
+        Assert(WorldRenderFastPathPatch.IsNonGlowingVanillaVine(52) &&
+            WorldRenderFastPathPatch.IsNonGlowingVanillaVine(62) &&
+            WorldRenderFastPathPatch.IsNonGlowingVanillaVine(115) &&
+            WorldRenderFastPathPatch.IsNonGlowingVanillaVine(205) &&
+            WorldRenderFastPathPatch.IsNonGlowingVanillaVine(382),
+            "Standard non-glowing vanilla vines must be dark-skippable.");
+        Assert(!WorldRenderFastPathPatch.IsNonGlowingVanillaVine(528) &&
+            !WorldRenderFastPathPatch.IsNonGlowingVanillaVine(636) &&
+            !WorldRenderFastPathPatch.IsNonGlowingVanillaVine(638) &&
+            !WorldRenderFastPathPatch.IsNonGlowingVanillaVine((ushort)TileID.Count),
+            "Glowing vanilla vines and modded vines must NEVER be dark-skipped.");
+
+        // CoreCLR JIT validation for all newly added [UnsafeAccessor] methods + SpriteBatch vertexInfo DynamicMethod.
+        foreach (var (declType, name) in new (Type, string)[]
+        {
+            (typeof(WorldRenderFastPathPatch), "TileDrawingLocalPlayerRef"),
+            (typeof(WorldRenderFastPathPatch), "TileDrawingHighQualLightRef"),
+            (typeof(WorldRenderFastPathPatch), "TileDrawingMedQualLightRef"),
+            (typeof(WorldRenderFastPathPatch), "TileDrawingIsActiveRef"),
+            (typeof(WorldRenderFastPathPatch), "TileDrawingRandRef"),
+            (typeof(TileDrawBatchPatch), "SceneMetricsTileCountsRef"),
+            (typeof(TileDrawBatchPatch), "SceneMetricsLiquidCountsRef"),
+            (typeof(TileDrawBatchPatch), "SceneMetricsOreFinderListRef"),
+            (typeof(SimulationAndWorldFastPathPatch), "WaterfallFindCountRef"),
+        })
+        {
+            MethodInfo? m = declType.GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic);
+            Assert(m is not null, $"Missing UnsafeAccessor {declType.Name}.{name}.");
+            RuntimeHelpers.PrepareMethod(m!.MethodHandle);
+        }
+
+        FieldInfo? vertexInfoField = typeof(SpriteBatch).GetField("vertexInfo", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert(vertexInfoField is not null, "SpriteBatch.vertexInfo field must exist for DynamicMethod getter.");
+        var dm = new System.Reflection.Emit.DynamicMethod(
+            "Test_SpriteBatch_GetVertexInfo", typeof(Array), new[] { typeof(SpriteBatch) }, typeof(SpriteBatch), skipVisibility: true);
+        var ilg = dm.GetILGenerator();
+        ilg.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        ilg.Emit(System.Reflection.Emit.OpCodes.Ldfld, vertexInfoField!);
+        ilg.Emit(System.Reflection.Emit.OpCodes.Ret);
+        var getter = dm.CreateDelegate<Func<SpriteBatch, Array>>();
+        RuntimeHelpers.PrepareDelegate(getter);
     }
 
     private static void Assert(bool condition, string message)

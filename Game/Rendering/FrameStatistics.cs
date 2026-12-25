@@ -72,7 +72,10 @@ internal static class FrameStatistics
     private static int worstGc1;
     private static int worstGc2;
     private static bool phaseHooksInstalled;
+    private static double lastFrameMs;
     private static (double Fps, double MeanMs, double LowFps, double P95Ms, double WorstMs) sample;
+
+    internal static double LastFrameMs => Volatile.Read(ref lastFrameMs);
 
     internal static bool ShouldInstallPhaseHooks() =>
         ShouldInstallPhaseHooks(Environment.GetEnvironmentVariable);
@@ -227,6 +230,7 @@ internal static class FrameStatistics
         lastGc0 = lastGc1 = lastGc2 = 0;
         lastFrameGc0 = lastFrameGc1 = lastFrameGc2 = 0;
         phaseHooksInstalled = false;
+        Volatile.Write(ref lastFrameMs, 0.0);
         ResetPhaseWindow();
         sample = default;
     }
@@ -243,11 +247,13 @@ internal static class FrameStatistics
             lastGc0 = lastFrameGc0 = GC.CollectionCount(0);
             lastGc1 = lastFrameGc1 = GC.CollectionCount(1);
             lastGc2 = lastFrameGc2 = GC.CollectionCount(2);
+            Volatile.Write(ref lastFrameMs, 0.0);
             ResetPhaseWindow();
             sample = default;
             return;
         }
         double frameMs = Stopwatch.GetElapsedTime(previousPresent, now).TotalMilliseconds;
+        Volatile.Write(ref lastFrameMs, frameMs);
         frameTimes[sampleCount++ % frameTimes.Length] = frameMs;
         RecordHistorySample((float)frameMs);
         previousPresent = now;

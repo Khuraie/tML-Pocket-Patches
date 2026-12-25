@@ -187,6 +187,14 @@ internal static class ModPackFixesInnoVault
     private static OverrideTypes? _tileOverrides;
     private static Dictionary<Type, string> _scenarioKeys = new();
 
+    // ---- TileRebuildPreDrawFlushSkip ----
+    private static Func<Array?>? _getTileRebuildPreDrawHooks;
+    private static Func<Array?>? _getTpPreDrawAllHooks;
+    private static Func<IList?>? _getTpInWorld;
+    private static Func<object, bool>? _getTpActive;
+    private static Func<object, Vector2>? _getTpPosInWorld;
+    private static Func<object, int>? _getTpDrawExtend;
+
     private sealed class KeptDisplayName
     {
         public readonly GameCulture Culture;
@@ -475,6 +483,7 @@ internal static class ModPackFixesInnoVault
         count += ModPackFixesCoordinator.Try("InnoVault.DisplayNames", () => ApplyVaultDisplayNames(created, order));
         count += ModPackFixesCoordinator.Try("InnoVault.InventoryDraw", () => ApplyVaultInventoryDraw(created, order));
         count += ModPackFixesCoordinator.Try("InnoVault.NameHooks", () => ApplyVaultNameHooks(created, order));
+        count += ModPackFixesCoordinator.Try("InnoVault.TileRebuildEmptyFlush", () => ApplyTileRebuildEmptyFlushSkip(created, order));
         return count;
     }
 
@@ -484,6 +493,12 @@ internal static class ModPackFixesInnoVault
         ItemBaseMethods.Clear();
         _tileOverrides = null;
         _scenarioKeys = new Dictionary<Type, string>();
+        _getTileRebuildPreDrawHooks = null;
+        _getTpPreDrawAllHooks = null;
+        _getTpInWorld = null;
+        _getTpActive = null;
+        _getTpPosInWorld = null;
+        _getTpDrawExtend = null;
         DisplayNameCache.Clear();
         foreach (Action cleanup in GenericWalkerCleanups)
         {
@@ -916,6 +931,137 @@ internal static class ModPackFixesInnoVault
         }
 
         return done > 0;
+    }
+
+    private static bool ApplyTileRebuildEmptyFlushSkip(List<IDisposable> created, DetourConfig order)
+    {
+        if (Main.dedServ || !ModLoader.TryGetMod("InnoVault", out Mod vault) || vault.Code is null) return false;
+        Assembly code = vault.Code;
+        Type? tileRebuild = code.GetType("InnoVault.GameSystem.TileRebuildLoader", false);
+        Type? tpLoader = code.GetType("InnoVault.TileProcessors.TileProcessorLoader", false);
+        Type? tpType = code.GetType("InnoVault.TileProcessors.TileProcessor", false);
+        MethodInfo? drawHook = tileRebuild?.GetMethod("On_TileDrawing_DrawHook", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        FieldInfo? hookPreTileDraw = tileRebuild?.GetField("HookPreTileDraw", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        FieldInfo? hookPreTileDrawAll = tpLoader?.GetField("HookPreTileDrawEverything", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        PropertyInfo? tpInWorldProp = tpLoader?.GetProperty("TP_InWorld", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        FieldInfo? tpActiveField = tpType?.GetField("Active", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        PropertyInfo? tpPosProp = tpType?.GetProperty("PosInWorld", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        FieldInfo? tpExtendField = tpType?.GetField("DrawExtendMode", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+        if (drawHook is null || hookPreTileDraw is null || hookPreTileDrawAll is null ||
+            tpInWorldProp?.GetMethod is null || !typeof(IList).IsAssignableFrom(tpInWorldProp.PropertyType) ||
+            tpActiveField?.FieldType != typeof(bool) || tpPosProp?.GetMethod is null || tpPosProp.PropertyType != typeof(Vector2) ||
+            tpExtendField?.FieldType != typeof(int))
+        {
+            return false;
+        }
+
+        FieldInfo? tileHookArr = hookPreTileDraw.FieldType.GetField("hookInstanceCache", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        FieldInfo? tpHookArr = hookPreTileDrawAll.FieldType.GetField("hookInstanceCache", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        if (tileHookArr is null || !typeof(Array).IsAssignableFrom(tileHookArr.FieldType) ||
+            tpHookArr is null || !typeof(Array).IsAssignableFrom(tpHookArr.FieldType))
+        {
+            return false;
+        }
+
+        static Func<Array?> CompileHookArrayGetter(FieldInfo cacheField, FieldInfo arrayField)
+        {
+            ParameterExpression v = Expression.Variable(cacheField.FieldType, "cache");
+            return Expression.Lambda<Func<Array?>>(
+                Expression.Block(
+                    new[] { v },
+                    Expression.Assign(v, Expression.Field(null, cacheField)),
+                    Expression.Condition(
+                        Expression.Equal(v, Expression.Constant(null, cacheField.FieldType)),
+                        Expression.Constant(null, typeof(Array)),
+                        Expression.Convert(Expression.Field(v, arrayField), typeof(Array))))).Compile();
+        }
+
+        _getTileRebuildPreDrawHooks = CompileHookArrayGetter(hookPreTileDraw, tileHookArr);
+        _getTpPreDrawAllHooks = CompileHookArrayGetter(hookPreTileDrawAll, tpHookArr);
+        _getTpInWorld = Expression.Lambda<Func<IList?>>(
+            Expression.Convert(Expression.Property(null, tpInWorldProp), typeof(IList))).Compile();
+
+        ParameterExpression tpParam = Expression.Parameter(typeof(object), "tp");
+        UnaryExpression typedTp = Expression.Convert(tpParam, tpType!);
+        _getTpActive = Expression.Lambda<Func<object, bool>>(Expression.Field(typedTp, tpActiveField), tpParam).Compile();
+        _getTpPosInWorld = Expression.Lambda<Func<object, Vector2>>(Expression.Property(typedTp, tpPosProp), tpParam).Compile();
+        _getTpDrawExtend = Expression.Lambda<Func<object, int>>(Expression.Field(typedTp, tpExtendField), tpParam).Compile();
+
+        MethodInfo shouldRun = typeof(ModPackFixesInnoVault).GetMethod(nameof(ShouldRunTileRebuildPreDraw), AnyFlags)!;
+        GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+            "PerfFixes.InnoVault.TileRebuildEmptyFlush",
+            drawHook,
+            il =>
+            {
+                var c = new ILCursor(il);
+                if (!c.TryGotoNext(MoveType.Before,
+                    i => i.MatchLdsfld<Main>(nameof(Main.spriteBatch)),
+                    i => i.MatchCallvirt<SpriteBatch>(nameof(SpriteBatch.End)) && ((MethodReference)i.Operand).Parameters.Count == 0))
+                {
+                    return false;
+                }
+
+                c.MoveAfterLabels();
+                ILLabel proceed = c.DefineLabel();
+                c.Emit(CecilOpCodes.Call, il.Import(shouldRun));
+                c.Emit(CecilOpCodes.Brtrue, proceed);
+                c.Emit(CecilOpCodes.Ret);
+                c.MarkLabel(proceed);
+                return true;
+            },
+            config: order);
+
+        if (res.Hook is null) return false;
+        created.Add(res.Hook);
+        return true;
+    }
+
+    private static bool ShouldRunTileRebuildPreDraw()
+    {
+        if (!Program.IsMainThread) return true;
+        Func<Array?>? getTileHooks = _getTileRebuildPreDrawHooks;
+        Func<Array?>? getTpAllHooks = _getTpPreDrawAllHooks;
+        Func<IList?>? getTpList = _getTpInWorld;
+        if (getTileHooks is null || getTpAllHooks is null || getTpList is null) return true;
+
+        try
+        {
+            Array? tileHooks = getTileHooks();
+            if (tileHooks is null || tileHooks.Length > 0) return true;
+
+            Array? tpAllHooks = getTpAllHooks();
+            if (tpAllHooks is null || tpAllHooks.Length > 0) return true;
+
+            IList? list = getTpList();
+            if (list is null) return true;
+            int count = list.Count;
+            if (count == 0) return false;
+
+            Func<object, bool> getActive = _getTpActive!;
+            Func<object, Vector2> getPos = _getTpPosInWorld!;
+            Func<object, int> getExtend = _getTpDrawExtend!;
+            Vector2 screenPos = Main.screenPosition;
+            float sw = Main.screenWidth;
+            float sh = Main.screenHeight;
+            for (int i = 0; i < count; i++)
+            {
+                object? tp = list[i];
+                if (tp is null || !getActive(tp)) continue;
+                Vector2 rel = getPos(tp) - screenPos;
+                float ext = getExtend(tp);
+                if (rel.X > -ext && rel.X < sw + ext && rel.Y > -ext && rel.Y < sh + ext)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
     }
 
     private static bool IsExpectedNameHook(ILContext il, string modify)

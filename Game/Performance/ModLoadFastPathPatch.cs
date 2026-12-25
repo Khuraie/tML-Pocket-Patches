@@ -13,6 +13,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
+using MobileLauncher.Patches.Rendering;
 using MonoMod.RuntimeDetour;
 using ReLogic.Content;
 using Terraria;
@@ -665,6 +666,19 @@ internal static class ModLoadFastPathPatch
         return methodIndex < combatCount ? DeferredJitPace.Throttle : DeferredJitPace.Pause;
     }
 
+    internal const double DeferredJitSettleSeconds = 5.0;
+    internal const double DeferredJitBusyFrameMs = 18.0;
+
+    internal static int ComputeThrottleSleepMs(int batchDone, double recentFrameMs, bool inWorldSettling)
+    {
+        if (inWorldSettling || recentFrameMs > DeferredJitBusyFrameMs)
+        {
+            return 50;
+        }
+
+        return (batchDone & 1) == 0 ? 16 : 0;
+    }
+
     private static void StartDeferredJitTrickle(MethodBase[] methods, int combatCount)
     {
         CancelAndDrainDeferredJit();
@@ -680,6 +694,8 @@ internal static class ModLoadFastPathPatch
             long startTs = Stopwatch.GetTimestamp();
             int done = 0;
             bool loggedCombatDone = clampedCombatCount == 0;
+            bool wasInMenu = Main.gameMenu;
+            long worldEntryTs = wasInMenu ? 0L : startTs;
             try
             {
                 for (int i = 0; i < methods.Length; i++)
@@ -689,10 +705,21 @@ internal static class ModLoadFastPathPatch
                         return;
                     }
 
+                    bool inMenu = Main.gameMenu;
+                    if (wasInMenu && !inMenu)
+                    {
+                        worldEntryTs = Stopwatch.GetTimestamp();
+                    }
+                    else if (inMenu)
+                    {
+                        worldEntryTs = 0L;
+                    }
+                    wasInMenu = inMenu;
+
                     DeferredJitPace pace = ComputeDeferredJitPace(
                         i,
                         clampedCombatCount,
-                        Main.gameMenu,
+                        inMenu,
                         IsModLoaderLoading(),
                         Main.gamePaused);
                     while (pace == DeferredJitPace.Pause)
@@ -714,10 +741,21 @@ internal static class ModLoadFastPathPatch
                             return;
                         }
 
+                        inMenu = Main.gameMenu;
+                        if (wasInMenu && !inMenu)
+                        {
+                            worldEntryTs = Stopwatch.GetTimestamp();
+                        }
+                        else if (inMenu)
+                        {
+                            worldEntryTs = 0L;
+                        }
+                        wasInMenu = inMenu;
+
                         pace = ComputeDeferredJitPace(
                             i,
                             clampedCombatCount,
-                            Main.gameMenu,
+                            inMenu,
                             IsModLoaderLoading(),
                             Main.gamePaused);
                     }
@@ -745,11 +783,24 @@ internal static class ModLoadFastPathPatch
 
                     if (pace == DeferredJitPace.Throttle)
                     {
-                        if ((done & 15) == 0)
+                        bool settling = worldEntryTs != 0L &&
+                            Stopwatch.GetElapsedTime(worldEntryTs).TotalSeconds < DeferredJitSettleSeconds;
+                        int sleepMs = ComputeThrottleSleepMs(done, FrameStatistics.LastFrameMs, settling);
+                        if (sleepMs > 0)
                         {
-                            Thread.Sleep(1);
+                            try
+                            {
+                                if (ct.WaitHandle.WaitOne(sleepMs))
+                                {
+                                    return;
+                                }
+                            }
+                            catch (ObjectDisposedException)
+                            {
+                                return;
+                            }
                         }
-                        else if ((done & 3) == 0)
+                        else
                         {
                             Thread.Yield();
                         }

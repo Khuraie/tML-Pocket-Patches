@@ -44,8 +44,22 @@ public static class RenderTargetCachePatch
     private delegate void InitTargets2Hook(InitTargets2Orig orig, Main main, int width, int height);
     private delegate void SquareFrameOrig(int i, int j, bool resetFrame);
     private delegate void SquareFrameHook(SquareFrameOrig orig, int i, int j, bool resetFrame);
+    private delegate void LightingPresentOrig(LightingEngine self);
+    private delegate void LightingPresentHook(LightingPresentOrig orig, LightingEngine self);
 
     private readonly record struct ViewportScan(bool HasTiles, bool HasWalls, bool HasLiquid, bool IsAboveSurface);
+
+    private struct StationaryTargetKey
+    {
+        public bool Valid;
+        public Vector2 ScreenPos;
+        public Vector2 Zoom;
+        public int OffScreenRange;
+        public LightMode LightMode;
+        public int TileEpoch;
+        public int LightEpoch;
+        public uint ExtraHash;
+    }
 
     private static int _cadence;
     private static bool _thermalCadenceStepDown;
@@ -54,6 +68,11 @@ public static class RenderTargetCachePatch
     private static bool _hasBuiltWorldTargets;
     private static int _dirtyPhaseMask;
     private static int _worldTileMutationEpoch;
+    private static int _lightPresentEpoch;
+    private static bool _hasLightingPresentHook;
+    private static StationaryTargetKey _wallStationaryKey;
+    private static StationaryTargetKey _bgStationaryKey;
+    private static StationaryTargetKey _blackStationaryKey;
     private static bool _waterCleanEmpty;
     private static bool _backWaterCleanEmpty;
     private static bool _bgCleanEmpty;
@@ -66,6 +85,10 @@ public static class RenderTargetCachePatch
     private static bool _allowRoundRobinParking = true;
     private static bool _bgNeedsNonSubworldGuard;
     private static bool _bgNeedsCalamityLayerGuard;
+    private static bool _bgNeedsInnoVaultScenarioGuard;
+    private static bool _blackNeedsInnoVaultScenarioGuard;
+    private static bool _blackNeedsNonSubworldGuard;
+    private static bool _hasSubworldLibraryMod;
     private static PropertyInfo? _subworldCurrentProp;
     private static FieldInfo? _calamityOnBeforeAllTilesField;
     private static FieldInfo? _calamityOnDrawLayerField;
@@ -111,6 +134,8 @@ public static class RenderTargetCachePatch
     internal static bool IsBlackCleanEmpty => _blackCleanEmpty;
     internal static bool AllowRoundRobinParking => _allowRoundRobinParking;
     internal static bool IsRoundRobinManaged => _cadence > 0;
+    internal static int WorldTileMutationEpoch => Volatile.Read(ref _worldTileMutationEpoch);
+    internal static int LightPresentEpoch => Volatile.Read(ref _lightPresentEpoch);
     internal static bool RebuildRequiredThisFrame { get; private set; }
     internal static int CurrentCleanEmptyMask =>
         (_wallCleanEmpty ? 1 : 0) |
@@ -201,6 +226,18 @@ public static class RenderTargetCachePatch
                 (SquareFrameHook)OnSquareFrame,
                 hookOrder));
 
+            MethodInfo? lightingPresent = typeof(LightingEngine).GetMethod(
+                "Present",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+                null,
+                Type.EmptyTypes,
+                null);
+            if (lightingPresent is not null)
+            {
+                created.Add(new Hook(lightingPresent, (LightingPresentHook)OnLightingPresent, hookOrder));
+                _hasLightingPresentHook = true;
+            }
+
             int compositeSkips = InstallEmptyCompositeSkips(created, hookOrder);
             int rtUnbindSkips = InstallRedundantUnbindSkips(created);
             created.Insert(0, new StateResetDisposable());
@@ -209,6 +246,7 @@ public static class RenderTargetCachePatch
                 $"[MobilePerfRenderTarget] Active: cadence={_cadence}, parking={(_allowRoundRobinParking ? "on" : "mod")}, " +
                 $"emptySkip=(water:{(_allowWaterEmptySkip ? "on" : "mod")},backWater:{(_allowWaterEmptySkip ? "on" : "mod")},bg:{(_allowBgEmptySkip ? "on" : "mod")}," +
                 $"wall:{(_allowWallEmptySkip ? "on" : "mod")},black:{(_allowBlackEmptySkip ? "on" : "mod")}), " +
+                $"stationaryCache={(_hasLightingPresentHook ? "on" : "off")}, " +
                 $"compositeSkip={compositeSkips}/2, unbindSkip={rtUnbindSkips}/2, backbufferRestore={BackBufferRestoreStatus}.");
             return created;
         }
@@ -994,15 +1032,108 @@ public static class RenderTargetCachePatch
         orig(main);
     }
 
+    internal static bool CanReuseStationaryTarget(
+        bool hasPresentHook,
+        bool usingNewLighting,
+        bool targetReady,
+        bool validSnapshot,
+        Vector2 lastPos,
+        Vector2 currentPos,
+        Vector2 lastZoom,
+        Vector2 currentZoom,
+        int lastOffScreenRange,
+        int currentOffScreenRange,
+        LightMode lastLightMode,
+        LightMode currentLightMode,
+        int lastTileEpoch,
+        int currentTileEpoch,
+        int lastLightEpoch,
+        int currentLightEpoch,
+        uint lastExtra,
+        uint currentExtra)
+    {
+        if (!hasPresentHook || !usingNewLighting || !targetReady || !validSnapshot)
+        {
+            return false;
+        }
+
+        // Exact integer + sub-pixel check against the target's last actually rendered screenPosition
+        // prevents slow camera creep drift when vanilla updates scene*Pos after Render*() returns.
+        if ((int)lastPos.X != (int)currentPos.X ||
+            (int)lastPos.Y != (int)currentPos.Y ||
+            Math.Abs(lastPos.X - currentPos.X) >= 0.01f ||
+            Math.Abs(lastPos.Y - currentPos.Y) >= 0.01f)
+        {
+            return false;
+        }
+
+        if (HasZoomOrRangeChanged(currentZoom, lastZoom, currentOffScreenRange, lastOffScreenRange))
+        {
+            return false;
+        }
+
+        return lastLightMode == currentLightMode &&
+            lastTileEpoch == currentTileEpoch &&
+            lastLightEpoch == currentLightEpoch &&
+            lastExtra == currentExtra;
+    }
+
+    private static bool IsTargetReady(RenderTarget2D? target) =>
+        target is not null && !target.IsDisposed && !target.IsContentLost;
+
+    private static bool TryReuseStationary(in StationaryTargetKey key, bool targetReady, uint extraHash)
+    {
+        Vector2 currentZoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
+        return CanReuseStationaryTarget(
+            _hasLightingPresentHook,
+            Lighting.UsingNewLighting,
+            targetReady,
+            key.Valid,
+            key.ScreenPos,
+            Main.screenPosition,
+            key.Zoom,
+            currentZoom,
+            key.OffScreenRange,
+            Main.offScreenRange,
+            key.LightMode,
+            Lighting.Mode,
+            key.TileEpoch,
+            Volatile.Read(ref _worldTileMutationEpoch),
+            key.LightEpoch,
+            Volatile.Read(ref _lightPresentEpoch),
+            key.ExtraHash,
+            extraHash);
+    }
+
+    private static void RecordStationary(ref StationaryTargetKey key, uint extraHash)
+    {
+        key.Valid = _hasLightingPresentHook && Lighting.UsingNewLighting;
+        key.ScreenPos = Main.screenPosition;
+        key.Zoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
+        key.OffScreenRange = Main.offScreenRange;
+        key.LightMode = Lighting.Mode;
+        key.TileEpoch = Volatile.Read(ref _worldTileMutationEpoch);
+        key.LightEpoch = Volatile.Read(ref _lightPresentEpoch);
+        key.ExtraHash = extraHash;
+    }
+
+    private static void OnLightingPresent(LightingPresentOrig orig, LightingEngine self)
+    {
+        orig(self);
+        Interlocked.Increment(ref _lightPresentEpoch);
+    }
+
     private static void OnRenderBackground(MainNoArgOrig orig, Main main)
     {
         if (!_allowBgEmptySkip ||
             IsForcedOrInactive() ||
             (_bgNeedsNonSubworldGuard && IsInsideSubworld()) ||
-            (_bgNeedsCalamityLayerGuard && HasCalamityBeforeAllTilesSubscribers()))
+            (_bgNeedsCalamityLayerGuard && HasCalamityBeforeAllTilesSubscribers()) ||
+            (_bgNeedsInnoVaultScenarioGuard && InnoVaultPerfInspector.IsScenarioEnvironmentActive()))
         {
             _bgCleanEmpty = false;
             _backWaterCleanEmpty = false;
+            _bgStationaryKey.Valid = false;
             orig(main);
             return;
         }
@@ -1010,6 +1141,7 @@ public static class RenderTargetCachePatch
         ViewportScan scan = GetCurrentViewportScan();
         if (scan.IsAboveSurface && !scan.HasLiquid)
         {
+            _bgStationaryKey.Valid = false;
             if (_bgCleanEmpty && (!_allowWaterEmptySkip || _backWaterCleanEmpty))
             {
                 return;
@@ -1024,13 +1156,37 @@ public static class RenderTargetCachePatch
         _bgCleanEmpty = false;
         if (!scan.HasLiquid && _allowWaterEmptySkip)
         {
+            bool canCacheStationary =
+                Main.ugBackTransition == 0f &&
+                Main.shimmerAlpha == 0f &&
+                (Main.screenPosition.Y + Main.screenHeight + Main.offScreenRange) < (Main.maxTilesY - 220) * 16f &&
+                IsTargetReady(main.backgroundTarget) &&
+                IsTargetReady(main.backWaterTarget);
+            uint bgHash = (Main.caveParallax != 0f ? 1u : 0u) |
+                (Main.ShouldShowInvisibleWalls() ? 2u : 0u) ^
+                (Main.tileColor.PackedValue * 2654435761u);
+
+            if (canCacheStationary && _backWaterCleanEmpty && TryReuseStationary(in _bgStationaryKey, targetReady: true, bgHash))
+            {
+                return;
+            }
+
             // Underground dry frame: RenderBackground still clears backWaterTarget and renders backgroundTarget.
             orig(main);
             _backWaterCleanEmpty = true;
+            if (canCacheStationary && IsTargetReady(main.backgroundTarget) && IsTargetReady(main.backWaterTarget))
+            {
+                RecordStationary(ref _bgStationaryKey, bgHash);
+            }
+            else
+            {
+                _bgStationaryKey.Valid = false;
+            }
             return;
         }
 
         _backWaterCleanEmpty = false;
+        _bgStationaryKey.Valid = false;
         orig(main);
     }
 
@@ -1039,6 +1195,7 @@ public static class RenderTargetCachePatch
         if (!_allowWallEmptySkip || IsForcedOrInactive())
         {
             _wallCleanEmpty = false;
+            _wallStationaryKey.Valid = false;
             orig(main);
             return;
         }
@@ -1046,6 +1203,7 @@ public static class RenderTargetCachePatch
         ViewportScan scan = GetCurrentViewportScan();
         if (!scan.HasWalls)
         {
+            _wallStationaryKey.Valid = false;
             if (_wallCleanEmpty)
             {
                 return;
@@ -1057,14 +1215,41 @@ public static class RenderTargetCachePatch
         }
 
         _wallCleanEmpty = false;
+        Player? localPlayer = Main.LocalPlayer;
+        bool noMiningCracksAnim = localPlayer is not null && localPlayer.itemAnimation == 0;
+        bool wallTargetReady = IsTargetReady(main.wallTarget);
+        uint wallHash = Main.ShouldShowInvisibleWalls() ? 1u : 0u;
+        if (WorldRenderFastPathPatch.CanTrustAnimatedWallTracking &&
+            !WorldRenderFastPathPatch.LastWallsHadAnimated &&
+            noMiningCracksAnim &&
+            TryReuseStationary(in _wallStationaryKey, wallTargetReady, wallHash))
+        {
+            return;
+        }
+
         orig(main);
+        if (WorldRenderFastPathPatch.CanTrustAnimatedWallTracking &&
+            !WorldRenderFastPathPatch.LastWallsHadAnimated &&
+            noMiningCracksAnim &&
+            IsTargetReady(main.wallTarget))
+        {
+            RecordStationary(ref _wallStationaryKey, wallHash);
+        }
+        else
+        {
+            _wallStationaryKey.Valid = false;
+        }
     }
 
     private static void OnRenderBlack(MainNoArgOrig orig, Main main)
     {
-        if (!_allowBlackEmptySkip || IsForcedOrInactive())
+        if (!_allowBlackEmptySkip ||
+            IsForcedOrInactive() ||
+            (_blackNeedsInnoVaultScenarioGuard && InnoVaultPerfInspector.IsScenarioEnvironmentActive()) ||
+            (_blackNeedsNonSubworldGuard && IsInsideSubworld()))
         {
             _blackCleanEmpty = false;
+            _blackStationaryKey.Valid = false;
             orig(main);
             return;
         }
@@ -1072,6 +1257,7 @@ public static class RenderTargetCachePatch
         ViewportScan scan = GetCurrentViewportScan();
         if (scan.IsAboveSurface && !scan.HasTiles && !scan.HasWalls)
         {
+            _blackStationaryKey.Valid = false;
             if (_blackCleanEmpty)
             {
                 return;
@@ -1083,7 +1269,22 @@ public static class RenderTargetCachePatch
         }
 
         _blackCleanEmpty = false;
+        bool canCacheBlack = Liquid.numLiquid == 0 && Main.shimmerAlpha == 0f && IsTargetReady(main.blackTarget);
+        uint blackHash = Main.tileColor.PackedValue ^ (Main.ShouldShowInvisibleWalls() ? 0x80000000u : 0u);
+        if (canCacheBlack && TryReuseStationary(in _blackStationaryKey, targetReady: true, blackHash))
+        {
+            return;
+        }
+
         orig(main);
+        if (canCacheBlack && IsTargetReady(main.blackTarget))
+        {
+            RecordStationary(ref _blackStationaryKey, blackHash);
+        }
+        else
+        {
+            _blackStationaryKey.Valid = false;
+        }
     }
 
     private static void OnTargetsReset(MainNoArgOrig orig, Main main)
@@ -1102,12 +1303,10 @@ public static class RenderTargetCachePatch
     {
         if (!SuppressOffscreenFrameDirty)
         {
-            unchecked
-            {
-                _worldTileMutationEpoch++;
-            }
+            Interlocked.Increment(ref _worldTileMutationEpoch);
             _dirtyPhaseMask |= AllPhasesMask;
             _hasTileRectCache = false;
+            InvalidateStationaryKeys();
         }
         orig(i, j, resetFrame);
     }
@@ -1300,6 +1499,13 @@ public static class RenderTargetCachePatch
         return false;
     }
 
+    private static void InvalidateStationaryKeys()
+    {
+        _wallStationaryKey.Valid = false;
+        _bgStationaryKey.Valid = false;
+        _blackStationaryKey.Valid = false;
+    }
+
     private static void ClearEmptyFlags()
     {
         _waterCleanEmpty = false;
@@ -1307,6 +1513,7 @@ public static class RenderTargetCachePatch
         _bgCleanEmpty = false;
         _wallCleanEmpty = false;
         _blackCleanEmpty = false;
+        InvalidateStationaryKeys();
     }
 
     private static void ResetTransientState()
@@ -1336,10 +1543,21 @@ public static class RenderTargetCachePatch
 
         _bgNeedsNonSubworldGuard = false;
         _bgNeedsCalamityLayerGuard = false;
+        _bgNeedsInnoVaultScenarioGuard = false;
+        _blackNeedsInnoVaultScenarioGuard = false;
+        _blackNeedsNonSubworldGuard = false;
+        _hasSubworldLibraryMod = false;
         _subworldCurrentProp = null;
         _calamityOnBeforeAllTilesField = null;
         _calamityOnDrawLayerField = null;
         _calamityOnDrawLayerLateField = null;
+
+        if (Terraria.ModLoader.ModLoader.TryGetMod("SubworldLibrary", out Terraria.ModLoader.Mod? subworldMod))
+        {
+            _hasSubworldLibraryMod = true;
+            _subworldCurrentProp = subworldMod.Code.GetType("SubworldLibrary.SubworldSystem", false)
+                ?.GetProperty("Current", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+        }
 
         static bool HasUnhandledHooks(Type type, string name, Func<string, bool>? allowSource, params Type[] paramTypes)
         {
@@ -1386,28 +1604,43 @@ public static class RenderTargetCachePatch
                 return true;
             }
 
+            if (src.StartsWith(InnoVaultPerfInspector.ScenariosPrefix, StringComparison.Ordinal) &&
+                InnoVaultPerfInspector.CanInspectScenarios)
+            {
+                _bgNeedsInnoVaultScenarioGuard = true;
+                return true;
+            }
+
+            return false;
+        }
+
+        bool AllowUnderworldBgSource(string src)
+        {
+            if (src.StartsWith("NoxusBoss:NoxusBoss.Core.World.TileDisabling.TileDisablingSystem.", StringComparison.Ordinal) ||
+                src == InnoVaultPerfInspector.UnderworldBackgroundHookSource)
+            {
+                return true;
+            }
+
+            if (src.StartsWith(InnoVaultPerfInspector.ScenariosPrefix, StringComparison.Ordinal) &&
+                InnoVaultPerfInspector.CanInspectScenarios)
+            {
+                _bgNeedsInnoVaultScenarioGuard = true;
+                return true;
+            }
+
             return false;
         }
 
         _allowBgEmptySkip =
             !HasUnhandledHooks(typeof(Main), "RenderBackground", null) &&
             !HasUnhandledHooks(typeof(Main), "DrawBackground", AllowBgSource) &&
-            !HasUnhandledHooks(typeof(Main), "DrawUnderworldBackground",
-                static src => src.StartsWith("NoxusBoss:NoxusBoss.Core.World.TileDisabling.TileDisablingSystem.", StringComparison.Ordinal),
-                typeof(bool)) &&
+            !HasUnhandledHooks(typeof(Main), "DrawUnderworldBackground", AllowUnderworldBgSource, typeof(bool)) &&
             !HasUnhandledHooks(typeof(Main), "DrawBackgroundBlackFill", AllowBgSource);
 
-        if (_allowBgEmptySkip && _bgNeedsNonSubworldGuard)
+        if (_allowBgEmptySkip && _bgNeedsNonSubworldGuard && _hasSubworldLibraryMod && _subworldCurrentProp is null)
         {
-            if (Terraria.ModLoader.ModLoader.TryGetMod("SubworldLibrary", out Terraria.ModLoader.Mod? subworldMod))
-            {
-                _subworldCurrentProp = subworldMod.Code.GetType("SubworldLibrary.SubworldSystem", false)
-                    ?.GetProperty("Current", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-            }
-            if (_subworldCurrentProp is null)
-            {
-                _allowBgEmptySkip = false;
-            }
+            _allowBgEmptySkip = false;
         }
 
         if (_allowBgEmptySkip && _bgNeedsCalamityLayerGuard)
@@ -1431,11 +1664,37 @@ public static class RenderTargetCachePatch
             !HasUnhandledHooks(typeof(Terraria.GameContent.Drawing.WallDrawing), "DrawWalls",
                 static src => src.StartsWith("CalamityMod:CalamityMod.Systems.MultiVariantWallDrawingSystem.", StringComparison.Ordinal));
 
+        bool AllowBlackSource(string src)
+        {
+            if (src.StartsWith("CalamityMod:CalamityMod.BiomeManagers.SunkenSeaBiome.", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (src.StartsWith(InnoVaultPerfInspector.ScenariosPrefix, StringComparison.Ordinal) &&
+                InnoVaultPerfInspector.CanInspectScenarios)
+            {
+                _blackNeedsInnoVaultScenarioGuard = true;
+                return true;
+            }
+
+            if (src.StartsWith("CalamityOverhaul:CalamityOverhaul.Content.Scenarios.SubworldDrawBlackFix.", StringComparison.Ordinal))
+            {
+                _blackNeedsNonSubworldGuard = true;
+                return true;
+            }
+
+            return false;
+        }
+
         _allowBlackEmptySkip =
             !HasUnhandledHooks(typeof(Main), "RenderBlack", null) &&
-            !HasUnhandledHooks(typeof(Main), "DrawBlack",
-                static src => src.StartsWith("CalamityMod:CalamityMod.BiomeManagers.SunkenSeaBiome.", StringComparison.Ordinal),
-                typeof(bool));
+            !HasUnhandledHooks(typeof(Main), "DrawBlack", AllowBlackSource, typeof(bool));
+
+        if (_allowBlackEmptySkip && _blackNeedsNonSubworldGuard && _hasSubworldLibraryMod && _subworldCurrentProp is null)
+        {
+            _allowBlackEmptySkip = false;
+        }
 
         // Only disable round-robin renderCount parking when a mod hooks RenderTiles/RenderTiles2
         // (e.g. FancyLighting); wall-only hooks like SpiritReforged remain safe with rtCadence.
@@ -1444,13 +1703,20 @@ public static class RenderTargetCachePatch
             !HasUnhandledHooks(typeof(Main), "RenderTiles2", null);
     }
 
-    private static bool IsInsideSubworld()
+    internal static bool IsInsideSubworldOrUnknown()
     {
+        if (!_hasSubworldLibraryMod)
+        {
+            return false;
+        }
+
         PropertyInfo? prop = _subworldCurrentProp;
         if (prop is null) return true;
         try { return prop.GetValue(null) is not null; }
         catch { return true; }
     }
+
+    private static bool IsInsideSubworld() => IsInsideSubworldOrUnknown();
 
     private static bool HasCalamityBeforeAllTilesSubscribers()
     {
@@ -1469,6 +1735,8 @@ public static class RenderTargetCachePatch
     private static void ResetState()
     {
         _cadence = 0;
+        _hasLightingPresentHook = false;
+        _lightPresentEpoch = 0;
         _allowWaterEmptySkip = true;
         _allowBgEmptySkip = true;
         _allowWallEmptySkip = true;
@@ -1476,6 +1744,10 @@ public static class RenderTargetCachePatch
         _allowRoundRobinParking = true;
         _bgNeedsNonSubworldGuard = false;
         _bgNeedsCalamityLayerGuard = false;
+        _bgNeedsInnoVaultScenarioGuard = false;
+        _blackNeedsInnoVaultScenarioGuard = false;
+        _blackNeedsNonSubworldGuard = false;
+        _hasSubworldLibraryMod = false;
         _subworldCurrentProp = null;
         _calamityOnBeforeAllTilesField = null;
         _calamityOnDrawLayerField = null;

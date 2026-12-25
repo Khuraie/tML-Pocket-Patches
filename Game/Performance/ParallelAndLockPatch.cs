@@ -123,6 +123,7 @@ public static class ParallelAndLockPatch
         public float ShimmerB;
         public bool UseDelegateAllTiles;
         public bool UseDelegateLiquidTiles;
+        public bool HideUnderworldLight;
     }
 
     private static readonly object RepoRegistryLock = new();
@@ -160,6 +161,7 @@ public static class ParallelAndLockPatch
     private static bool _canInlineGetTileMask;
     private static bool _canFastSkipSurfaceLight;
     private static bool _canFastSkipHellLight;
+    private static bool _hellLightNeedsInnoVaultGuard;
     private static bool _canFastSkipWallLight;
     private static bool _canFastSkipTileLight;
     private static bool _canFastSkipLiquidLight;
@@ -1348,6 +1350,7 @@ public static class ParallelAndLockPatch
         _canInlineGetTileMask = false;
         _canFastSkipSurfaceLight = false;
         _canFastSkipHellLight = false;
+        _hellLightNeedsInnoVaultGuard = false;
         _canFastSkipWallLight = false;
         _canFastSkipTileLight = false;
         _canFastSkipLiquidLight = false;
@@ -1726,7 +1729,37 @@ public static class ParallelAndLockPatch
 
             _canInlineGetTileMask = IsMethodUnhooked(getTileMask) && (lightIsBlocked is null || IsMethodUnhooked(lightIsBlocked));
             _canFastSkipSurfaceLight = !externalGetTileLightHook && IsMethodUnhooked(applySurface);
-            _canFastSkipHellLight = !externalGetTileLightHook && IsMethodUnhooked(applyHell);
+            _canFastSkipHellLight = false;
+            _hellLightNeedsInnoVaultGuard = false;
+            if (!externalGetTileLightHook)
+            {
+                IlInspectionResult hellInfo = IlConflictGuard.Inspect(applyHell);
+                if (!hellInfo.HasExternalILHooks)
+                {
+                    if (!hellInfo.HasExternalDetours)
+                    {
+                        _canFastSkipHellLight = true;
+                    }
+                    else if (InnoVaultPerfInspector.CanInspectScenarios)
+                    {
+                        bool allInnoVault = true;
+                        foreach (string src in hellInfo.ExternalDetourSources)
+                        {
+                            if (!src.StartsWith(InnoVaultPerfInspector.UnderworldLightTakeoverPrefix, StringComparison.Ordinal))
+                            {
+                                allInnoVault = false;
+                                break;
+                            }
+                        }
+
+                        if (allInnoVault)
+                        {
+                            _canFastSkipHellLight = true;
+                            _hellLightNeedsInnoVaultGuard = true;
+                        }
+                    }
+                }
+            }
             _canFastSkipWallLight = !externalGetTileLightHook && IsMethodUnhooked(applyWall) && TryBuildWallEmitsLightMask(out _wallEmitsLightMask);
             _canFastSkipTileLight = !externalGetTileLightHook && IsMethodUnhooked(applyTile);
             _canFastSkipLiquidLight = !externalGetTileLightHook && IsMethodUnhooked(applyLiquid);
@@ -1878,6 +1911,7 @@ public static class ParallelAndLockPatch
         }
         ctx.UseDelegateAllTiles = _useGetTileLightDelegate || inSubworld;
         ctx.UseDelegateLiquidTiles = !ctx.UseDelegateAllTiles && _getTileLightOnlyOnLiquids;
+        ctx.HideUnderworldLight = _hellLightNeedsInnoVaultGuard && InnoVaultPerfInspector.HideUnderworldLight();
 
         try
         {
@@ -1916,6 +1950,7 @@ public static class ParallelAndLockPatch
         bool inlineMask = _canInlineGetTileMask;
         bool skipSurface = _canFastSkipSurfaceLight;
         bool skipHell = _canFastSkipHellLight;
+        bool hideHellLight = ctx.HideUnderworldLight;
         bool skipWall = _canFastSkipWallLight;
         bool skipTile = _canFastSkipTileLight;
         bool skipLiquid = _canFastSkipLiquidLight;
@@ -2130,7 +2165,11 @@ public static class ParallelAndLockPatch
                 }
                 else if (j > underworldLayer)
                 {
-                    if (!skipHell)
+                    if (hideHellLight)
+                    {
+                        // InnoVault ScenarioDrawRules.HideUnderworldLight suppresses ApplyHellLight.
+                    }
+                    else if (!skipHell)
                     {
                         applyHell(scanner, tile, i, j, ref outputColor);
                     }

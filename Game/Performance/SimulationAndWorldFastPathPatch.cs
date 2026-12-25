@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
+using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using ReLogic.Content;
 using Terraria;
@@ -13,8 +14,10 @@ using Terraria.Audio;
 using Terraria.DataStructures;
 using Terraria.GameContent;
 using Terraria.Graphics.Shaders;
+using Terraria.GameContent.Drawing;
 using Terraria.Graphics.Effects;
 using Terraria.ID;
+using CecilOpCodes = Mono.Cecil.Cil.OpCodes;
 
 namespace MobileLauncher.Patches.Performance;
 
@@ -51,6 +54,16 @@ internal static class SimulationAndWorldFastPathPatch
 
     private delegate void PressurePlateOrig(Player player);
     private delegate void PressurePlateHook(PressurePlateOrig orig, Player player);
+
+    private delegate void FindWaterfallsOrig(WaterfallManager self, bool forced);
+    private delegate void FindWaterfallsHook(FindWaterfallsOrig orig, WaterfallManager self, bool forced);
+
+    private delegate void PreparePaintOrig(TileDrawing self);
+    private delegate void PreparePaintHook(PreparePaintOrig orig, TileDrawing self);
+
+    private delegate void GetScreenDrawAreaDelegate(
+        TileDrawing self, Vector2 screenPosition, Vector2 offSet,
+        out int firstTileX, out int lastTileX, out int firstTileY, out int lastTileY);
 
     // ---- #43 ArmorShaderData & ScreenShaderData parameter caches ----
     private sealed class ArmorParamCache
@@ -177,6 +190,32 @@ internal static class SimulationAndWorldFastPathPatch
     // ---- #55 PressurePlateHelper accessor ----
     private static Vector2[]? _platePlayerLastPos;
 
+    // ---- B1: FindWaterfalls & PreparePaintForTilesOnScreen epoch caches ----
+    private const int WaterfallCacheMaxHits = 10;
+    private const int PaintCacheMaxHits = 20;
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "findWaterfallCount")]
+    private static extern ref int WaterfallFindCountRef(WaterfallManager self);
+
+    private static bool _wfCacheValid;
+    private static int _wfMinX;
+    private static int _wfMaxX;
+    private static int _wfMinY;
+    private static int _wfMaxY;
+    private static int _wfQualityMax;
+    private static int _wfTileEpoch;
+    private static int _wfCacheHits;
+
+    private static GetScreenDrawAreaDelegate? _paintGetScreenDrawArea;
+    private static bool _paintCacheValid;
+    private static int _paintFirstX;
+    private static int _paintLastX;
+    private static int _paintFirstY;
+    private static int _paintLastY;
+    private static int _paintTileEpoch;
+    private static bool _paintDrawToScreen;
+    private static int _paintCacheHits;
+
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
@@ -192,6 +231,9 @@ internal static class SimulationAndWorldFastPathPatch
         bool netCompressOk = TryInstallFastTileCompress(created, order);
         bool plateOk = TryInstallPressurePlateFast(created, order);
         bool surfBgOk = TryInstallUndergroundSurfaceBgSkip(created, order);
+        bool waterfallCacheOk = TryInstallFindWaterfallsCache(created, order);
+        bool paintCacheOk = TryInstallPreparePaintCache(created, order);
+        bool checkRoomFastOk = TryInstallCheckRoomVisitedFast(created);
 
         if (created.Count > 0)
         {
@@ -202,7 +244,10 @@ internal static class SimulationAndWorldFastPathPatch
                 $"chestActive={(chestOk ? "on" : "off")}, " +
                 $"fastTileCompress={(netCompressOk ? "on" : "off")}, " +
                 $"pressurePlateFast={(plateOk ? "on" : "off")}, " +
-                $"surfaceBgUgSkip={(surfBgOk ? "on" : "off")}.");
+                $"surfaceBgUgSkip={(surfBgOk ? "on" : "off")}, " +
+                $"waterfallCache={(waterfallCacheOk ? "on" : "off")}, " +
+                $"paintCache={(paintCacheOk ? "on" : "off")}, " +
+                $"checkRoomO1={(checkRoomFastOk ? "on" : "off")}.");
         }
 
         return created;
@@ -703,6 +748,28 @@ internal static class SimulationAndWorldFastPathPatch
     internal static bool CanSkipSurfaceSky(float topY, double worldSurface, int activeSkies) =>
         activeSkies == 0 && topY > worldSurface * 16.0 + 400.0;
 
+    internal static bool CanSkipSurfaceSky(
+        float topY,
+        float bottomY,
+        double worldSurface,
+        int maxTilesY,
+        float zoomY,
+        int activeSkies)
+    {
+        if (activeSkies != 0 || worldSurface <= 0.0)
+        {
+            return false;
+        }
+
+        // Shallow underground cutoff when not zoomed out and safely above the underworld backdrop band.
+        if (zoomY >= 1f && (maxTilesY <= 0 || bottomY < (maxTilesY - 190) * 16.0))
+        {
+            return topY > (worldSurface + 2.0) * 16.0 + 32.0;
+        }
+
+        return topY > worldSurface * 16.0 + 400.0;
+    }
+
     private static bool TrySkipDrawSurfaceBG(Main self)
     {
         if (Main.gameMenu ||
@@ -716,13 +783,421 @@ internal static class SimulationAndWorldFastPathPatch
         }
 
         float topY = Main.screenPosition.Y;
-        if (Main.Camera is not null && Main.Camera.ScaledSize.Y > 0f && Main.Camera.ScaledPosition.Y < topY)
+        float viewH = Main.screenHeight;
+        if (Main.Camera is not null && Main.Camera.ScaledSize.Y > 0f)
         {
-            topY = Main.Camera.ScaledPosition.Y;
+            if (Main.Camera.ScaledPosition.Y < topY)
+            {
+                topY = Main.Camera.ScaledPosition.Y;
+            }
+            if (Main.Camera.ScaledSize.Y > viewH)
+            {
+                viewH = Main.Camera.ScaledSize.Y;
+            }
         }
 
-        return CanSkipSurfaceSky(topY, Main.worldSurface,
-            SkyManager.Instance is { } manager ? ActiveSkies(manager).Count : 0);
+        float zoomY = Main.GameViewMatrix?.Zoom.Y ?? 1f;
+        int activeSkies = SkyManager.Instance is { } manager ? ActiveSkies(manager).Count : 0;
+        return CanSkipSurfaceSky(topY, topY + viewH, Main.worldSurface, Main.maxTilesY, zoomY, activeSkies);
+    }
+
+    // =========================================================================
+    // B1: WaterfallManager.FindWaterfalls & TileDrawing.PreparePaintForTilesOnScreen caches
+    // =========================================================================
+
+    private static bool TryInstallFindWaterfallsCache(List<IDisposable> created, DetourConfig order)
+    {
+        try
+        {
+            Type wf = typeof(WaterfallManager);
+            MethodInfo? find = wf.GetMethod(nameof(WaterfallManager.FindWaterfalls), AnyFlags, null, new[] { typeof(bool) }, null);
+            if (find is null ||
+                wf.GetField("findWaterfallCount", AnyFlags)?.FieldType != typeof(int) ||
+                HasExternalHooks(find))
+            {
+                return false;
+            }
+
+            created.Add(new Hook(find, (FindWaterfallsHook)OnFindWaterfalls, order));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfSimWorld] waterfallCache skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void OnFindWaterfalls(FindWaterfallsOrig orig, WaterfallManager self, bool forced)
+    {
+        if (forced || Main.gameMenu || Main.dedServ)
+        {
+            _wfCacheValid = false;
+            orig(self, forced);
+            return;
+        }
+
+        ref int count = ref WaterfallFindCountRef(self);
+        if (count < 29)
+        {
+            orig(self, false);
+            return;
+        }
+
+        if (Liquid.numLiquid != 0)
+        {
+            _wfCacheValid = false;
+            orig(self, false);
+            return;
+        }
+
+        int dist = (int)(75f * Main.gfxQuality) + 25;
+        int qualityMax = (int)((float)self.maxWaterfallCount * Main.gfxQuality);
+        int minX = Math.Max(0, (int)(Main.screenPosition.X / 16f - 1f) - dist);
+        int maxX = Math.Min(Main.maxTilesX, (int)((Main.screenPosition.X + Main.screenWidth) / 16f) + 2 + dist);
+        int minY = Math.Max(0, (int)(Main.screenPosition.Y / 16f - 1f) - dist);
+        int maxY = Math.Min(Main.maxTilesY, (int)((Main.screenPosition.Y + Main.screenHeight) / 16f) + 2 + 20);
+        int epoch = RenderTargetCachePatch.WorldTileMutationEpoch;
+
+        if (_wfCacheValid &&
+            _wfCacheHits < WaterfallCacheMaxHits &&
+            _wfMinX == minX && _wfMaxX == maxX &&
+            _wfMinY == minY && _wfMaxY == maxY &&
+            _wfQualityMax == qualityMax &&
+            _wfTileEpoch == epoch)
+        {
+            count = 0;
+            _wfCacheHits++;
+            return;
+        }
+
+        orig(self, false);
+        _wfMinX = minX;
+        _wfMaxX = maxX;
+        _wfMinY = minY;
+        _wfMaxY = maxY;
+        _wfQualityMax = qualityMax;
+        _wfTileEpoch = epoch;
+        _wfCacheHits = 0;
+        _wfCacheValid = true;
+    }
+
+    private static bool TryInstallPreparePaintCache(List<IDisposable> created, DetourConfig order)
+    {
+        try
+        {
+            Type td = typeof(TileDrawing);
+            MethodInfo? prepare = td.GetMethod(nameof(TileDrawing.PreparePaintForTilesOnScreen), AnyFlags, null, Type.EmptyTypes, null);
+            MethodInfo? getArea = td.GetMethod(
+                "GetScreenDrawArea",
+                AnyFlags,
+                null,
+                new[]
+                {
+                    typeof(Vector2), typeof(Vector2),
+                    typeof(int).MakeByRefType(), typeof(int).MakeByRefType(),
+                    typeof(int).MakeByRefType(), typeof(int).MakeByRefType()
+                },
+                null);
+            if (prepare is null || getArea is null || HasExternalHooks(prepare))
+            {
+                return false;
+            }
+
+            _paintGetScreenDrawArea = (GetScreenDrawAreaDelegate)Delegate.CreateDelegate(
+                typeof(GetScreenDrawAreaDelegate), getArea);
+            created.Add(new Hook(prepare, (PreparePaintHook)OnPreparePaintForTilesOnScreen, order));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _paintGetScreenDrawArea = null;
+            Console.WriteLine($"[MobilePerfSimWorld] paintCache skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void OnPreparePaintForTilesOnScreen(PreparePaintOrig orig, TileDrawing self)
+    {
+        if (Main.GameUpdateCount % 6u != 0u)
+        {
+            return;
+        }
+
+        if (Main.gameMenu || Main.dedServ || Main.Camera is null ||
+            Main.LocalPlayer is null || Main.LocalPlayer.itemAnimation != 0 ||
+            _paintGetScreenDrawArea is null)
+        {
+            _paintCacheValid = false;
+            orig(self);
+            return;
+        }
+
+        Vector2 unscaledPos = Main.Camera.UnscaledPosition;
+        Vector2 offSet = (Main.drawToScreen ? Vector2.Zero : new Vector2(Main.offScreenRange, Main.offScreenRange)) +
+            (unscaledPos - Main.Camera.ScaledPosition);
+        _paintGetScreenDrawArea(self, unscaledPos, offSet, out int firstX, out int lastX, out int firstY, out int lastY);
+        int epoch = RenderTargetCachePatch.WorldTileMutationEpoch;
+        bool drawToScreen = Main.drawToScreen;
+
+        if (_paintCacheValid &&
+            _paintCacheHits < PaintCacheMaxHits &&
+            _paintFirstX == firstX && _paintLastX == lastX &&
+            _paintFirstY == firstY && _paintLastY == lastY &&
+            _paintTileEpoch == epoch &&
+            _paintDrawToScreen == drawToScreen)
+        {
+            _paintCacheHits++;
+            return;
+        }
+
+        orig(self);
+        _paintFirstX = firstX;
+        _paintLastX = lastX;
+        _paintFirstY = firstY;
+        _paintLastY = lastY;
+        _paintTileEpoch = epoch;
+        _paintDrawToScreen = drawToScreen;
+        _paintCacheHits = 0;
+        _paintCacheValid = true;
+    }
+
+    // =========================================================================
+    // B4: WorldGen.CheckRoom O(N^2) -> O(1) generation-stamped visited lookup
+    // =========================================================================
+
+    private sealed class RoomVisitedTable
+    {
+        public long[] Keys = Array.Empty<long>();
+        public uint[] Stamps = Array.Empty<uint>();
+        public uint Generation;
+        public int TrackedRoomTiles = -1;
+
+        public void Reset()
+        {
+            TrackedRoomTiles = -1;
+            Generation = 0;
+            if (Stamps.Length > 0)
+            {
+                Array.Clear(Stamps);
+            }
+        }
+
+        private void AdvanceGeneration()
+        {
+            Generation++;
+            if (Generation == 0u)
+            {
+                Array.Clear(Stamps);
+                Generation = 1u;
+            }
+        }
+
+        private void EnsureCapacity(int requiredEntries)
+        {
+            int target = 2048;
+            long minCap = Math.Max(2048L, (long)requiredEntries * 2L);
+            while (target < minCap && target < (1 << 26))
+            {
+                target <<= 1;
+            }
+
+            if (Keys.Length < target)
+            {
+                Keys = new long[target];
+                Stamps = new uint[target];
+                Generation = 1u;
+                TrackedRoomTiles = -1;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static long PackKey(int x, int y) => ((long)x << 32) | (uint)y;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static int HashSlot(long key, int mask)
+        {
+            ulong h = (ulong)key;
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdUL;
+            h ^= h >> 33;
+            return (int)h & mask;
+        }
+
+        private void InsertUnique(long key)
+        {
+            int mask = Keys.Length - 1;
+            int slot = HashSlot(key, mask);
+            uint gen = Generation;
+            while (Stamps[slot] == gen)
+            {
+                if (Keys[slot] == key)
+                {
+                    return;
+                }
+                slot = (slot + 1) & mask;
+            }
+            Stamps[slot] = gen;
+            Keys[slot] = key;
+        }
+
+        public bool TryMarkVisited(int x, int y, int numRoomTiles, int maxRoomTiles, int[] roomX, int[] roomY)
+        {
+            int required = Math.Max(maxRoomTiles, numRoomTiles + 1);
+            EnsureCapacity(required);
+
+            if (numRoomTiles <= 0)
+            {
+                AdvanceGeneration();
+                long k = PackKey(x, y);
+                InsertUnique(k);
+                TrackedRoomTiles = 1;
+                return false;
+            }
+
+            if (TrackedRoomTiles != numRoomTiles)
+            {
+                AdvanceGeneration();
+                int count = Math.Min(numRoomTiles, Math.Min(roomX.Length, roomY.Length));
+                for (int i = 0; i < count; i++)
+                {
+                    InsertUnique(PackKey(roomX[i], roomY[i]));
+                }
+                TrackedRoomTiles = numRoomTiles;
+            }
+
+            long key = PackKey(x, y);
+            int mask = Keys.Length - 1;
+            int slot = HashSlot(key, mask);
+            uint gen = Generation;
+            while (Stamps[slot] == gen)
+            {
+                if (Keys[slot] == key)
+                {
+                    return true;
+                }
+                slot = (slot + 1) & mask;
+            }
+
+            Stamps[slot] = gen;
+            Keys[slot] = key;
+            TrackedRoomTiles = numRoomTiles + 1;
+            return false;
+        }
+    }
+
+    [ThreadStatic]
+    private static RoomVisitedTable? _roomVisitedTable;
+
+    internal static bool TryMarkRoomTileVisited(int x, int y, int numRoomTiles, int maxRoomTiles, int[] roomX, int[] roomY)
+    {
+        RoomVisitedTable table = _roomVisitedTable ??= new RoomVisitedTable();
+        return table.TryMarkVisited(x, y, numRoomTiles, maxRoomTiles, roomX, roomY);
+    }
+
+    internal static void ResetRoomVisitedTableForTest() => _roomVisitedTable?.Reset();
+
+    private static bool TryMarkWorldGenRoomTileVisited(int x, int y)
+    {
+        int[]? rx = WorldGen.roomX;
+        int[]? ry = WorldGen.roomY;
+        if (rx is null || ry is null)
+        {
+            return false;
+        }
+
+        return TryMarkRoomTileVisited(x, y, WorldGen.numRoomTiles, WorldGen.maxRoomTiles, rx, ry);
+    }
+
+    private static bool TryInstallCheckRoomVisitedFast(List<IDisposable> created)
+    {
+        try
+        {
+            MethodInfo? checkRoom = typeof(WorldGen).GetMethod(
+                nameof(WorldGen.CheckRoom),
+                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
+                null,
+                new[] { typeof(int), typeof(int) },
+                null);
+            if (checkRoom is null)
+            {
+                return false;
+            }
+
+            var endOrder = new DetourConfig("app.com.tmlpocket.perf.simworld.checkroom.end", priority: null);
+            GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+                "WorldGen.CheckRoomVisitedO1",
+                checkRoom,
+                TryPatchCheckRoomVisitedLookup,
+                config: endOrder);
+            if (res.Hook is not null)
+            {
+                created.Add(res.Hook);
+                return true;
+            }
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfSimWorld] checkRoomO1 skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    internal static bool TryPatchCheckRoomVisitedLookup(ILContext il)
+    {
+        MethodInfo? markVisited = typeof(SimulationAndWorldFastPathPatch).GetMethod(
+            nameof(TryMarkWorldGenRoomTileVisited),
+            AnyFlags,
+            null,
+            new[] { typeof(int), typeof(int) },
+            null);
+        if (markVisited is null)
+        {
+            return false;
+        }
+
+        // Match the linear visited loop in WorldGen.CheckRoom:
+        //   for (int i = 0; i < numRoomTiles; i++) { if (roomX[i] == x && roomY[i] == y) return; }
+        // followed immediately by:
+        //   roomX[numRoomTiles] = x;
+        var loopStart = new ILCursor(il);
+        int idxLocal = -1;
+        if (!loopStart.TryGotoNext(
+                MoveType.Before,
+                i => i.MatchLdcI4(0),
+                i => i.MatchStloc(out idxLocal),
+                i => i.MatchBr(out _),
+                i => i.MatchLdsfld(typeof(WorldGen), nameof(WorldGen.roomX)),
+                i => i.MatchLdloc(idxLocal),
+                i => i.OpCode == CecilOpCodes.Ldelem_I4,
+                i => i.MatchLdarg(0),
+                i => i.MatchBneUn(out _),
+                i => i.MatchLdsfld(typeof(WorldGen), nameof(WorldGen.roomY))))
+        {
+            return false;
+        }
+
+        var afterLoop = loopStart.Clone();
+        if (!afterLoop.TryGotoNext(
+                MoveType.Before,
+                i => i.MatchLdsfld(typeof(WorldGen), nameof(WorldGen.roomX)),
+                i => i.MatchLdsfld(typeof(WorldGen), nameof(WorldGen.numRoomTiles)),
+                i => i.MatchLdarg(0),
+                i => i.OpCode == CecilOpCodes.Stelem_I4))
+        {
+            return false;
+        }
+
+        ILLabel proceedToStore = afterLoop.MarkLabel();
+        loopStart.MoveAfterLabels();
+        loopStart.Emit(CecilOpCodes.Ldarg_0);
+        loopStart.Emit(CecilOpCodes.Ldarg_1);
+        loopStart.Emit(CecilOpCodes.Call, il.Import(markVisited));
+        loopStart.Emit(CecilOpCodes.Brfalse, proceedToStore);
+        loopStart.Emit(CecilOpCodes.Ret);
+        return true;
     }
 
     // ---- Helpers & cleanup ------------------------------------------------------------------
@@ -733,11 +1208,22 @@ internal static class SimulationAndWorldFastPathPatch
         return info.HasExternalDetours || info.HasExternalILHooks;
     }
 
-    internal static void OnWorldUnload() => ResetState();
+    internal static void OnWorldUnload() => ResetTransientState();
+
+    private static void ResetTransientState()
+    {
+        _platePlayerLastPos = null;
+        _wfCacheValid = false;
+        _wfCacheHits = 0;
+        _paintCacheValid = false;
+        _paintCacheHits = 0;
+        _roomVisitedTable?.Reset();
+    }
 
     private static void ResetState()
     {
-        _platePlayerLastPos = null;
+        ResetTransientState();
+        _paintGetScreenDrawArea = null;
     }
 
     private sealed class StateResetDisposable : IDisposable

@@ -65,6 +65,7 @@ internal static class GpuBandwidthFastPathPatch
     private static bool _checkLuminanceScreenModifiers;
     private static bool _checkInfernumEndCapture;
     private static bool _checkNoxusBossEndCapture;
+    private static bool _checkInnoVaultCapture;
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeFilters")]
     private static extern ref LinkedList<Filter> FilterActiveListRef(FilterManager self);
@@ -78,6 +79,8 @@ internal static class GpuBandwidthFastPathPatch
     private static extern ref bool FilterCaptureThisFrameRef(FilterManager self);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "OnPostDraw")]
     private static extern ref Action? FilterOnPostDrawRef(FilterManager self);
+
+    internal static Action? GetFilterOnPostDraw(FilterManager self) => FilterOnPostDrawRef(self);
 
     // ---- #25 GraphicsDevice accessors & cache ----
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "currentBlend")]
@@ -363,14 +366,33 @@ internal static class GpuBandwidthFastPathPatch
                 return false;
             }
 
-            if (HasExternalHooks(beginCapture))
+            bool checkInnoVault = false;
+            IlInspectionResult beginInfo = IlConflictGuard.Inspect(beginCapture);
+            if (beginInfo.HasExternalILHooks)
             {
-                IlInspectionResult beginInfo = IlConflictGuard.Inspect(beginCapture);
                 Console.WriteLine(
-                    $"[MobilePerfGpuBw] filterBypass skipped: external hook(s) on FilterManager.BeginCapture " +
-                    $"[il={string.Join(", ", beginInfo.ExternalILHookSources)}; detour={string.Join(", ", beginInfo.ExternalDetourSources)}].");
-                status = "off(begin-hook)";
+                    $"[MobilePerfGpuBw] filterBypass skipped: external ILHook(s) on FilterManager.BeginCapture " +
+                    $"[{string.Join(", ", beginInfo.ExternalILHookSources)}].");
+                status = "off(begin-ilhook)";
                 return false;
+            }
+            if (beginInfo.HasExternalDetours)
+            {
+                foreach (string src in beginInfo.ExternalDetourSources)
+                {
+                    if (src == InnoVaultPerfInspector.FilterBeginCaptureSource &&
+                        InnoVaultPerfInspector.CanInspectCapture)
+                    {
+                        checkInnoVault = true;
+                    }
+                    else
+                    {
+                        Console.WriteLine(
+                            $"[MobilePerfGpuBw] filterBypass skipped: unrecognized FilterManager.BeginCapture detour '{src}'.");
+                        status = "off(begin-hook)";
+                        return false;
+                    }
+                }
             }
 
             IlInspectionResult canInfo = IlConflictGuard.Inspect(canCapture);
@@ -429,6 +451,11 @@ internal static class GpuBandwidthFastPathPatch
                     {
                         checkNoxusBoss = true;
                     }
+                    else if (src == InnoVaultPerfInspector.FilterEndCaptureSource &&
+                             InnoVaultPerfInspector.CanInspectCapture)
+                    {
+                        checkInnoVault = true;
+                    }
                     else
                     {
                         Console.WriteLine(
@@ -442,6 +469,7 @@ internal static class GpuBandwidthFastPathPatch
             _checkLuminanceScreenModifiers = checkLuminance;
             _checkInfernumEndCapture = checkInfernum;
             _checkNoxusBossEndCapture = checkNoxusBoss;
+            _checkInnoVaultCapture = checkInnoVault;
             created.Add(new Hook(canCapture, (FilterCanCaptureHook)OnFilterCanCapture, order));
             created.Add(new Hook(beginCapture, (FilterBeginCaptureHook)OnFilterBeginCapture, order));
             status = "on";
@@ -457,7 +485,14 @@ internal static class GpuBandwidthFastPathPatch
 
     private static bool HasVisibleActiveFilter(FilterManager self)
     {
-        if (FilterOnPostDrawRef(self) is not null)
+        Action? onPostDraw = FilterOnPostDrawRef(self);
+        if (onPostDraw is not null &&
+            !(_checkInnoVaultCapture && InnoVaultPerfInspector.IsOnlyKeepCaptureAlive(onPostDraw)))
+        {
+            return true;
+        }
+
+        if (_checkInnoVaultCapture && InnoVaultPerfInspector.HasActiveScreenCapture())
         {
             return true;
         }
@@ -1046,6 +1081,7 @@ internal static class GpuBandwidthFastPathPatch
         _checkLuminanceScreenModifiers = false;
         _checkInfernumEndCapture = false;
         _checkNoxusBossEndCapture = false;
+        _checkInnoVaultCapture = false;
         _hasPendingMapBounds = false;
         _mapThrottleCounter = 0;
         _lastRasterDevice = null;

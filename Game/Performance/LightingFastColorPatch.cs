@@ -63,6 +63,9 @@ internal static class LightingFastColorPatch
     private delegate void GetColor4SliceVecHook(GetColor4SliceVecOrig orig, int x, int y, ref Vector3[] slices);
 
     private static LightingEngine? _newEngine;
+    private static bool _directLightGridSafe;
+
+    internal static bool IsDirectLightGridSafe => _directLightGridSafe;
 
     [UnsafeAccessor(UnsafeAccessorKind.StaticField, Name = "_activeEngine")]
     private static extern ref ILightingEngine ActiveEngineRef(Lighting unused);
@@ -111,6 +114,8 @@ internal static class LightingFastColorPatch
 
             var hookOrder = new DetourConfig("app.com.tmlpocket.perf.lightlookup", priority: 900);
             int installed = 0;
+            bool cornerHooked = false;
+            bool colorHooked = false;
 
             if (TryInstallHook(
                     created,
@@ -119,6 +124,7 @@ internal static class LightingFastColorPatch
                     hookOrder))
             {
                 installed++;
+                cornerHooked = true;
             }
 
             if (TryInstallHook(
@@ -128,6 +134,7 @@ internal static class LightingFastColorPatch
                     hookOrder))
             {
                 installed++;
+                colorHooked = true;
             }
 
             if (TryInstallHook(
@@ -222,8 +229,9 @@ internal static class LightingFastColorPatch
 
             if (installed > 0)
             {
+                _directLightGridSafe = cornerHooked && colorHooked;
                 created.Insert(0, new StateResetDisposable());
-                Console.WriteLine($"[MobilePerfLightLookup] Active: direct LightMap lookup hooks={installed}/12.");
+                Console.WriteLine($"[MobilePerfLightLookup] Active: direct LightMap lookup hooks={installed}/12 (directGrid={(_directLightGridSafe ? "on" : "off")}).");
             }
             else
             {
@@ -284,7 +292,7 @@ internal static class LightingFastColorPatch
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool TryGetActiveLightGrid(
+    internal static bool TryGetActiveLightGrid(
         out Vector3[] colors,
         out int areaX,
         out int areaY,
@@ -333,7 +341,7 @@ internal static class LightingFastColorPatch
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint PackColor(float r, float g, float b)
+    internal static uint PackColor(float r, float g, float b)
     {
         uint ir = (uint)(int)Math.Clamp(r, 0f, 255f);
         uint ig = (uint)(int)Math.Clamp(g, 0f, 255f);
@@ -745,6 +753,7 @@ internal static class LightingFastColorPatch
     private static void ResetState()
     {
         _newEngine = null;
+        _directLightGridSafe = false;
     }
 
     private sealed class StateResetDisposable : IDisposable

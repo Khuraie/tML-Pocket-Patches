@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil;
@@ -18,6 +19,7 @@ using Terraria.Graphics;
 using Terraria.Graphics.Light;
 using Terraria.ID;
 using Terraria.ModLoader;
+using Terraria.Utilities;
 using CecilOpCodes = Mono.Cecil.Cil.OpCodes;
 
 namespace MobileLauncher.Patches.Performance;
@@ -55,6 +57,14 @@ internal static class WorldRenderFastPathPatch
     private delegate void DrawWallsOrig(WallDrawing self);
     private delegate void DrawWallsHook(DrawWallsOrig orig, WallDrawing self);
 
+    private delegate void DrawSlicedBlockOrig(TileDrawing self, Vector2 normalTilePosition, int tileX, int tileY, TileDrawInfo drawData);
+    private delegate void DrawSlicedBlockHook(DrawSlicedBlockOrig orig, TileDrawing self, Vector2 normalTilePosition, int tileX, int tileY, TileDrawInfo drawData);
+
+    private delegate void DrawVineStripOrig(TileDrawing self, Vector2 screenPosition, Vector2 offSet, int x, int startY);
+    private delegate void DrawVineStripHook(DrawVineStripOrig orig, TileDrawing self, Vector2 screenPosition, Vector2 offSet, int x, int startY);
+
+    private delegate void PopulateWallVariantDelegate(int i, int j, ref int frameXOffset, ref int frameYOffset);
+
     private delegate void DrawBackgroundOrig(Main self);
     private delegate void DrawBackgroundHook(DrawBackgroundOrig orig, Main self);
 
@@ -78,9 +88,43 @@ internal static class WorldRenderFastPathPatch
     private static extern ref Dictionary<Point, int>? TileDrawingHatRacksRef(TileDrawing self);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_displayDollTileEntityPositions")]
     private static extern ref Dictionary<Point, int>? TileDrawingDisplayDollsRef(TileDrawing self);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_localPlayer")]
+    private static extern ref Player? TileDrawingLocalPlayerRef(TileDrawing self);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_highQualityLightingRequirement")]
+    private static extern ref Color TileDrawingHighQualLightRef(TileDrawing self);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_mediumQualityLightingRequirement")]
+    private static extern ref Color TileDrawingMedQualLightRef(TileDrawing self);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_isActiveAndNotPaused")]
+    private static extern ref bool TileDrawingIsActiveRef(TileDrawing self);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_rand")]
+    private static extern ref UnifiedRandom TileDrawingRandRef(TileDrawing self);
 
     private static GetScreenDrawAreaDelegate? _getScreenDrawArea;
     private static DrawTileLiquidBehindDelegate? _drawTileLiquidBehind;
+
+    // ---- DrawBlack external-hook coexistence ----
+    private static bool _drawBlackNeedsSunkenSeaGuard;
+    private static bool _drawBlackNeedsInnoVaultGuard;
+    private static ModBiome? _sunkenSeaBiome;
+
+    // ---- S1-B DrawSingleTile pitch-black skippable mask ----
+    private static bool[] _plainDarkSkippableTile = Array.Empty<bool>();
+
+    // ---- S3 animated-wall tracking & A3 Calamity MultiVariantModWall handlers ----
+    private static bool _canTrustAnimatedWallTracking;
+    private static bool _lastWallsHadAnimated = true;
+    private static bool[] _animatedWallMask = Array.Empty<bool>();
+    private static bool _hasMultiVariantWalls;
+    private static PopulateWallVariantDelegate?[] _multiVariantWallHandlers = Array.Empty<PopulateWallVariantDelegate?>();
+    internal static bool CanTrustAnimatedWallTracking => _canTrustAnimatedWallTracking;
+    internal static bool LastWallsHadAnimated => _lastWallsHadAnimated;
+
+    private static readonly int[] Slice9X = { 0, 4, 12, 0, 4, 12, 0, 4, 12 };
+    private static readonly int[] Slice9Y = { 0, 0, 0, 4, 4, 4, 12, 12, 12 };
+    private static readonly int[] Slice9W = { 4, 8, 4, 4, 8, 4, 4, 8, 4 };
+    private static readonly int[] Slice9H = { 4, 4, 4, 8, 8, 8, 4, 4, 4 };
+    private static readonly int[] Slice4X = { 0, 8, 0, 8 };
+    private static readonly int[] Slice4Y = { 0, 0, 8, 8 };
 
     // ---- WallDrawing accessors ----
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_tileArray")]
@@ -113,9 +157,13 @@ internal static class WorldRenderFastPathPatch
         var order = new DetourConfig("app.com.tmlpocket.perf.worldrender", priority: 901);
 
         int bgSliceHooks = InstallBackgroundSliceCollapse(created, order);
+        bool dirtBgCullOk = TryInstallDirtBackgroundCull(created);
         bool liquidBehindOk = TryInstallDrawLiquidBehindTiles(created, order);
         string drawBlackMode = TryInstallDrawBlack(created, order);
         string drawWallsMode = TryInstallDrawWalls(created, order);
+        bool slicedCollapseOk = TryInstallSlicedBlockCollapse(created, order);
+        bool darkTileSkipOk = TryInstallDarkSingleTileSkip(created);
+        int vineFastHooks = TryInstallVineStripFastPaths(created, order);
         bool postDrawOk = TryInstallPostDrawTilesSkip(created, order);
 
         if (created.Count > 0)
@@ -124,9 +172,13 @@ internal static class WorldRenderFastPathPatch
             Console.WriteLine(
                 $"[MobilePerfWorldRender] Active: bgDivZeroGuard={bgDivZeroGuards}/3, " +
                 $"bgSingleQuad={bgSliceHooks}/2, " +
+                $"dirtBgCull={(dirtBgCullOk ? "on" : "off")}, " +
                 $"liquidBehindColMajor={(liquidBehindOk ? "on" : "off")}, " +
                 $"drawBlackColMajor={drawBlackMode}, " +
                 $"drawWallsFast={drawWallsMode}, " +
+                $"slicedCollapse={(slicedCollapseOk ? "on" : "off")}, " +
+                $"darkTileSkip={(darkTileSkipOk ? "on" : "off")}, " +
+                $"vineFast={vineFastHooks}/2, " +
                 $"postDrawEmptySkip={(postDrawOk ? "on" : "off")}.");
         }
 
@@ -385,6 +437,170 @@ internal static class WorldRenderFastPathPatch
     }
 
     // =========================================================================
+    // S2: Main.DrawBackground underground dirt-layer dark & wall-occlusion cull
+    // =========================================================================
+
+    private static bool TryInstallDirtBackgroundCull(List<IDisposable> created)
+    {
+        try
+        {
+            MethodInfo? drawBg = typeof(Main).GetMethod("DrawBackground", AnyFlags, null, Type.EmptyTypes, null);
+            if (drawBg is null)
+            {
+                return false;
+            }
+
+            var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.dirtbg.end", priority: null);
+            GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+                "Main.DrawBackgroundDirtCull",
+                drawBg,
+                TryPatchDrawBackgroundDirtCull,
+                skipIfExternalILHook: false,
+                config: endOfChainOrder);
+            if (res.Hook is not null)
+            {
+                created.Add(res.Hook);
+                return true;
+            }
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfWorldRender] dirtBgCull skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    internal static bool TryPatchDrawBackgroundDirtCull(ILContext il)
+    {
+        MethodInfo? skipMethod = typeof(WorldRenderFastPathPatch).GetMethod(
+            nameof(ShouldSkipDirtBgTile), AnyFlags, null, new[] { typeof(int), typeof(int), typeof(Color) }, null);
+        if (skipMethod is null)
+        {
+            return false;
+        }
+
+        // Uniquely matches the primary dirt-layer (array[1]) loop in Main.DrawBackground:
+        //   Color color4 = Lighting.GetColor(num25, num26);
+        //   if (!WorldGen.InWorld(num25, num26, 0)) continue;
+        var c = new ILCursor(il);
+        int xLocal = -1;
+        int yLocal = -1;
+        int colorLocal = -1;
+        ILLabel? continueLabel = null;
+
+        if (!c.TryGotoNext(
+                MoveType.After,
+                i => i.MatchLdloc(out xLocal),
+                i => i.MatchLdloc(out yLocal),
+                i => i.MatchCall(typeof(Lighting), nameof(Lighting.GetColor)) &&
+                     i.Operand is MethodReference mr && mr.Parameters.Count == 2 &&
+                     mr.Parameters[0].ParameterType.MetadataType == MetadataType.Int32 &&
+                     mr.Parameters[1].ParameterType.MetadataType == MetadataType.Int32,
+                i => i.MatchStloc(out colorLocal),
+                i => i.MatchLdloc(xLocal),
+                i => i.MatchLdloc(yLocal),
+                i => i.MatchLdcI4(0),
+                i => i.MatchCall(typeof(WorldGen), nameof(WorldGen.InWorld)),
+                i => i.MatchBrfalse(out continueLabel)))
+        {
+            return false;
+        }
+
+        if (xLocal < 0 || yLocal < 0 || colorLocal < 0 || continueLabel is null)
+        {
+            return false;
+        }
+
+        c.MoveAfterLabels();
+        c.Emit(CecilOpCodes.Ldloc, xLocal);
+        c.Emit(CecilOpCodes.Ldloc, yLocal);
+        c.Emit(CecilOpCodes.Ldloc, colorLocal);
+        c.Emit(CecilOpCodes.Call, il.Import(skipMethod));
+        c.Emit(CecilOpCodes.Brtrue, continueLabel);
+        return true;
+    }
+
+    internal static bool CanCullDirtBgCoord(
+        bool drawToScreen,
+        float shimmerAlpha,
+        bool remixWorld,
+        bool inSubworldOrScenario,
+        int x,
+        int y,
+        double worldSurface,
+        int maxTilesX,
+        int maxTilesY)
+    {
+        if (drawToScreen || shimmerAlpha != 0f || remixWorld || inSubworldOrScenario)
+        {
+            return false;
+        }
+
+        // Stay strictly below DrawBackgroundBlackFill's worldSurface + 2 seam and inside 1-tile parallax border.
+        return y > (int)worldSurface + 3 &&
+            x > 1 && x < maxTilesX - 2 &&
+            y < maxTilesY - 2;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool WallLightAtFast(Tilemap tiles, bool[] wallLight, int x, int y, bool showInvisibleWalls)
+    {
+        Tile t = tiles[x, y];
+        ushort w = t.WallType;
+        if ((uint)w < (uint)wallLight.Length && wallLight[w])
+        {
+            return true;
+        }
+
+        return !showInvisibleWalls && t.IsWallInvisible;
+    }
+
+    internal static bool ShouldSkipDirtBgTile(int x, int y, Color color)
+    {
+        bool inSubworldOrScenario = RenderTargetCachePatch.IsInsideSubworldOrUnknown() ||
+            (InnoVaultPerfInspector.CanInspectScenarios && InnoVaultPerfInspector.IsScenarioEnvironmentActive());
+        if (!CanCullDirtBgCoord(
+                Main.drawToScreen,
+                Main.shimmerAlpha,
+                Main.remixWorld,
+                inSubworldOrScenario,
+                x,
+                y,
+                Main.worldSurface,
+                Main.maxTilesX,
+                Main.maxTilesY))
+        {
+            return false;
+        }
+
+        // Pitch-black tile below surface black-fill: invisible (matches cavern layer).
+        if ((color.PackedValue & 0x00FFFFFFu) == 0u)
+        {
+            return true;
+        }
+
+        // Occluded by opaque non-light-transmitting walls (matches cavern layer's !ShouldDrawBackgroundTileAt).
+        Tilemap tiles = Main.tile;
+        bool[] wallLight = Main.wallLight;
+        bool showInv = Main.ShouldShowInvisibleWalls();
+        if (WallLightAtFast(tiles, wallLight, x, y, showInv))
+        {
+            return false;
+        }
+
+        if (Main.caveParallax != 0f &&
+            (WallLightAtFast(tiles, wallLight, x - 1, y, showInv) ||
+             WallLightAtFast(tiles, wallLight, x + 1, y, showInv)))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    // =========================================================================
     // #21b: Column-major DrawLiquidBehindTiles + dry-viewport & air pre-cull
     // =========================================================================
 
@@ -511,20 +727,74 @@ internal static class WorldRenderFastPathPatch
         try
         {
             MethodInfo? drawBlack = typeof(Main).GetMethod("DrawBlack", AnyFlags, null, new[] { typeof(bool) }, null);
-            if (drawBlack is null)
+            MethodInfo? fastDrawBlack = typeof(WorldRenderFastPathPatch).GetMethod(
+                nameof(TryFastDrawBlack), AnyFlags, null, new[] { typeof(Main), typeof(bool) }, null);
+            if (drawBlack is null || fastDrawBlack is null)
             {
                 return "off";
             }
 
-            if (!HasExternalHooks(drawBlack))
+            _drawBlackNeedsSunkenSeaGuard = false;
+            _drawBlackNeedsInnoVaultGuard = false;
+            _sunkenSeaBiome = null;
+
+            IlInspectionResult info = IlConflictGuard.Inspect(drawBlack);
+            bool allowColMajor = true;
+            foreach (string src in info.ExternalILHookSources)
             {
-                created.Add(new Hook(drawBlack, (DrawBlackHook)OnDrawBlack, order));
-                return "on";
+                if (src == "CalamityMod:CalamityMod.BiomeManagers.SunkenSeaBiome.ChangeBlackThreshold")
+                {
+                    _drawBlackNeedsSunkenSeaGuard = true;
+                }
+                else if (src.StartsWith(InnoVaultPerfInspector.DrawBlackTakeoverPrefix, StringComparison.Ordinal) &&
+                         InnoVaultPerfInspector.CanInspectScenarios)
+                {
+                    _drawBlackNeedsInnoVaultGuard = true;
+                }
+                else
+                {
+                    allowColMajor = false;
+                    break;
+                }
             }
 
-            // Modded DrawBlack (e.g. Calamity/Infernum black-threshold ILHooks): preserve mod ILHooks
-            // untouched while short-circuiting LiquidRenderer.HasFullWater on dry viewports.
+            if (allowColMajor && _drawBlackNeedsSunkenSeaGuard)
+            {
+                if (ModLoader.TryGetMod("CalamityMod", out Mod? calMod) && calMod.Code is not null)
+                {
+                    Type? sunkenType = calMod.Code.GetType("CalamityMod.BiomeManagers.SunkenSeaBiome", false);
+                    if (sunkenType is not null && ModContent.TryFind(calMod.Name, sunkenType.Name, out ModBiome biome))
+                    {
+                        _sunkenSeaBiome = biome;
+                    }
+                }
+                if (_sunkenSeaBiome is null)
+                {
+                    allowColMajor = false;
+                }
+            }
+
             var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.black.end", priority: null);
+            if (allowColMajor)
+            {
+                // EndOfChain ILHook keeps every external On_Main.DrawBlack detour
+                // (e.g. SunkenSeaBiome.ForceDrawBlack, CalamityOverhaul.SubworldDrawBlackFix)
+                // outermost and falls through to vanilla+mod IL in Sunken Sea or InnoVault scenarios.
+                GuardedHookResult fastRes = IlConflictGuard.TryInstallFastPathILHook(
+                    "Main.DrawBlackColMajor",
+                    drawBlack,
+                    fastDrawBlack,
+                    config: endOfChainOrder,
+                    skipIfExternalILHook: false);
+                if (fastRes.Hook is not null)
+                {
+                    created.Add(fastRes.Hook);
+                    return "on";
+                }
+            }
+
+            // Unrecognized ILHooks on DrawBlack: preserve mod ILHooks untouched while
+            // short-circuiting LiquidRenderer.HasFullWater on dry viewports.
             GuardedHookResult ilRes = IlConflictGuard.TryInstallILHook(
                 "Main.DrawBlackWaterGuard",
                 drawBlack,
@@ -584,11 +854,22 @@ internal static class WorldRenderFastPathPatch
         return renderer.HasFullWater(x, y);
     }
 
-    private static void OnDrawBlack(DrawBlackOrig orig, Main self, bool force)
+    private static bool TryFastDrawBlack(Main self, bool force)
     {
+        if (_drawBlackNeedsInnoVaultGuard && InnoVaultPerfInspector.IsScenarioEnvironmentActive())
+        {
+            return false;
+        }
+
+        if (_drawBlackNeedsSunkenSeaGuard && Main.BackgroundEnabled &&
+            _sunkenSeaBiome is not null && Main.LocalPlayer?.InModBiome(_sunkenSeaBiome) == true)
+        {
+            return false;
+        }
+
         if (Main.shimmerAlpha == 1f)
         {
-            return;
+            return true;
         }
 
         bool drawToScreen = Main.drawToScreen;
@@ -640,14 +921,13 @@ internal static class WorldRenderFastPathPatch
 
         if (minX >= maxX || minY >= maxY)
         {
-            return;
+            return true;
         }
 
         // Preserve vanilla InWorld bailout check before iterating.
         if (!WorldGen.InWorld(minX, minY) || !WorldGen.InWorld(maxX - 1, maxY - 1))
         {
-            orig(self, force);
-            return;
+            return false;
         }
 
         bool edgeActive = LiquidEdgeRenderer.Active;
@@ -726,6 +1006,8 @@ internal static class WorldRenderFastPathPatch
                 y++;
             }
         }
+
+        return true;
     }
 
     // =========================================================================
@@ -750,17 +1032,46 @@ internal static class WorldRenderFastPathPatch
                 return "off";
             }
 
-            if (!HasExternalHooks(drawWalls))
+            IlInspectionResult wallInfo = IlConflictGuard.Inspect(drawWalls);
+            bool allowFastWalls = !wallInfo.HasExternalDetours;
+            bool needsMultiVariant = false;
+            if (allowFastWalls && wallInfo.HasExternalILHooks)
             {
+                foreach (string src in wallInfo.ExternalILHookSources)
+                {
+                    if (src == "CalamityMod:CalamityMod.Systems.MultiVariantWallDrawingSystem.DrawingFrameOffsetForWallSupport")
+                    {
+                        needsMultiVariant = true;
+                    }
+                    else
+                    {
+                        allowFastWalls = false;
+                        break;
+                    }
+                }
+            }
+
+            if (allowFastWalls && needsMultiVariant && !TryBindCalamityMultiVariantWalls())
+            {
+                allowFastWalls = false;
+            }
+
+            if (allowFastWalls)
+            {
+                _animatedWallMask = BuildAnimatedWallMask();
+                _canTrustAnimatedWallTracking = true;
+                _lastWallsHadAnimated = false;
                 _wallGetTileDrawTexture = (WallGetTileDrawTextureDelegate)Delegate.CreateDelegate(
                     typeof(WallGetTileDrawTextureDelegate), getTex);
                 created.Add(new Hook(drawWalls, (DrawWallsHook)OnDrawWalls, order));
-                return "on";
+                return needsMultiVariant ? "on(calamity)" : "on";
             }
 
-            // Modded DrawWalls (e.g. Calamity DrawingFrameOffsetForWallSupport): preserve mod ILHooks
+            // Unrecognized external DrawWalls hooks: preserve mod ILHooks
             // while fast-inlining FullTile occlusion (center tile before cross-column neighbors) and
             // IsLoaded-gated LoadWall inside the vanilla loop.
+            _canTrustAnimatedWallTracking = false;
+            _lastWallsHadAnimated = true;
             var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.walls.end", priority: null);
             GuardedHookResult ilRes = IlConflictGuard.TryInstallILHook(
                 "WallDrawing.DrawWallsInnerFast",
@@ -905,6 +1216,100 @@ internal static class WorldRenderFastPathPatch
         return tileArray[x - 1, y].BlockType == BlockType.Solid && tileArray[x + 1, y].BlockType == BlockType.Solid;
     }
 
+    private static bool TryBindCalamityMultiVariantWalls()
+    {
+        _hasMultiVariantWalls = false;
+        _multiVariantWallHandlers = Array.Empty<PopulateWallVariantDelegate?>();
+        if (!ModLoader.TryGetMod("CalamityMod", out Mod? calMod) || calMod.Code is null)
+        {
+            return false;
+        }
+
+        Type? mvType = calMod.Code.GetType("CalamityMod.Walls.MultiVariantModWall", false);
+        MethodInfo? populateBase = mvType?.GetMethod(
+            "PopulateWallVariant",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            null,
+            new[] { typeof(int), typeof(int), typeof(int).MakeByRefType(), typeof(int).MakeByRefType() },
+            null);
+        if (mvType is null || populateBase is null)
+        {
+            return false;
+        }
+
+        int wallCount = WallLoader.WallCount;
+        if (wallCount <= 0)
+        {
+            return false;
+        }
+
+        var handlers = new PopulateWallVariantDelegate?[wallCount];
+        bool any = false;
+        for (int w = WallID.Count; w < wallCount; w++)
+        {
+            ModWall? modWall = WallLoader.GetWall(w);
+            if (modWall is null || !mvType.IsInstanceOfType(modWall))
+            {
+                continue;
+            }
+
+            MethodInfo? impl = modWall.GetType().GetMethod(
+                "PopulateWallVariant",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                null,
+                new[] { typeof(int), typeof(int), typeof(int).MakeByRefType(), typeof(int).MakeByRefType() },
+                null);
+            if (impl is not null)
+            {
+                handlers[w] = (PopulateWallVariantDelegate)Delegate.CreateDelegate(
+                    typeof(PopulateWallVariantDelegate), modWall, impl);
+                any = true;
+            }
+        }
+
+        _multiVariantWallHandlers = handlers;
+        _hasMultiVariantWalls = any;
+        return true;
+    }
+
+    private static readonly int[] VanillaAnimatedWallIds =
+    {
+        44, 136, 137, 144, 168, 169, 172, 225, 226, 227, 242, 243, 346
+    };
+
+    private static bool[] BuildAnimatedWallMask()
+    {
+        int wallCount = Math.Max(WallLoader.WallCount, WallID.Count);
+        bool[] mask = new bool[wallCount];
+        for (int i = 0; i < VanillaAnimatedWallIds.Length; i++)
+        {
+            int id = VanillaAnimatedWallIds[i];
+            if ((uint)id < (uint)mask.Length) mask[id] = true;
+        }
+
+        MethodInfo? animateBase = typeof(ModWall).GetMethod(
+            nameof(ModWall.AnimateWall), BindingFlags.Instance | BindingFlags.Public);
+        for (int w = 0; w < wallCount; w++)
+        {
+            if (TileDrawBatchPatch.MayHaveWallPreDraw(w) || TileDrawBatchPatch.MayHaveWallPostDraw(w))
+            {
+                mask[w] = true;
+                continue;
+            }
+
+            if (w >= WallID.Count)
+            {
+                ModWall? mw = WallLoader.GetWall(w);
+                if (mw is not null && OverridesBaseMethod(mw.GetType(), animateBase))
+                {
+                    mask[w] = true;
+                }
+            }
+        }
+
+        return mask;
+    }
+
     private static void OnDrawWalls(DrawWallsOrig orig, WallDrawing self)
     {
         float gfxQuality = Main.gfxQuality;
@@ -959,6 +1364,9 @@ internal static class WorldRenderFastPathPatch
         bool[] tileSolidTop = Main.tileSolidTop;
         byte[] tileLargeFrames = Main.tileLargeFrames;
         bool[] drawsWalls = TileID.Sets.DrawsWalls;
+        bool[] animWallMask = _animatedWallMask;
+        bool hasMultiVariant = _hasMultiVariantWalls;
+        PopulateWallVariantDelegate?[] multiHandlers = _multiVariantWallHandlers;
         var wallAssets = TextureAssets.Wall;
         Texture2D wallOutlineTex = TextureAssets.WallOutline.Value;
         int underworldLayer = Main.UnderworldLayer;
@@ -969,9 +1377,28 @@ internal static class WorldRenderFastPathPatch
         Rectangle outlineTop = new Rectangle(0, 0, 16, 2);
         Rectangle outlineBottom = new Rectangle(0, 14, 16, 2);
 
+        // Hoist direct LightMap array lookup once per DrawWalls pass to avoid repeated
+        // Lighting.GetColor + Lighting.GetCornerColors calls per wall tile.
+        Vector3[] lightColors = Array.Empty<Vector3>();
+        int lightAreaX = 0, lightAreaY = 0, lightAreaW = 0, lightAreaH = 0, lightMapH = 0;
+        bool directLight = !Main.gameMenu &&
+            LightingFastColorPatch.IsDirectLightGridSafe &&
+            LightingFastColorPatch.TryGetActiveLightGrid(
+                out lightColors, out lightAreaX, out lightAreaY,
+                out lightAreaW, out lightAreaH, out lightMapH);
+        float centerLightScale = Lighting.GlobalBrightness * 255f;
+        float cornerLightFactor = Lighting.GlobalBrightness * 63.75f;
+        bool canDirectCorners = directLight && lightAreaW >= 3 && lightAreaH >= 3;
+        bool sawAnimatedWall = false;
+
         for (int x = xStart; x < xEnd; x++)
         {
             float drawBaseX = (x << 4) - screenPosX + offset.X;
+            int ldx = x - lightAreaX;
+            bool colInLight = directLight && (uint)ldx < (uint)lightAreaW;
+            bool colInCornerLight = canDirectCorners && (uint)(ldx - 1) < (uint)(lightAreaW - 2);
+            int colBaseIdx = ldx * lightMapH;
+
             for (int y = yStart; y < yEnd; y++)
             {
                 Tile tile = tileArray[x, y];
@@ -986,10 +1413,40 @@ internal static class WorldRenderFastPathPatch
                 bool drawWall = !TileDrawBatchPatch.MayHaveWallPreDraw(wall) || WallLoader.PreDraw(x, y, wall, spriteBatch);
                 if (drawWall)
                 {
-                    Color color = (wall == 318 || tile.IsWallFullbright) ? Color.White : Lighting.GetColor(x, y);
-                    if (color.R == 0 && color.G == 0 && color.B == 0 && y < underworldLayer)
+                    Color color;
+                    int ldy = y - lightAreaY;
+                    bool cellInLight = colInLight && (uint)ldy < (uint)lightAreaH;
+                    if (wall == 318 || tile.IsWallFullbright)
+                    {
+                        color = Color.White;
+                    }
+                    else if (directLight)
+                    {
+                        if (cellInLight)
+                        {
+                            ref Vector3 c = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(lightColors), colBaseIdx + ldy);
+                            color = default;
+                            color.PackedValue = LightingFastColorPatch.PackColor(
+                                c.X * centerLightScale, c.Y * centerLightScale, c.Z * centerLightScale);
+                        }
+                        else
+                        {
+                            color = new Color(0, 0, 0, 255);
+                        }
+                    }
+                    else
+                    {
+                        color = Lighting.GetColor(x, y);
+                    }
+
+                    if ((color.PackedValue & 0x00FFFFFFu) == 0u && y < underworldLayer)
                     {
                         continue;
+                    }
+
+                    if (!sawAnimatedWall && ((uint)wall >= (uint)animWallMask.Length || animWallMask[wall]))
+                    {
+                        sawAnimatedWall = true;
                     }
 
                     if (!wallAssets[wall].IsLoaded)
@@ -1006,6 +1463,19 @@ internal static class WorldRenderFastPathPatch
                     else
                     {
                         srcRect.Y = tile.WallFrameY + wallFrame[wall] * 180;
+                    }
+
+                    if (hasMultiVariant && (uint)wall < (uint)multiHandlers.Length)
+                    {
+                        PopulateWallVariantDelegate? populate = multiHandlers[wall];
+                        if (populate is not null)
+                        {
+                            int fxOff = 0;
+                            int fyOff = 0;
+                            populate(x, y, ref fxOff, ref fyOff);
+                            srcRect.X += fxOff;
+                            srcRect.Y += fyOff;
+                        }
                     }
 
                     float drawBaseY = (y << 4) - screenPosY + offset.Y;
@@ -1027,7 +1497,45 @@ internal static class WorldRenderFastPathPatch
                         }
                         else
                         {
-                            Lighting.GetCornerColors(x, y, out vertices);
+                            if (colInCornerLight && (uint)(ldy - 1) < (uint)(lightAreaH - 2))
+                            {
+                                int mid = colBaseIdx + ldy;
+                                ref Vector3 baseRef = ref MemoryMarshal.GetArrayDataReference(lightColors);
+                                ref Vector3 cMid = ref Unsafe.Add(ref baseRef, mid);
+                                ref Vector3 cUp = ref Unsafe.Add(ref cMid, -1);
+                                ref Vector3 cDown = ref Unsafe.Add(ref cMid, 1);
+                                ref Vector3 cLeft = ref Unsafe.Add(ref baseRef, mid - lightMapH);
+                                ref Vector3 cTL = ref Unsafe.Add(ref cLeft, -1);
+                                ref Vector3 cBL = ref Unsafe.Add(ref cLeft, 1);
+                                ref Vector3 cRight = ref Unsafe.Add(ref baseRef, mid + lightMapH);
+                                ref Vector3 cTR = ref Unsafe.Add(ref cRight, -1);
+                                ref Vector3 cBR = ref Unsafe.Add(ref cRight, 1);
+
+                                float lmX = cLeft.X + cMid.X, lmY = cLeft.Y + cMid.Y, lmZ = cLeft.Z + cMid.Z;
+                                float rmX = cRight.X + cMid.X, rmY = cRight.Y + cMid.Y, rmZ = cRight.Z + cMid.Z;
+                                vertices = default;
+                                vertices.TopLeftColor.PackedValue = LightingFastColorPatch.PackColor(
+                                    (cUp.X + cTL.X + lmX) * cornerLightFactor,
+                                    (cUp.Y + cTL.Y + lmY) * cornerLightFactor,
+                                    (cUp.Z + cTL.Z + lmZ) * cornerLightFactor);
+                                vertices.TopRightColor.PackedValue = LightingFastColorPatch.PackColor(
+                                    (cUp.X + cTR.X + rmX) * cornerLightFactor,
+                                    (cUp.Y + cTR.Y + rmY) * cornerLightFactor,
+                                    (cUp.Z + cTR.Z + rmZ) * cornerLightFactor);
+                                vertices.BottomLeftColor.PackedValue = LightingFastColorPatch.PackColor(
+                                    (cDown.X + cBL.X + lmX) * cornerLightFactor,
+                                    (cDown.Y + cBL.Y + lmY) * cornerLightFactor,
+                                    (cDown.Z + cBL.Z + lmZ) * cornerLightFactor);
+                                vertices.BottomRightColor.PackedValue = LightingFastColorPatch.PackColor(
+                                    (cDown.X + cBR.X + rmX) * cornerLightFactor,
+                                    (cDown.Y + cBR.Y + rmY) * cornerLightFactor,
+                                    (cDown.Z + cBR.Z + rmZ) * cornerLightFactor);
+                            }
+                            else
+                            {
+                                Lighting.GetCornerColors(x, y, out vertices);
+                            }
+
                             if ((uint)(wall - 341) <= 4u)
                             {
                                 vertices.TopLeftColor = Color.Lerp(vertices.TopLeftColor, Color.White, 0.5f);
@@ -1090,8 +1598,739 @@ internal static class WorldRenderFastPathPatch
             }
         }
 
+        _lastWallsHadAnimated = sawAnimatedWall;
         Main.instance.DrawTileCracks(2, Main.LocalPlayer.hitReplace);
         Main.instance.DrawTileCracks(2, Main.LocalPlayer.hitTile);
+    }
+
+    // =========================================================================
+    // S1-A: DrawSingleTile_SlicedBlock uniform / fullbright / saturated collapse
+    // =========================================================================
+
+    private static bool TryInstallSlicedBlockCollapse(List<IDisposable> created, DetourConfig order)
+    {
+        try
+        {
+            Type td = typeof(TileDrawing);
+            MethodInfo? slicedBlock = td.GetMethod(
+                "DrawSingleTile_SlicedBlock",
+                AnyFlags,
+                null,
+                new[] { typeof(Vector2), typeof(int), typeof(int), typeof(TileDrawInfo) },
+                null);
+            if (slicedBlock is null ||
+                td.GetField("_highQualityLightingRequirement", AnyFlags)?.FieldType != typeof(Color) ||
+                td.GetField("_mediumQualityLightingRequirement", AnyFlags)?.FieldType != typeof(Color) ||
+                HasExternalHooks(slicedBlock))
+            {
+                return false;
+            }
+
+            created.Add(new Hook(slicedBlock, (DrawSlicedBlockHook)OnDrawSingleTileSlicedBlock, order));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfWorldRender] slicedCollapse skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool ShouldTileShineFast(ushort type, short frameX)
+    {
+        if ((Main.shimmerAlpha > 0f && Main.tileSolid[type]) || type == 165)
+        {
+            return true;
+        }
+
+        if (!Main.tileShine2[type])
+        {
+            return false;
+        }
+
+        return type switch
+        {
+            467 or 468 => frameX >= 144 && frameX < 178,
+            21 or 441 => frameX >= 36 && frameX < 178,
+            _ => true,
+        };
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static uint PackSliceLight(Vector3 light)
+    {
+        int r = (int)(light.X * 255f);
+        int g = (int)(light.Y * 255f);
+        int b = (int)(light.Z * 255f);
+        if (r > 255) r = 255;
+        else if (r < 0) r = 0;
+        if (g > 255) g = 255;
+        else if (g < 0) g = 0;
+        if (b > 255) b = 255;
+        else if (b < 0) b = 0;
+        return (uint)(r | (g << 8) | (b << 16) | -16777216);
+    }
+
+    internal static uint ComputeFullbrightSlicePacked(
+        Vector3 baseLight,
+        Vector3 tint,
+        bool hasTint,
+        bool isInactive,
+        bool shouldShine,
+        Tile tileCache,
+        ushort tileType)
+    {
+        // Vanilla fullbrightBlock() averages _glowPaintColorSlices[i] (1,1,1) with tileLight,
+        // then applies GetFinalLight (tint, actColor / shine).
+        Vector3 light = new Vector3(
+            (1f + baseLight.X) * 0.5f,
+            (1f + baseLight.Y) * 0.5f,
+            (1f + baseLight.Z) * 0.5f);
+        if (hasTint) light *= tint;
+        if (isInactive) light *= 0.4f;
+        else if (shouldShine) Main.shine(ref light, tileType);
+        return PackSliceLight(light);
+    }
+
+    internal static bool TryPackUniformSlices(
+        ReadOnlySpan<Vector3> slices,
+        Vector3 baseLight,
+        Vector3 tint,
+        bool hasTint,
+        bool isInactive,
+        bool shouldShine,
+        Tile tileCache,
+        ushort tileType,
+        Span<uint> outPacked,
+        out uint uniformPacked)
+    {
+        uint first = 0u;
+        bool allSame = true;
+        for (int i = 0; i < slices.Length; i++)
+        {
+            Vector3 s = slices[i];
+            Vector3 light = new Vector3(
+                (s.X + baseLight.X) * 0.5f,
+                (s.Y + baseLight.Y) * 0.5f,
+                (s.Z + baseLight.Z) * 0.5f);
+            if (hasTint) light *= tint;
+            if (isInactive) light *= 0.4f;
+            else if (shouldShine) Main.shine(ref light, tileType);
+            uint packed = PackSliceLight(light);
+            outPacked[i] = packed;
+            if (i == 0) first = packed;
+            else if (packed != first) allSame = false;
+        }
+
+        uniformPacked = first;
+        return allSame;
+    }
+
+    private static void OnDrawSingleTileSlicedBlock(
+        DrawSlicedBlockOrig orig,
+        TileDrawing self,
+        Vector2 normalTilePosition,
+        int tileX,
+        int tileY,
+        TileDrawInfo drawData)
+    {
+        Color tileLightColor = drawData.tileLight;
+        Color highReq = TileDrawingHighQualLightRef(self);
+        bool use9Slice = tileLightColor.R > highReq.R || tileLightColor.G > highReq.G || tileLightColor.B > highReq.B;
+        bool use4Slice = false;
+        if (!use9Slice)
+        {
+            Color medReq = TileDrawingMedQualLightRef(self);
+            use4Slice = tileLightColor.R > medReq.R || tileLightColor.G > medReq.G || tileLightColor.B > medReq.B;
+        }
+
+        SpriteBatch sb = Main.spriteBatch;
+        int baseSrcX = drawData.tileFrameX + drawData.addFrX;
+        int baseSrcY = drawData.tileFrameY + drawData.addFrY;
+
+        if (!use9Slice && !use4Slice)
+        {
+            sb.Draw(
+                drawData.drawTexture,
+                normalTilePosition,
+                new Rectangle(baseSrcX, baseSrcY, drawData.tileWidth, drawData.tileHeight),
+                drawData.finalColor,
+                0f,
+                Vector2.Zero,
+                1f,
+                drawData.tileSpriteEffect,
+                0f);
+            return;
+        }
+
+        Tile tileCache = drawData.tileCache;
+        ushort typeCache = drawData.typeCache;
+        Vector3 baseLight = tileLightColor.ToVector3();
+        Vector3 tint = drawData.colorTint.ToVector3();
+        bool hasTint = tint.X != 1f || tint.Y != 1f || tint.Z != 1f;
+        bool isInactive = tileCache.IsActuated;
+        bool shouldShine = !isInactive && ShouldTileShineFast(typeCache, tileCache.TileFrameX);
+
+        if (tileCache.IsTileFullbright)
+        {
+            Color fullColor = default;
+            fullColor.PackedValue = ComputeFullbrightSlicePacked(
+                baseLight, tint, hasTint, isInactive, shouldShine, tileCache, typeCache);
+            sb.Draw(
+                drawData.drawTexture,
+                normalTilePosition,
+                new Rectangle(baseSrcX, baseSrcY, 16, 16),
+                fullColor,
+                0f,
+                Vector2.Zero,
+                1f,
+                drawData.tileSpriteEffect,
+                0f);
+            return;
+        }
+
+        Vector3[] slices = drawData.colorSlices;
+        int sliceCount;
+        if (use9Slice)
+        {
+            Lighting.GetColor9Slice(tileX, tileY, ref slices);
+            sliceCount = 9;
+        }
+        else
+        {
+            Lighting.GetColor4Slice(tileX, tileY, ref slices);
+            sliceCount = 4;
+        }
+
+        Span<uint> packed = stackalloc uint[9];
+        if (TryPackUniformSlices(
+                slices.AsSpan(0, sliceCount),
+                baseLight,
+                tint,
+                hasTint,
+                isInactive,
+                shouldShine,
+                tileCache,
+                typeCache,
+                packed,
+                out uint uniformPacked))
+        {
+            Color uniformColor = default;
+            uniformColor.PackedValue = uniformPacked;
+            sb.Draw(
+                drawData.drawTexture,
+                normalTilePosition,
+                new Rectangle(baseSrcX, baseSrcY, 16, 16),
+                uniformColor,
+                0f,
+                Vector2.Zero,
+                1f,
+                drawData.tileSpriteEffect,
+                0f);
+            return;
+        }
+
+        Color sliceColor = default;
+        if (sliceCount == 9)
+        {
+            for (int i = 0; i < 9; i++)
+            {
+                int sx = Slice9X[i];
+                int sy = Slice9Y[i];
+                sliceColor.PackedValue = packed[i];
+                sb.Draw(
+                    drawData.drawTexture,
+                    new Vector2(normalTilePosition.X + sx, normalTilePosition.Y + sy),
+                    new Rectangle(baseSrcX + sx, baseSrcY + sy, Slice9W[i], Slice9H[i]),
+                    sliceColor,
+                    0f,
+                    Vector2.Zero,
+                    1f,
+                    drawData.tileSpriteEffect,
+                    0f);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                int sx = Slice4X[i];
+                int sy = Slice4Y[i];
+                sliceColor.PackedValue = packed[i];
+                sb.Draw(
+                    drawData.drawTexture,
+                    new Vector2(normalTilePosition.X + sx, normalTilePosition.Y + sy),
+                    new Rectangle(baseSrcX + sx, baseSrcY + sy, 8, 8),
+                    sliceColor,
+                    0f,
+                    Vector2.Zero,
+                    1f,
+                    drawData.tileSpriteEffect,
+                    0f);
+            }
+        }
+    }
+
+    // =========================================================================
+    // S1-B: DrawSingleTile pitch-black entry fast-skip
+    // =========================================================================
+
+    private static readonly int[] NonDarkSkippableVanillaTileIds =
+    {
+        // DrawSingleTile special checks
+        72, 518,
+        // DrawTiles_GetLightOverride
+        19, 61, 83, 541, 631,
+        // CacheSpecialDraws_Part1 (pre-skipDraw) & Part2
+        237, 378, 395, 412, 470, 471, 475, 520, 620,
+        // DrawTiles_EmitParticles
+        4, 17, 22, 23, 24, 25, 26, 31, 32, 34, 37, 42, 49, 58, 71, 76, 77,
+        93, 98, 100, 112, 133, 139, 165, 192, 215, 238, 244, 372, 384, 405,
+        406, 452, 463, 497, 565, 592, 646, 666, 684,
+    };
+
+    private static bool TryInstallDarkSingleTileSkip(List<IDisposable> created)
+    {
+        try
+        {
+            Type td = typeof(TileDrawing);
+            MethodInfo? drawSingleTile = td.GetMethod(
+                "DrawSingleTile",
+                AnyFlags,
+                null,
+                new[]
+                {
+                    typeof(TileDrawInfo), typeof(bool), typeof(int),
+                    typeof(Vector2), typeof(Vector2), typeof(int), typeof(int)
+                },
+                null);
+            MethodInfo? emitParticles = td.GetMethod("DrawTiles_EmitParticles", AnyFlags);
+            MethodInfo? lightOverride = td.GetMethod("DrawTiles_GetLightOverride", AnyFlags);
+            if (drawSingleTile is null ||
+                td.GetField("_localPlayer", AnyFlags)?.FieldType != typeof(Player) ||
+                HasExternalHooks(drawSingleTile) ||
+                (emitParticles is not null && HasExternalHooks(emitParticles)) ||
+                (lightOverride is not null && HasExternalHooks(lightOverride)))
+            {
+                return false;
+            }
+
+            if (!TryBuildPlainDarkSkippableTileMask(out bool[] mask))
+            {
+                return false;
+            }
+
+            _plainDarkSkippableTile = mask;
+            MethodInfo skipHelper = typeof(WorldRenderFastPathPatch).GetMethod(
+                nameof(ShouldFastSkipDarkSingleTile), AnyFlags, null, new[] { typeof(TileDrawing), typeof(int), typeof(int) }, null)!;
+            var endOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.darktile.end", priority: null);
+            GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+                "TileDrawing.DrawSingleTileDarkSkip",
+                drawSingleTile,
+                il =>
+                {
+                    var c = new ILCursor(il);
+                    ILLabel proceed = c.DefineLabel();
+                    c.Emit(CecilOpCodes.Ldarg_0);
+                    c.Emit(CecilOpCodes.Ldarg, 6);
+                    c.Emit(CecilOpCodes.Ldarg, 7);
+                    c.Emit(CecilOpCodes.Call, il.Import(skipHelper));
+                    c.Emit(CecilOpCodes.Brfalse, proceed);
+                    c.Emit(CecilOpCodes.Ret);
+                    c.MarkLabel(proceed);
+                    return true;
+                },
+                config: endOrder);
+            if (res.Hook is not null)
+            {
+                created.Add(res.Hook);
+                return true;
+            }
+
+            _plainDarkSkippableTile = Array.Empty<bool>();
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _plainDarkSkippableTile = Array.Empty<bool>();
+            Console.WriteLine($"[MobilePerfWorldRender] darkTileSkip skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static bool TryBuildPlainDarkSkippableTileMask(out bool[] mask)
+    {
+        mask = Array.Empty<bool>();
+        int count = TileLoader.TileCount;
+        if (count <= 0)
+        {
+            return false;
+        }
+
+        // If any GlobalTile overrides EmitParticles or DrawEffects, no tile can safely bypass them.
+        FieldInfo? hookEmitField = typeof(TileLoader).GetField("HookEmitParticles", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        if (hookEmitField?.GetValue(null) is not Array hookEmit || hookEmit.Length > 0)
+        {
+            return false;
+        }
+
+        bool[] result = new bool[count];
+        bool[] hasOutlines = TileID.Sets.HasOutlines;
+        bool[] basicChest = TileID.Sets.BasicChest;
+        Array.Fill(result, true);
+
+        for (int i = 0; i < NonDarkSkippableVanillaTileIds.Length; i++)
+        {
+            int id = NonDarkSkippableVanillaTileIds[i];
+            if ((uint)id < (uint)result.Length) result[id] = false;
+        }
+
+        MethodInfo? modEmitBase = typeof(ModTile).GetMethod(
+            nameof(ModTile.EmitParticles), BindingFlags.Instance | BindingFlags.Public);
+        MethodInfo? modDrawPosBase = typeof(ModTile).GetMethod(
+            nameof(ModTile.SetDrawPositions), BindingFlags.Instance | BindingFlags.Public);
+
+        for (int t = 0; t < count; t++)
+        {
+            if (!result[t]) continue;
+            if (((uint)t < (uint)hasOutlines.Length && hasOutlines[t]) ||
+                ((uint)t < (uint)basicChest.Length && basicChest[t]) ||
+                TileDrawBatchPatch.MayHaveTileDrawEffects(t))
+            {
+                result[t] = false;
+                continue;
+            }
+
+            if (t >= TileID.Count)
+            {
+                ModTile? mt = TileLoader.GetTile(t);
+                if (mt is null)
+                {
+                    result[t] = false;
+                    continue;
+                }
+
+                Type mtType = mt.GetType();
+                if (OverridesBaseMethod(mtType, modEmitBase) ||
+                    OverridesBaseMethod(mtType, modDrawPosBase))
+                {
+                    result[t] = false;
+                }
+            }
+        }
+
+        mask = result;
+        return true;
+    }
+
+    private static bool OverridesBaseMethod(Type derived, MethodInfo? baseMethod)
+    {
+        if (baseMethod is null) return true;
+        try
+        {
+            ParameterInfo[] ps = baseMethod.GetParameters();
+            Type[] types = new Type[ps.Length];
+            for (int i = 0; i < ps.Length; i++) types[i] = ps[i].ParameterType;
+            MethodInfo? m = derived.GetMethod(baseMethod.Name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, types, null);
+            return m is null || m.DeclaringType != baseMethod.DeclaringType;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool ShouldFastSkipDarkSingleTile(TileDrawing self, int tileX, int tileY)
+    {
+        Player? local = TileDrawingLocalPlayerRef(self);
+        if (local is null || local.dangerSense || local.findTreasure || local.biomeSight)
+        {
+            return false;
+        }
+
+        Tile tile = Main.tile[tileX, tileY];
+        if (tile.IsTileFullbright || tile.WallType == 318 || tile.IsWallFullbright)
+        {
+            return false;
+        }
+
+        ushort type = tile.TileType;
+        bool[] mask = _plainDarkSkippableTile;
+        if ((uint)type >= (uint)mask.Length || !mask[type])
+        {
+            return false;
+        }
+
+        Color light = Lighting.GetColor(tileX, tileY);
+        return (light.PackedValue & 0x00FFFFFFu) == 0u;
+    }
+
+    // =========================================================================
+    // C1: DrawVineStrip & DrawRisingVineStrip dark skip + zero-angle trig skip
+    // =========================================================================
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsNonGlowingVanillaVine(ushort type) =>
+        type == 52 || type == 62 || type == 115 || type == 205 || type == 382;
+
+    private static int TryInstallVineStripFastPaths(List<IDisposable> created, DetourConfig order)
+    {
+        int count = 0;
+        try
+        {
+            Type td = typeof(TileDrawing);
+            if (td.GetField("_localPlayer", AnyFlags)?.FieldType != typeof(Player) ||
+                td.GetField("_isActiveAndNotPaused", AnyFlags)?.FieldType != typeof(bool) ||
+                td.GetField("_rand", AnyFlags)?.FieldType != typeof(UnifiedRandom))
+            {
+                return 0;
+            }
+
+            Type[] vineArgs = { typeof(Vector2), typeof(Vector2), typeof(int), typeof(int) };
+            MethodInfo? drawVine = td.GetMethod("DrawVineStrip", AnyFlags, null, vineArgs, null);
+            if (drawVine is not null && !HasExternalHooks(drawVine))
+            {
+                created.Add(new Hook(drawVine, (DrawVineStripHook)OnDrawVineStrip, order));
+                count++;
+            }
+
+            MethodInfo? drawRising = td.GetMethod("DrawRisingVineStrip", AnyFlags, null, vineArgs, null);
+            if (drawRising is not null && !HasExternalHooks(drawRising))
+            {
+                created.Add(new Hook(drawRising, (DrawVineStripHook)OnDrawRisingVineStrip, order));
+                count++;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfWorldRender] vineFast skipped: {ex.Message}");
+        }
+
+        return count;
+    }
+
+    private static void OnDrawVineStrip(
+        DrawVineStripOrig orig, TileDrawing self, Vector2 screenPosition, Vector2 offSet, int x, int startY)
+    {
+        int swayCount = 0;
+        Vector2 vector = new Vector2(x * 16 + 8, startY * 16 - 2);
+        float amount = MathHelper.Lerp(0.2f, 1f, Math.Abs(Main.WindForVisuals) / 1.2f);
+        float swayStep = -0.08f * amount;
+        float windCycle = self.GetWindCycle(x, startY, self._vineWindCounter);
+        float pushAccum = 0f;
+        float prevPush = 0f;
+
+        Player? localPlayer = TileDrawingLocalPlayerRef(self);
+        bool biomeSight = localPlayer is not null && localPlayer.biomeSight;
+        bool isActive = TileDrawingIsActiveRef(self);
+        UnifiedRandom rand = TileDrawingRandRef(self);
+        bool remixWorld = Main.remixWorld;
+        double worldSurface = Main.worldSurface;
+        bool[] allowsWind = WallID.Sets.AllowsWind;
+        bool[] vineThreads = TileID.Sets.VineThreads;
+        Tilemap tilemap = Main.tile;
+        SpriteBatch sb = Main.spriteBatch;
+        var tileAssets = TextureAssets.Tile;
+        Vector2 screenShift = new Vector2(-(int)screenPosition.X, -(int)screenPosition.Y) + offSet;
+        int limitY = Main.maxTilesY - 10;
+
+        for (int i = startY; i < limitY; i++)
+        {
+            Tile tile = tilemap[x, i];
+            ushort type = tile.TileType;
+            if (!tile.HasTile || !vineThreads[type])
+            {
+                break;
+            }
+
+            if (swayCount >= 5) swayStep += 0.0075f * amount;
+            if (swayCount >= 2) swayStep += 0.0025f;
+
+            if (remixWorld)
+            {
+                if (allowsWind[tile.WallType] && (double)i > worldSurface) swayCount++;
+            }
+            else if (allowsWind[tile.WallType] && (double)i < worldSurface)
+            {
+                swayCount++;
+            }
+
+            float windGridPush = self.GetWindGridPush(x, i, 20, 0.01f);
+            pushAccum = (windGridPush != 0f || prevPush == 0f) ? (pushAccum - windGridPush) : (pushAccum * -0.78f);
+            prevPush = windGridPush;
+
+            float angle = (float)swayCount * swayStep * windCycle + pushAccum;
+            Color color = Lighting.GetColor(x, i);
+            bool fullbright = tile.IsTileFullbright;
+
+            // Pitch-black non-glowing vanilla vine: skip texture lookup and SpriteBatch.Draw while advancing vector identically.
+            if (!fullbright && !biomeSight && (color.PackedValue & 0x00FFFFFFu) == 0u &&
+                IsNonGlowingVanillaVine(type) && (uint)type < (uint)tileAssets.Length && tileAssets[type].IsLoaded)
+            {
+                if (angle == 0f)
+                {
+                    vector.Y += 16f;
+                }
+                else
+                {
+                    vector += (angle + (float)(Math.PI * 0.5)).ToRotationVector2() * 16f;
+                }
+                continue;
+            }
+
+            short tileFrameX = tile.TileFrameX;
+            short tileFrameY = tile.TileFrameY;
+            self.GetTileDrawData(
+                x, i, tile, type, ref tileFrameX, ref tileFrameY,
+                out int tileWidth, out int tileHeight, out int tileTop, out int halfBrickHeight,
+                out int addFrX, out int addFrY, out SpriteEffects tileSpriteEffect,
+                out Texture2D glowTexture, out Rectangle glowSourceRect, out Color glowColor);
+
+            if (fullbright)
+            {
+                color = Color.White;
+            }
+
+            if (biomeSight)
+            {
+                Color sightColor = Color.White;
+                if (Main.IsTileBiomeSightable(x, i, ref sightColor))
+                {
+                    if (color.R < sightColor.R) color.R = sightColor.R;
+                    if (color.G < sightColor.G) color.G = sightColor.G;
+                    if (color.B < sightColor.B) color.B = sightColor.B;
+                    if (isActive && rand.Next(480) == 0)
+                    {
+                        int dIdx = Dust.NewDust(new Vector2(x * 16, i * 16), 16, 16, 267, 0f, 0f, 150, sightColor, 0.3f);
+                        Main.dust[dIdx].noGravity = true;
+                        Main.dust[dIdx].fadeIn = 1f;
+                        Main.dust[dIdx].velocity *= 0.1f;
+                        Main.dust[dIdx].noLightEmittence = true;
+                    }
+                }
+            }
+
+            Texture2D? tileDrawTexture = self.GetTileDrawTexture(tile, x, i);
+            if (tileDrawTexture is null)
+            {
+                break;
+            }
+
+            if (TileDrawing.IsVisible(tile))
+            {
+                Vector2 position = screenShift + vector;
+                Vector2 origin = new Vector2(tileWidth / 2, halfBrickHeight - tileTop);
+                sb.Draw(
+                    tileDrawTexture, position,
+                    new Rectangle(tileFrameX + addFrX, tileFrameY + addFrY, tileWidth, tileHeight - halfBrickHeight),
+                    color, angle, origin, 1f, tileSpriteEffect, 0f);
+                if (glowTexture is not null)
+                {
+                    sb.Draw(glowTexture, position, glowSourceRect, glowColor, angle, origin, 1f, tileSpriteEffect, 0f);
+                }
+            }
+
+            if (angle == 0f)
+            {
+                vector.Y += 16f;
+            }
+            else
+            {
+                vector += (angle + (float)(Math.PI * 0.5)).ToRotationVector2() * 16f;
+            }
+        }
+    }
+
+    private static void OnDrawRisingVineStrip(
+        DrawVineStripOrig orig, TileDrawing self, Vector2 screenPosition, Vector2 offSet, int x, int startY)
+    {
+        int swayCount = 0;
+        Vector2 vector = new Vector2(x * 16 + 8, startY * 16 + 18);
+        float amount = MathHelper.Lerp(0.2f, 1f, Math.Abs(Main.WindForVisuals) / 1.2f);
+        float swayStep = -0.08f * amount;
+        float windCycle = self.GetWindCycle(x, startY, self._vineWindCounter);
+        float pushAccum = 0f;
+        float prevPush = 0f;
+
+        double worldSurface = Main.worldSurface;
+        bool[] allowsWind = WallID.Sets.AllowsWind;
+        bool[] reverseVineThreads = TileID.Sets.ReverseVineThreads;
+        Tilemap tilemap = Main.tile;
+        SpriteBatch sb = Main.spriteBatch;
+        var tileAssets = TextureAssets.Tile;
+        Vector2 screenShift = new Vector2(-(int)screenPosition.X, -(int)screenPosition.Y) + offSet;
+
+        for (int y = startY; y > 10; y--)
+        {
+            Tile tile = tilemap[x, y];
+            ushort type = tile.TileType;
+            if (!tile.HasTile || !reverseVineThreads[type])
+            {
+                break;
+            }
+
+            if (swayCount >= 5) swayStep += 0.0075f * amount;
+            if (swayCount >= 2) swayStep += 0.0025f;
+
+            if (allowsWind[tile.WallType] && (double)y < worldSurface)
+            {
+                swayCount++;
+            }
+
+            float windGridPush = self.GetWindGridPush(x, y, 40, -0.004f);
+            pushAccum = (windGridPush != 0f || prevPush == 0f) ? (pushAccum - windGridPush) : (pushAccum * -0.78f);
+            prevPush = windGridPush;
+
+            float angle = (float)swayCount * (-swayStep) * windCycle + pushAccum;
+            Color color = Lighting.GetColor(x, y);
+
+            // Vanilla DrawRisingVineStrip never draws glowTexture or checks fullbright/biomeSight.
+            if ((color.PackedValue & 0x00FFFFFFu) == 0u &&
+                type < TileID.Count && (uint)type < (uint)tileAssets.Length && tileAssets[type].IsLoaded)
+            {
+                if (angle == 0f)
+                {
+                    vector.Y -= 16f;
+                }
+                else
+                {
+                    vector += (angle - (float)(Math.PI * 0.5)).ToRotationVector2() * 16f;
+                }
+                continue;
+            }
+
+            short tileFrameX = tile.TileFrameX;
+            short tileFrameY = tile.TileFrameY;
+            self.GetTileDrawData(
+                x, y, tile, type, ref tileFrameX, ref tileFrameY,
+                out int tileWidth, out int tileHeight, out int tileTop, out int halfBrickHeight,
+                out int addFrX, out int addFrY, out SpriteEffects tileSpriteEffect,
+                out _, out _, out _);
+
+            Texture2D? tileDrawTexture = self.GetTileDrawTexture(tile, x, y);
+            if (tileDrawTexture is null)
+            {
+                break;
+            }
+
+            if (TileDrawing.IsVisible(tile))
+            {
+                sb.Draw(
+                    tileDrawTexture, screenShift + vector,
+                    new Rectangle(tileFrameX + addFrX, tileFrameY + addFrY, tileWidth, tileHeight - halfBrickHeight),
+                    color, angle, new Vector2(tileWidth / 2, halfBrickHeight - tileTop + tileHeight), 1f, tileSpriteEffect, 0f);
+            }
+
+            if (angle == 0f)
+            {
+                vector.Y -= 16f;
+            }
+            else
+            {
+                vector += (angle - (float)(Math.PI * 0.5)).ToRotationVector2() * 16f;
+            }
+        }
     }
 
     // =========================================================================
@@ -1186,6 +2425,15 @@ internal static class WorldRenderFastPathPatch
         _getScreenDrawArea = null;
         _drawTileLiquidBehind = null;
         _wallGetTileDrawTexture = null;
+        _drawBlackNeedsSunkenSeaGuard = false;
+        _drawBlackNeedsInnoVaultGuard = false;
+        _sunkenSeaBiome = null;
+        _plainDarkSkippableTile = Array.Empty<bool>();
+        _canTrustAnimatedWallTracking = false;
+        _lastWallsHadAnimated = true;
+        _animatedWallMask = Array.Empty<bool>();
+        _hasMultiVariantWalls = false;
+        _multiVariantWallHandlers = Array.Empty<PopulateWallVariantDelegate?>();
     }
 
     private sealed class StateResetDisposable : IDisposable

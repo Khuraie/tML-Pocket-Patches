@@ -89,6 +89,7 @@ internal static class ModPackFixesCalamity
 
     // ---- TileBlendRemoval (CalamityMod) ----
     private static Func<int, bool>? _tileBlendContainsKey;
+    private static Func<bool>? _tileBlendIsEmpty;
 
     // ---- CalamityEntropy: ShieldReflectCheck, DotBuffTable, OverlayPaths, BossbarColors ----
     private static int _welkingShieldType = -1;
@@ -170,6 +171,7 @@ internal static class ModPackFixesCalamity
 
         _subworldCachedAt = uint.MaxValue;
         _tileBlendContainsKey = null;
+        _tileBlendIsEmpty = null;
 
         _welkingShieldType = -1;
         _dotBuffBuild = null;
@@ -702,7 +704,7 @@ internal static class ModPackFixesCalamity
         return true;
     }
 
-    // ---- 7. TileBlendRemoval ----
+    // ---- 7. TileBlendRemoval + Empty Blend Scan Skip ----
     private static bool ApplyTileBlendRemoval(List<IDisposable> created, DetourConfig order)
     {
         MethodInfo? target = ModPackFixesCoordinator.FindMethod("CalamityMod", "CalamityMod.Systems.TileBlendMergeSystem", "RemoveBlendingRefData",
@@ -710,6 +712,7 @@ internal static class ModPackFixesCalamity
         FieldInfo? field = target?.DeclaringType?.GetField("_TileBlendingRefs", BindingFlags.Static | BindingFlags.NonPublic);
         object? refs = field?.GetValue(null);
         MethodInfo? containsKey = refs?.GetType().GetMethod("ContainsKey", new[] { typeof(int) });
+        MethodInfo? isEmptyGet = refs?.GetType().GetProperty("IsEmpty")?.GetMethod;
         if (target is null || field is null || !field.IsInitOnly || refs is null || containsKey is null ||
             !refs.GetType().Name.StartsWith("ConcurrentDictionary", StringComparison.Ordinal))
         {
@@ -725,7 +728,76 @@ internal static class ModPackFixesCalamity
                 orig(x, y);
             }
         }), order));
+
+        if (!Main.dedServ && isEmptyGet?.ReturnType == typeof(bool))
+        {
+            _tileBlendIsEmpty = isEmptyGet.CreateDelegate<Func<bool>>(refs);
+            MethodInfo isEmptyHelper = typeof(ModPackFixesCalamity).GetMethod(nameof(IsTileBlendRefsEmpty), AnyFlags)!;
+
+            // Skip TileBlendMergeSystem.OnDrawTiles' second full-viewport scan when no tiles have blend data.
+            MethodInfo? onDrawTiles = target.DeclaringType!.GetMethod("OnDrawTiles", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            if (onDrawTiles is not null)
+            {
+                GuardedHookResult drawRes = IlConflictGuard.TryInstallILHook(
+                    "PerfFixes.Calamity.TileBlendEmptyDrawTiles",
+                    onDrawTiles,
+                    il =>
+                    {
+                        var c = new ILCursor(il);
+                        if (!c.TryGotoNext(MoveType.After,
+                            i => i.OpCode == CecilOpCodes.Callvirt &&
+                                 i.Operand is MethodReference mr &&
+                                 mr.Name == "Invoke" &&
+                                 mr.DeclaringType.Name.Contains("orig_DrawTiles", StringComparison.Ordinal)))
+                        {
+                            return false;
+                        }
+
+                        ILLabel proceed = c.DefineLabel();
+                        c.Emit(CecilOpCodes.Call, il.Import(isEmptyHelper));
+                        c.Emit(CecilOpCodes.Brfalse, proceed);
+                        c.Emit(CecilOpCodes.Ret);
+                        c.MarkLabel(proceed);
+                        return true;
+                    },
+                    config: order);
+                if (drawRes.Hook is not null) created.Add(drawRes.Hook);
+            }
+
+            // Skip FancyTileMergeGlobalTile.PostDraw per-tile checks when _TileBlendingRefs is empty.
+            Type? nestedGlobal = target.DeclaringType!.GetNestedType("FancyTileMergeGlobalTile", BindingFlags.NonPublic | BindingFlags.Public);
+            MethodInfo? postDraw = nestedGlobal?.GetMethod("PostDraw",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                null,
+                new[] { typeof(int), typeof(int), typeof(int), typeof(SpriteBatch) },
+                null);
+            if (postDraw is not null)
+            {
+                GuardedHookResult postRes = IlConflictGuard.TryInstallILHook(
+                    "PerfFixes.Calamity.TileBlendEmptyPostDraw",
+                    postDraw,
+                    il =>
+                    {
+                        var c = new ILCursor(il);
+                        ILLabel proceed = c.DefineLabel();
+                        c.Emit(CecilOpCodes.Call, il.Import(isEmptyHelper));
+                        c.Emit(CecilOpCodes.Brfalse, proceed);
+                        c.Emit(CecilOpCodes.Ret);
+                        c.MarkLabel(proceed);
+                        return true;
+                    },
+                    config: order);
+                if (postRes.Hook is not null) created.Add(postRes.Hook);
+            }
+        }
+
         return true;
+    }
+
+    private static bool IsTileBlendRefsEmpty()
+    {
+        Func<bool>? isEmpty = _tileBlendIsEmpty;
+        return isEmpty is not null && isEmpty();
     }
 
     // ---- 8 & 9. PixelationLayers (Luminance + CalamityMod, Android IsContentLost safe) ----

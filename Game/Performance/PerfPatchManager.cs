@@ -293,6 +293,7 @@ public static class PerfPatchManager
             EngineFastPathPatch.OnWorldUnload();
             SimulationAndWorldFastPathPatch.OnWorldUnload();
             GpuBandwidthFastPathPatch.OnWorldUnload();
+            TileDrawBatchPatch.OnWorldUnload();
 
             PerfConfig cfg = CurrentConfig;
             if (!GcTuningPatch.IsInitialized)
@@ -417,6 +418,13 @@ public static class PerfPatchManager
 
     private static void InstallModLifecyclePatches(PerfConfig config, IAndroidBridge? bridge)
     {
+        // Initialize InnoVault inspector first so RenderTargetCachePatch, ParallelAndLockPatch,
+        // GpuBandwidthFastPathPatch, and WorldRenderFastPathPatch can query it during Install().
+        foreach (IDisposable hook in InnoVaultPerfInspector.Install())
+        {
+            RegisterModHook(hook);
+        }
+
         foreach (IDisposable hook in ParticleBudgetPatch.Install(config, () => AdpfPatch.EffectiveThermalPressure))
         {
             RegisterModHook(hook);

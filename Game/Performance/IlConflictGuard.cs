@@ -157,7 +157,8 @@ public static class IlConflictGuard
         string patchName,
         MethodBase? target,
         MethodInfo fastPath,
-        DetourConfig? config = null)
+        DetourConfig? config = null,
+        bool skipIfExternalILHook = true)
     {
         ArgumentNullException.ThrowIfNull(fastPath);
         if (!fastPath.IsStatic)
@@ -204,6 +205,7 @@ public static class IlConflictGuard
                 cursor.Emit(OpCodes.Ret);
                 return true;
             },
+            skipIfExternalILHook: skipIfExternalILHook,
             config: config);
     }
 

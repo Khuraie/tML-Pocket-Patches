@@ -35,6 +35,7 @@ public static class ParticleBudgetPatch
     internal const float LowEndGoreDeactivateMargin = 400f;
     internal const int ThermalWarmDustBudget = 4500;
     internal const int ThermalThrottlingDustBudget = 3000;
+    internal const uint DustFullProbeInterval = 32u;
 
     private delegate void DoUpdateInWorldOrig(Main main, Stopwatch sw);
     private delegate void DoUpdateInWorldHook(DoUpdateInWorldOrig orig, Main main, Stopwatch sw);
@@ -59,6 +60,11 @@ public static class ParticleBudgetPatch
     private static AndroidThermalPressure _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
     private static int _lastObservedActiveDust = -1;
     private static int _dustSpawnedSinceCull;
+    private static int _activeDustHighWater = Main.maxDust;
+    private static int _savedVanillaMaxDustToDraw;
+    private static bool _hasSavedVanillaMaxDustToDraw;
+    private static int _lastAppliedMaxDustToDraw;
+    private static uint _dustProbeCounter;
     private static bool _viewportCacheInitialized;
     private static bool _cachedViewportValid;
     private static bool _cachedHasCamera;
@@ -98,6 +104,10 @@ public static class ParticleBudgetPatch
         _lowEndMargins = config.LowEndCullMargins;
         _getThermalPressure = getThermalPressure;
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
+        _activeDustHighWater = Main.maxDust;
+        _dustProbeCounter = 0u;
+        _hasSavedVanillaMaxDustToDraw = false;
+        _lastAppliedMaxDustToDraw = 0;
 
         try
         {
@@ -400,6 +410,36 @@ public static class ParticleBudgetPatch
             y <= top + height + margin;
     }
 
+    internal static int ComputeSafeMaxDustToDraw(int effectiveBudget, int activeHighWater, int vanillaMaxDustToDraw)
+    {
+        int upper = Math.Clamp(vanillaMaxDustToDraw > 0 ? vanillaMaxDustToDraw : Main.maxDust, PerfConfig.MinDustBudget, Main.maxDust);
+        if (effectiveBudget <= 0 || effectiveBudget >= upper)
+        {
+            return upper;
+        }
+
+        int floor = Math.Max(effectiveBudget, activeHighWater);
+        return Math.Clamp(floor, PerfConfig.MinDustBudget, upper);
+    }
+
+    private static void ApplySafeMaxDustToDraw()
+    {
+        if (!_hasSavedVanillaMaxDustToDraw)
+        {
+            _savedVanillaMaxDustToDraw = Main.maxDustToDraw > 0 ? Main.maxDustToDraw : Main.maxDust;
+            _hasSavedVanillaMaxDustToDraw = true;
+        }
+        else if (_lastAppliedMaxDustToDraw > 0 && Main.maxDustToDraw != _lastAppliedMaxDustToDraw)
+        {
+            // Respect external changes to Main.maxDustToDraw as the new ceiling.
+            _savedVanillaMaxDustToDraw = Main.maxDustToDraw;
+        }
+
+        int desired = ComputeSafeMaxDustToDraw(_effectiveDustBudget, _activeDustHighWater, _savedVanillaMaxDustToDraw);
+        Main.maxDustToDraw = desired;
+        _lastAppliedMaxDustToDraw = desired;
+    }
+
     private static void OnDoUpdateInWorld(DoUpdateInWorldOrig orig, Main main, Stopwatch sw)
     {
         if (!Main.dedServ)
@@ -408,6 +448,28 @@ public static class ParticleBudgetPatch
             int effective = ComputeEffectiveDustBudget(_configuredDustBudget, _thermalStepDownMode, pressure);
             _effectiveDustBudget = effective;
             _budgetCountedThisTick = false;
+
+            if (!_dustCullEnabled && Main.dust is not null &&
+                (_dustProbeCounter++ & (DustFullProbeInterval - 1u)) == 0u)
+            {
+                int limit = Math.Min(Main.dust.Length, Main.maxDust);
+                int highest = -1;
+                int activeCount = 0;
+                for (int i = 0; i < limit; i++)
+                {
+                    if (Main.dust[i]?.active == true)
+                    {
+                        activeCount++;
+                        highest = i;
+                    }
+                }
+                _activeDustHighWater = highest + 1;
+                _lastObservedActiveDust = activeCount;
+                _dustSpawnedSinceCull = 0;
+                _budgetCountedThisTick = true;
+            }
+
+            ApplySafeMaxDustToDraw();
 
             if (!string.Equals(_thermalStepDownMode, PerfConfig.ThermalModeOff, StringComparison.Ordinal) &&
                 pressure != _lastLoggedThermalPressure)
@@ -465,31 +527,66 @@ public static class ParticleBudgetPatch
 
         // Count only on reaching the estimated limit, at most once per world tick.
         // Successful spawns update the upper bound in O(1), including during bursts.
-        if (_effectiveDustBudget is > 0 and < Main.maxDust && Main.dust is not null &&
-            IsDustBudgetFull(Main.dust, _effectiveDustBudget, ref _lastObservedActiveDust,
-                ref _dustSpawnedSinceCull, ref _budgetCountedThisTick))
+        if (_effectiveDustBudget is > 0 and < Main.maxDust && Main.dust is not null)
         {
-            return Main.maxDust;
+            int scanLimit = Math.Clamp(Math.Max(_activeDustHighWater, _effectiveDustBudget), _effectiveDustBudget, Main.maxDust);
+            if (IsDustBudgetFull(Main.dust, _effectiveDustBudget, scanLimit,
+                ref _lastObservedActiveDust, ref _dustSpawnedSinceCull, ref _budgetCountedThisTick, out int highestActive))
+            {
+                if (highestActive >= 0)
+                {
+                    _activeDustHighWater = Math.Max(_activeDustHighWater, highestActive + 1);
+                }
+                return Main.maxDust;
+            }
+            if (highestActive >= 0)
+            {
+                _activeDustHighWater = Math.Min(_activeDustHighWater, highestActive + 1);
+            }
         }
 
         int index = orig(position, width, height, type, speedX, speedY, alpha, newColor, scale);
         if (index < Main.maxDust)
         {
             _dustSpawnedSinceCull++;
+            int nextHighWater = index + 1;
+            if (nextHighWater > _activeDustHighWater)
+            {
+                _activeDustHighWater = nextHighWater;
+                if (_effectiveDustBudget is > 0 and < Main.maxDust && nextHighWater > Main.maxDustToDraw)
+                {
+                    ApplySafeMaxDustToDraw();
+                }
+            }
         }
 
         return index;
     }
 
-    internal static bool IsDustBudgetFull(Dust[] dusts, int budget, ref int observed, ref int spawned, ref bool counted)
+    internal static bool IsDustBudgetFull(Dust[] dusts, int budget, ref int observed, ref int spawned, ref bool counted) =>
+        IsDustBudgetFull(dusts, budget, Main.maxDust, ref observed, ref spawned, ref counted, out _);
+
+    internal static bool IsDustBudgetFull(
+        Dust[] dusts,
+        int budget,
+        int scanLimit,
+        ref int observed,
+        ref int spawned,
+        ref bool counted,
+        out int highestActive)
     {
+        highestActive = -1;
         if (!counted && (observed < 0 || observed + spawned >= budget))
         {
             observed = 0;
-            int limit = Math.Min(dusts.Length, Main.maxDust);
+            int limit = Math.Min(Math.Min(dusts.Length, Main.maxDust), Math.Max(0, scanLimit));
             for (int i = 0; i < limit; i++)
             {
-                if (dusts[i]?.active == true) observed++;
+                if (dusts[i]?.active == true)
+                {
+                    observed++;
+                    highestActive = i;
+                }
             }
             counted = true;
             spawned = 0;
@@ -504,15 +601,20 @@ public static class ParticleBudgetPatch
             !Main.dedServ &&
             Main.dust is not null)
         {
-            int limit = Math.Min(Main.maxDustToDraw, Main.dust.Length);
+            int maxSlots = Math.Min(Main.dust.Length, Main.maxDust);
+            bool fullProbe = (_dustProbeCounter++ & (DustFullProbeInterval - 1u)) == 0u;
+            int scanLimit = fullProbe
+                ? maxSlots
+                : Math.Min(Math.Max(Main.maxDustToDraw, _activeDustHighWater), maxSlots);
             int estimatedActive = _lastObservedActiveDust < 0
-                ? limit
+                ? scanLimit
                 : _lastObservedActiveDust + _dustSpawnedSinceCull;
-            if (ShouldRunPreUpdateDustCull(estimatedActive, limit, Main.GameUpdateCount) &&
+            if ((fullProbe || ShouldRunPreUpdateDustCull(estimatedActive, scanLimit, Main.GameUpdateCount)) &&
                 TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
             {
                 int remainingActive = 0;
-                for (int i = 0; i < limit; i++)
+                int highestActive = -1;
+                for (int i = 0; i < scanLimit; i++)
                 {
                     Dust? d = Main.dust[i];
                     if (d is null || !d.active)
@@ -528,12 +630,18 @@ public static class ParticleBudgetPatch
                     else
                     {
                         remainingActive++;
+                        highestActive = i;
                     }
                 }
 
+                _activeDustHighWater = highestActive + 1;
                 _budgetCountedThisTick = true;
                 _lastObservedActiveDust = remainingActive;
                 _dustSpawnedSinceCull = 0;
+                if (_effectiveDustBudget is > 0 and < Main.maxDust)
+                {
+                    ApplySafeMaxDustToDraw();
+                }
             }
         }
 
@@ -1033,6 +1141,10 @@ public static class ParticleBudgetPatch
 
     private static void ResetState()
     {
+        if (_hasSavedVanillaMaxDustToDraw && Main.maxDustToDraw == _lastAppliedMaxDustToDraw)
+        {
+            Main.maxDustToDraw = _savedVanillaMaxDustToDraw;
+        }
         _configuredDustBudget = 0;
         _effectiveDustBudget = 0;
         _dustCullEnabled = false;
@@ -1043,6 +1155,11 @@ public static class ParticleBudgetPatch
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
         _lastObservedActiveDust = -1;
         _dustSpawnedSinceCull = 0;
+        _activeDustHighWater = Main.maxDust;
+        _savedVanillaMaxDustToDraw = 0;
+        _hasSavedVanillaMaxDustToDraw = false;
+        _lastAppliedMaxDustToDraw = 0;
+        _dustProbeCounter = 0u;
         _viewportCacheInitialized = false;
         _cachedViewportValid = false;
     }
