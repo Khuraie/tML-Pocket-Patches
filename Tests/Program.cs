@@ -88,6 +88,7 @@ internal static class Program
         TestMapSectionFastPathAndDoDrawStopwatches();
         TestPortedExperimentalLiquidAndReplay();
         TestWave0AndWorldPerfOptimizations();
+        TestHookMemoryReloadAndRestore();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -2700,6 +2701,53 @@ internal static class Program
         ilg.Emit(System.Reflection.Emit.OpCodes.Ret);
         var getter = dm.CreateDelegate<Func<SpriteBatch, Array>>();
         RuntimeHelpers.PrepareDelegate(getter);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int HookMemoryReloadTarget(int value) => value + 1;
+
+    private static void TestHookMemoryReloadAndRestore()
+    {
+        MethodInfo target = typeof(Program).GetMethod(nameof(HookMemoryReloadTarget), BindingFlags.Static | BindingFlags.NonPublic)!;
+        PerfConfig trimConfig = new PerfConfig { CompactMemory = false, TrimHookMemory = true };
+        PerfConfig noTrimConfig = new PerfConfig { CompactMemory = false, TrimHookMemory = false };
+
+        // Simulate persistent launcher On_ detour (like AdpfPatch/GcTuningPatch on Main.DoUpdate) with 0 ILHooks.
+        using var persistentDetour = new Hook(target, (Func<Func<int, int>, int, int>)((orig, x) => orig(x) + 10));
+        try
+        {
+            Assert(HookMemoryReloadTarget(5) == 16, "Baseline persistent detour should run before HookMemory trim.");
+
+            // Case 1: End of Load #1 trims IL clones; during Load #2 a mod adds an ILHook while the persistent detour stays active.
+            AssetMemoryPatch.ApplyPostLoad(trimConfig);
+            using (var modIlHook = new ILHook(target, il =>
+            {
+                var c = new ILCursor(il);
+                Assert(c.TryGotoNext(i => i.MatchLdcI4(1)), "Expected ldc.i4.1 in HookMemoryReloadTarget.");
+                c.Next!.OpCode = OpCodes.Ldc_I4_2;
+            }))
+            {
+                Assert(HookMemoryReloadTarget(5) == 17, "ILHook added after TrimHookMemory on a persistent On_-only method must rebuild SourceCloneIl instead of throwing.");
+            }
+
+            // Case 2: Trim again with 0 ILHooks, then ReleaseHookMemory (e.g. TrimHookMemory=false / standalone PerformanceFixes / Shutdown)
+            // disposes _hmRebuildHook; a subsequent ILHook on the live persistent-detour method must still succeed.
+            AssetMemoryPatch.ApplyPostLoad(trimConfig);
+            AssetMemoryPatch.ApplyPostLoad(noTrimConfig);
+            using (var modIlHookAfterRelease = new ILHook(target, il =>
+            {
+                var c = new ILCursor(il);
+                Assert(c.TryGotoNext(i => i.MatchLdcI4(1)), "Expected ldc.i4.1 in HookMemoryReloadTarget after release.");
+                c.Next!.OpCode = OpCodes.Ldc_I4_3;
+            }))
+            {
+                Assert(HookMemoryReloadTarget(5) == 18, "ReleaseHookMemory must restore SourceCloneIl for live On_-only detours before disposing _hmRebuildHook.");
+            }
+        }
+        finally
+        {
+            AssetMemoryPatch.Shutdown();
+        }
     }
 
     private static void Assert(bool condition, string message)
