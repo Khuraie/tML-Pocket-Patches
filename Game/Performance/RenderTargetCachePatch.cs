@@ -1252,15 +1252,31 @@ public static class RenderTargetCachePatch
         return false;
     }
 
-    internal static bool ShouldDiffLightMapOnPresent(bool wallValid, bool bgValid, bool blackValid) =>
-        wallValid || bgValid || blackValid;
+    internal static bool ShouldDiffLightMapOnPresent(
+        bool wallValid,
+        Vector2 wallPos,
+        bool bgValid,
+        Vector2 bgPos,
+        bool blackValid,
+        Vector2 blackPos,
+        Vector2 currentScreenPos) =>
+        (wallValid && wallPos == currentScreenPos) ||
+        (bgValid && bgPos == currentScreenPos) ||
+        (blackValid && blackPos == currentScreenPos);
 
     private static void OnLightingPresent(LightingPresentOrig orig, LightingEngine self)
     {
         bool changed = true;
         if (_hasLightMapDiffAccessors &&
             self is not null &&
-            ShouldDiffLightMapOnPresent(_wallStationaryKey.Valid, _bgStationaryKey.Valid, _blackStationaryKey.Valid))
+            ShouldDiffLightMapOnPresent(
+                _wallStationaryKey.Valid,
+                _wallStationaryKey.ScreenPos,
+                _bgStationaryKey.Valid,
+                _bgStationaryKey.ScreenPos,
+                _blackStationaryKey.Valid,
+                _blackStationaryKey.ScreenPos,
+                Main.screenPosition))
         {
             LightMap? activeMap = LightingActiveMapRef(self);
             LightMap? workingMap = LightingWorkingMapRef(self);

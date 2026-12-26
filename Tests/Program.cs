@@ -422,23 +422,38 @@ internal static class Program
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         fakeGame.IsFixedTimeStep = true;
         accumField.SetValue(fakeGame, TimeSpan.FromMilliseconds(33.3));
-        FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame);
+        Assert(FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame), "Full catch-up debt clear must return true.");
         Assert((TimeSpan)accumField.GetValue(fakeGame)! == TimeSpan.Zero, "Fixed-timestep catch-up debt must be cleared.");
+
+        // Preserve sub-step (<1/60s) fractional carryover when capping runaway catch-up so normal frames never lose time.
+        accumField.SetValue(fakeGame, TimeSpan.FromTicks(100_000L));
+        Assert(!FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame, preserveSubStepRemainder: true),
+            "Sub-step carryover (<16.67 ms) must not be discarded when preserving remainder.");
+        Assert((TimeSpan)accumField.GetValue(fakeGame)! == TimeSpan.FromTicks(100_000L),
+            "Sub-step carryover must remain intact.");
+        accumField.SetValue(fakeGame, TimeSpan.FromTicks(166_667L * 3L + 50_000L));
+        Assert(FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame, preserveSubStepRemainder: true),
+            "Multi-step excess debt (>=16.67 ms) must be trimmed.");
+        Assert((TimeSpan)accumField.GetValue(fakeGame)! == TimeSpan.FromTicks(50_000L),
+            "Trimming excess catch-up debt must preserve sub-step remainder.");
 
         fakeGame.IsFixedTimeStep = false;
         accumField.SetValue(fakeGame, TimeSpan.FromMilliseconds(33.3));
-        FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame);
+        Assert(!FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame), "Non-fixed-timestep Game must return false.");
         Assert((TimeSpan)accumField.GetValue(fakeGame)! == TimeSpan.FromMilliseconds(33.3), "Non-fixed-timestep Game must leave accumulatedElapsedTime untouched.");
 
-        // Cap fixed-step catch-up after 2 updates without a draw only in FrameSkipMode.On + IsFixedTimeStep.
+        // Cap fixed-step catch-up only after MaxFixedStepUpdatesPerDraw (5) updates in FrameSkipMode.On + IsFixedTimeStep
+        // so sub-30 FPS devices keep 60 Hz real-time simulation down to 12 FPS without slow-mo.
         Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(1), "First update in a frame must not cap fixed-step catch-up.");
-        Assert(FrameRate.Patcher.ShouldCapFixedStepCatchUp(2), "Second consecutive update without a draw must clear remaining catch-up debt.");
+        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(2), "Second update (20-30 FPS) must not cap fixed-step catch-up into slow-mo.");
+        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(4), "Fourth update (15 FPS) must not cap fixed-step catch-up into slow-mo.");
+        Assert(FrameRate.Patcher.ShouldCapFixedStepCatchUp(5), "Fifth consecutive update without a draw must cap runaway catch-up debt.");
         Assert(FrameRate.Patcher.ShouldCapFixedStepCatchUp(20), "Runaway catch-up spiral must clear remaining catch-up debt.");
-        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(2, isFixedTimeStep: false, Terraria.Enums.FrameSkipMode.Subtle),
+        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(5, isFixedTimeStep: false, Terraria.Enums.FrameSkipMode.Subtle),
             "FrameSkipMode.Subtle (IsFixedTimeStep=false) must never trigger fixed-step catch-up cap (prevents 0 FPS livelock).");
         Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(20, isFixedTimeStep: true, Terraria.Enums.FrameSkipMode.Subtle),
             "FrameSkipMode.Subtle must never trigger fixed-step catch-up cap even if IsFixedTimeStep were true.");
-        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(2, isFixedTimeStep: false, Terraria.Enums.FrameSkipMode.Off),
+        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(5, isFixedTimeStep: false, Terraria.Enums.FrameSkipMode.Off),
             "FrameSkipMode.Off must never trigger fixed-step catch-up cap.");
 
         // SwappyGL presentation VSync must not latch to Immediate on transient IsFramePacingActive==false.
@@ -546,20 +561,23 @@ internal static class Program
 
     private static void TestDeferredCombatJitPacing()
     {
-        // Active unpaused gameplay must pause deferred JIT completely to avoid CLR JIT/AssemblyResolve stalls.
-        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false)
+        // Primary worker gently throttles leftover combat methods in-world; helper workers and cold methods pause.
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false, allowInWorldThrottle: true)
+               == ModLoadFastPathPatch.DeferredJitPace.Throttle,
+            "Primary worker must gently throttle leftover combat methods during active gameplay.");
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false, allowInWorldThrottle: false)
                == ModLoadFastPathPatch.DeferredJitPace.Pause,
-            "Combat methods must pause during active unpaused gameplay.");
-        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(100, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false)
+            "Helper combat workers must pause during active unpaused gameplay.");
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(100, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false, allowInWorldThrottle: true)
                == ModLoadFastPathPatch.DeferredJitPace.Pause,
             "Cold methods past combatCount must pause during active gameplay.");
-        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: true)
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: true, allowInWorldThrottle: false)
                == ModLoadFastPathPatch.DeferredJitPace.Full,
-            "Paused world resumes deferred JIT at Full pace.");
-        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(100, 100, inGameMenu: true, isModLoaderLoading: false, isGamePaused: false)
+            "Paused world resumes deferred JIT at Full pace for all workers.");
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(100, 100, inGameMenu: true, isModLoaderLoading: false, isGamePaused: false, allowInWorldThrottle: false)
                == ModLoadFastPathPatch.DeferredJitPace.Full,
             "Menu runs at Full background pace.");
-        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: true, isModLoaderLoading: true, isGamePaused: false)
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: true, isModLoaderLoading: true, isGamePaused: false, allowInWorldThrottle: true)
                == ModLoadFastPathPatch.DeferredJitPace.Pause,
             "ModLoader loading must pause deferred trickle.");
         Assert(ModLoadFastPathPatch.ResolveDeferredCombatWorkerCount(2) == 1 &&
@@ -2405,10 +2423,10 @@ internal static class Program
             AdpfPatch.ResolveAdpfTargetFps(60, preferMaxThroughput: true) == 60 &&
             AdpfPatch.ResolveAdpfTargetFps(120, preferMaxThroughput: true) == 120,
             "Uncapped ADPF target must anchor at 120 Hz on all profiles and preserve explicit caps.");
-        Assert(AdpfPatch.ResolveSpikeThresholdNanos(0, 8_333_333L) == 14_000_000L &&
+        Assert(AdpfPatch.ResolveSpikeThresholdNanos(0, 8_333_333L) == (8_333_333L * 85L / 100L) &&
             AdpfPatch.ResolveSpikeThresholdNanos(120, 8_333_333L) == (8_333_333L * 85L / 100L) &&
             AdpfPatch.ResolveSpikeThresholdNanos(60, 16_666_667L) == 14_000_000L,
-            "Uncapped ADPF spike threshold must stay at 14 ms while capped modes preserve 85% budget guard.");
+            "ADPF spike threshold must use 85% of budget capped at 14 ms across uncapped and capped modes.");
 
         // Wave 0 R4: ParticleBudgetPatch safe Main.maxDustToDraw bound & high-water scan.
         Assert(ParticleBudgetPatch.ComputeSafeMaxDustToDraw(1500, 120, 6000) == 1500,
@@ -2548,11 +2566,14 @@ internal static class Program
         lmB[15] = lmA[15];
         Assert(RenderTargetCachePatch.DidLightMapChange(lmArea, new Rectangle(11, 20, 4, 4), lmA, lmB),
             "Shifted lighting area must trigger LightMap diff immediately.");
-        Assert(!RenderTargetCachePatch.ShouldDiffLightMapOnPresent(false, false, false) &&
-            RenderTargetCachePatch.ShouldDiffLightMapOnPresent(true, false, false) &&
-            RenderTargetCachePatch.ShouldDiffLightMapOnPresent(false, true, false) &&
-            RenderTargetCachePatch.ShouldDiffLightMapOnPresent(false, false, true),
-            "OnLightingPresent must skip LightMap SequenceEqual unless at least one stationary target cache is valid.");
+        Vector2 posA = new Vector2(100f, 200f);
+        Vector2 posB = new Vector2(116f, 200f);
+        Assert(!RenderTargetCachePatch.ShouldDiffLightMapOnPresent(false, posA, false, posA, false, posA, posA) &&
+            !RenderTargetCachePatch.ShouldDiffLightMapOnPresent(true, posA, true, posA, true, posA, posB) &&
+            RenderTargetCachePatch.ShouldDiffLightMapOnPresent(true, posA, false, posB, false, posB, posA) &&
+            RenderTargetCachePatch.ShouldDiffLightMapOnPresent(false, posB, true, posA, false, posB, posA) &&
+            RenderTargetCachePatch.ShouldDiffLightMapOnPresent(false, posB, false, posB, true, posA, posA),
+            "OnLightingPresent must skip LightMap SequenceEqual unless a valid stationary target cache matches Main.screenPosition.");
         uint bgH1 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(true, false, true, 0xFF808080u, 3, 1f);
         uint bgH2 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(true, false, false, 0xFF808080u, 3, 1f);
         uint bgH3 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(true, false, true, 0xFF808080u, 4, 1f);

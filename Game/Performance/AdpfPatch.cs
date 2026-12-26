@@ -66,10 +66,11 @@ public static class AdpfPatch
         return activeTargetFps == 0 ? 120 : activeTargetFps;
     }
 
-    internal static long ResolveSpikeThresholdNanos(int activeTargetFps, long budgetNanos) =>
-        activeTargetFps == 0
-            ? SpikeThresholdNanos
-            : Math.Min(SpikeThresholdNanos, budgetNanos * 85 / 100);
+    internal static long ResolveSpikeThresholdNanos(int activeTargetFps, long budgetNanos)
+    {
+        _ = activeTargetFps;
+        return Math.Min(SpikeThresholdNanos, budgetNanos * 85 / 100);
+    }
 
     public static AndroidThermalPressure CurrentThermalPressure =>
         _bridge?.GetThermalPressure() ?? AndroidThermalPressure.Normal;
@@ -249,9 +250,9 @@ public static class AdpfPatch
             _windowMaxNanos = actualNanos;
         }
 
-        // Report every 4th frame (window peak) or immediately on a spike (14 ms uncapped, or
-        // <=85% of budget for capped modes) so ADPF PowerHAL boosts promptly without spamming
-        // per-frame JNI/binder IPC on steady ~9 ms uncapped frames.
+        // Report every 4th frame (window peak) or immediately when >=85% of budget (capped at 14 ms);
+        // on uncapped sessions (~9 ms frames vs 7.08 ms threshold) this sends per-frame hints like 0.2.1.50
+        // so ADPF PowerHAL maintains steady CPU clocks without decaying between 4-frame windows.
         int activeTargetFps = FrameRate.Patcher.ActiveTargetFps;
         int budgetFps = activeTargetFps == 0 ? 120 : activeTargetFps;
         long budgetNanos = (1_000_000_000L + budgetFps / 2) / budgetFps;

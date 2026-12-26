@@ -20,8 +20,9 @@ namespace MobileLauncher.Patches.FrameRate;
 public static class Patcher
 {
     internal const int UnlimitedNativeTargetFps = 240;
-    internal const int MaxFixedStepUpdatesPerDraw = 2;
+    internal const int MaxFixedStepUpdatesPerDraw = 5;
     private const double OneSixtiethSeconds = 1.0 / 60.0;
+    private const long DefaultFixedStepTicks = 166667L;
 
     internal static bool ShouldCapFixedStepCatchUp(
         int updatesSinceLastPresent,
@@ -98,16 +99,35 @@ public static class Patcher
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "accumulatedElapsedTime")]
     private static extern ref TimeSpan GameAccumulatedElapsedTime(Game game);
 
-    internal static void ClearFixedStepCatchUpDebt(Game? game)
+    internal static bool ClearFixedStepCatchUpDebt(Game? game, bool preserveSubStepRemainder = false)
     {
-        if (game != null && game.IsFixedTimeStep)
+        if (game == null || !game.IsFixedTimeStep)
         {
-            ref TimeSpan accumulated = ref GameAccumulatedElapsedTime(game);
-            if (accumulated > TimeSpan.Zero)
-            {
-                accumulated = TimeSpan.Zero;
-            }
+            return false;
         }
+
+        ref TimeSpan accumulated = ref GameAccumulatedElapsedTime(game);
+        if (accumulated <= TimeSpan.Zero)
+        {
+            return false;
+        }
+
+        if (!preserveSubStepRemainder)
+        {
+            accumulated = TimeSpan.Zero;
+            return true;
+        }
+
+        long stepTicks = game.TargetElapsedTime.Ticks > 0L
+            ? game.TargetElapsedTime.Ticks
+            : DefaultFixedStepTicks;
+        if (accumulated.Ticks < stepTicks)
+        {
+            return false;
+        }
+
+        accumulated = TimeSpan.FromTicks(accumulated.Ticks % stepTicks);
+        return true;
     }
 
     internal static void AttachBridge(IAndroidBridge? androidBridge, int frameCap = 120)
@@ -162,16 +182,20 @@ public static class Patcher
                 ShouldCapFixedStepCatchUp(updatesSinceLastPresent, main.IsFixedTimeStep, Main.FrameSkipMode);
             if (fixedStepOn && (breakThirtyFpsLockNextUpdate || capCatchUp))
             {
+                bool forceFullClear = breakThirtyFpsLockNextUpdate;
                 breakThirtyFpsLockNextUpdate = false;
-                if (gameTime != null && gameTime.ElapsedGameTime.TotalSeconds > OneSixtiethSeconds)
+                bool clearedDebt = ClearFixedStepCatchUpDebt(main, preserveSubStepRemainder: !forceFullClear);
+                if (forceFullClear || clearedDebt)
                 {
-                    gameTime = new GameTime(gameTime.TotalGameTime, TimeSpan.FromSeconds(OneSixtiethSeconds), false);
+                    if (gameTime != null && gameTime.ElapsedGameTime.TotalSeconds > OneSixtiethSeconds)
+                    {
+                        gameTime = new GameTime(gameTime.TotalGameTime, TimeSpan.FromSeconds(OneSixtiethSeconds), false);
+                    }
+                    if (Main.UpdateTimeAccumulator > 0.0)
+                    {
+                        Main.UpdateTimeAccumulator = 0.0;
+                    }
                 }
-                if (Main.UpdateTimeAccumulator > 0.0)
-                {
-                    Main.UpdateTimeAccumulator = 0.0;
-                }
-                ClearFixedStepCatchUpDebt(main);
             }
         }
         orig(main, ref gameTime);
