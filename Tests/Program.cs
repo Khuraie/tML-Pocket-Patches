@@ -546,19 +546,30 @@ internal static class Program
 
     private static void TestDeferredCombatJitPacing()
     {
-        // #23: DeferredCombat keeps warming gently during gameplay instead of pausing forever.
+        // Active unpaused gameplay must pause deferred JIT completely to avoid CLR JIT/AssemblyResolve stalls.
         Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false)
-               == ModLoadFastPathPatch.DeferredJitPace.Throttle,
-            "Combat methods must continue in Throttle pace during gameplay.");
+               == ModLoadFastPathPatch.DeferredJitPace.Pause,
+            "Combat methods must pause during active unpaused gameplay.");
         Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(100, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false)
                == ModLoadFastPathPatch.DeferredJitPace.Pause,
             "Cold methods past combatCount must pause during active gameplay.");
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: true)
+               == ModLoadFastPathPatch.DeferredJitPace.Full,
+            "Paused world resumes deferred JIT at Full pace.");
         Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(100, 100, inGameMenu: true, isModLoaderLoading: false, isGamePaused: false)
                == ModLoadFastPathPatch.DeferredJitPace.Full,
             "Menu runs at Full background pace.");
         Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: true, isModLoaderLoading: true, isGamePaused: false)
                == ModLoadFastPathPatch.DeferredJitPace.Pause,
             "ModLoader loading must pause deferred trickle.");
+        Assert(ModLoadFastPathPatch.ResolveDeferredCombatWorkerCount(2) == 1 &&
+               ModLoadFastPathPatch.ResolveDeferredCombatWorkerCount(4) == 2 &&
+               ModLoadFastPathPatch.ResolveDeferredCombatWorkerCount(8) == 3,
+            "Deferred combat worker count must scale cleanly across 2/4/8-core topologies.");
+        Assert(ModLoadFastPathPatch.IsMissingModAssemblyException(new FileNotFoundException("Redemption")) &&
+               ModLoadFastPathPatch.IsMissingModAssemblyException(new Exception("outer", new TypeLoadException("ShardsOfAtheria"))) &&
+               !ModLoadFastPathPatch.IsMissingModAssemblyException(new InvalidOperationException("unrelated")),
+            "Missing optional-mod assembly exceptions must be classified cleanly.");
     }
 
     private static void TestShaderWarmupBudgetAndVulkanCacheThreshold()
@@ -2389,11 +2400,15 @@ internal static class Program
         Assert(AdpfPatch.StepThermalGovernor(0, 0.96f, AndroidThermalPressure.Normal, frameOverBudget: true, ignoreHeadroom: true) == 0 &&
             AdpfPatch.StepThermalGovernor(0, 0.96f, AndroidThermalPressure.Throttling, frameOverBudget: false, ignoreHeadroom: true) == 2,
             "When ignoreHeadroom is true, StepThermalGovernor must follow profile-filtered AndroidThermalPressure.");
-        Assert(AdpfPatch.ResolveAdpfTargetFps(0, preferMaxThroughput: true) == FrameRate.Patcher.UnlimitedNativeTargetFps &&
+        Assert(AdpfPatch.ResolveAdpfTargetFps(0, preferMaxThroughput: true) == 120 &&
             AdpfPatch.ResolveAdpfTargetFps(0, preferMaxThroughput: false) == 120 &&
             AdpfPatch.ResolveAdpfTargetFps(60, preferMaxThroughput: true) == 60 &&
             AdpfPatch.ResolveAdpfTargetFps(120, preferMaxThroughput: true) == 120,
-            "Uncapped ADPF target must resolve to 240 on ultra/max, 120 on standard profiles, and preserve explicit caps.");
+            "Uncapped ADPF target must anchor at 120 Hz on all profiles and preserve explicit caps.");
+        Assert(AdpfPatch.ResolveSpikeThresholdNanos(0, 8_333_333L) == 14_000_000L &&
+            AdpfPatch.ResolveSpikeThresholdNanos(120, 8_333_333L) == (8_333_333L * 85L / 100L) &&
+            AdpfPatch.ResolveSpikeThresholdNanos(60, 16_666_667L) == 14_000_000L,
+            "Uncapped ADPF spike threshold must stay at 14 ms while capped modes preserve 85% budget guard.");
 
         // Wave 0 R4: ParticleBudgetPatch safe Main.maxDustToDraw bound & high-water scan.
         Assert(ParticleBudgetPatch.ComputeSafeMaxDustToDraw(1500, 120, 6000) == 1500,

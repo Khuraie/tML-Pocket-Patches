@@ -105,6 +105,7 @@ public static class RenderTargetCachePatch
     private static bool _blackNeedsNonSubworldGuard;
     private static bool _hasSubworldLibraryMod;
     private static PropertyInfo? _subworldCurrentProp;
+    private static Func<object?>? _subworldCurrentGetter;
     private static FieldInfo? _calamityOnBeforeAllTilesField;
     private static FieldInfo? _calamityOnDrawLayerField;
     private static FieldInfo? _calamityOnDrawLayerLateField;
@@ -1735,6 +1736,7 @@ public static class RenderTargetCachePatch
         _blackNeedsNonSubworldGuard = false;
         _hasSubworldLibraryMod = false;
         _subworldCurrentProp = null;
+        _subworldCurrentGetter = null;
         _calamityOnBeforeAllTilesField = null;
         _calamityOnDrawLayerField = null;
         _calamityOnDrawLayerLateField = null;
@@ -1744,6 +1746,12 @@ public static class RenderTargetCachePatch
             _hasSubworldLibraryMod = true;
             _subworldCurrentProp = subworldMod.Code.GetType("SubworldLibrary.SubworldSystem", false)
                 ?.GetProperty("Current", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            MethodInfo? subworldGetter = _subworldCurrentProp?.GetGetMethod(nonPublic: true);
+            if (subworldGetter is not null && subworldGetter.IsStatic && subworldGetter.GetParameters().Length == 0)
+            {
+                try { _subworldCurrentGetter = (Func<object?>)Delegate.CreateDelegate(typeof(Func<object?>), subworldGetter); }
+                catch { _subworldCurrentGetter = null; }
+            }
         }
 
         static bool HasUnhandledHooks(Type type, string name, Func<string, bool>? allowSource, params Type[] paramTypes)
@@ -1897,6 +1905,13 @@ public static class RenderTargetCachePatch
             return false;
         }
 
+        Func<object?>? getter = _subworldCurrentGetter;
+        if (getter is not null)
+        {
+            try { return getter() is not null; }
+            catch { return true; }
+        }
+
         PropertyInfo? prop = _subworldCurrentProp;
         if (prop is null) return true;
         try { return prop.GetValue(null) is not null; }
@@ -1937,6 +1952,7 @@ public static class RenderTargetCachePatch
         _blackNeedsNonSubworldGuard = false;
         _hasSubworldLibraryMod = false;
         _subworldCurrentProp = null;
+        _subworldCurrentGetter = null;
         _calamityOnBeforeAllTilesField = null;
         _calamityOnDrawLayerField = null;
         _calamityOnDrawLayerLateField = null;

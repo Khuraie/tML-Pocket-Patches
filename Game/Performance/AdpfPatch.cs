@@ -57,10 +57,19 @@ public static class AdpfPatch
         string.Equals(performanceProfile, "ultra", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(performanceProfile, "max", StringComparison.OrdinalIgnoreCase);
 
-    internal static int ResolveAdpfTargetFps(int activeTargetFps, bool preferMaxThroughput = false) =>
+    internal static int ResolveAdpfTargetFps(int activeTargetFps, bool preferMaxThroughput = false)
+    {
+        // Keep uncapped ADPF work targets anchored at 120 Hz (8.33 ms): reporting 240 Hz (4.17 ms)
+        // on 9 ms mid-range mobile frames creates a constant >2x PowerHAL error that elevates SoC
+        // thermal headroom (+0.03-0.04) and accelerates hardware thermal clamping.
+        _ = preferMaxThroughput;
+        return activeTargetFps == 0 ? 120 : activeTargetFps;
+    }
+
+    internal static long ResolveSpikeThresholdNanos(int activeTargetFps, long budgetNanos) =>
         activeTargetFps == 0
-            ? (preferMaxThroughput ? FrameRate.Patcher.UnlimitedNativeTargetFps : 120)
-            : activeTargetFps;
+            ? SpikeThresholdNanos
+            : Math.Min(SpikeThresholdNanos, budgetNanos * 85 / 100);
 
     public static AndroidThermalPressure CurrentThermalPressure =>
         _bridge?.GetThermalPressure() ?? AndroidThermalPressure.Normal;
@@ -240,11 +249,9 @@ public static class AdpfPatch
             _windowMaxNanos = actualNanos;
         }
 
-        // Report every 4th frame (window peak) or immediately on a spike (>=85% of budget, capped at 14 ms)
-        // so ADPF PowerHAL boosts promptly instead of under-clocking on multi-update frames.
-        // Keep the thermal/spike frame budget anchored at <=120 Hz for uncapped sessions so non-ultra
-        // profiles do not trigger premature Warm stepping or 4x hint IPC spam, while ultra/max uncapped
-        // reports the 240 Hz floor target to ADPF PowerHAL.
+        // Report every 4th frame (window peak) or immediately on a spike (14 ms uncapped, or
+        // <=85% of budget for capped modes) so ADPF PowerHAL boosts promptly without spamming
+        // per-frame JNI/binder IPC on steady ~9 ms uncapped frames.
         int activeTargetFps = FrameRate.Patcher.ActiveTargetFps;
         int budgetFps = activeTargetFps == 0 ? 120 : activeTargetFps;
         long budgetNanos = (1_000_000_000L + budgetFps / 2) / budgetFps;
@@ -253,7 +260,7 @@ public static class AdpfPatch
         long smoothed = UpdateSmoothedWorkNanos(Volatile.Read(ref _smoothedFrameNanos), actualNanos);
         Volatile.Write(ref _smoothedFrameNanos, smoothed);
 
-        long spikeThresholdNanos = Math.Min(SpikeThresholdNanos, budgetNanos * 85 / 100);
+        long spikeThresholdNanos = ResolveSpikeThresholdNanos(activeTargetFps, budgetNanos);
         if (++_framesSinceReport < ReportCadenceFrames && _windowMaxNanos < spikeThresholdNanos)
         {
             return;
