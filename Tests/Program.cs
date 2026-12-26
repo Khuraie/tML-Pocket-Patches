@@ -416,10 +416,29 @@ internal static class Program
         FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame);
         Assert((TimeSpan)accumField.GetValue(fakeGame)! == TimeSpan.FromMilliseconds(33.3), "Non-fixed-timestep Game must leave accumulatedElapsedTime untouched.");
 
-        // Cap fixed-step catch-up after 2 updates without a draw so >16.7ms ticks cannot spiral to 20 updates/draw.
+        // Cap fixed-step catch-up after 2 updates without a draw only in FrameSkipMode.On + IsFixedTimeStep.
         Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(1), "First update in a frame must not cap fixed-step catch-up.");
         Assert(FrameRate.Patcher.ShouldCapFixedStepCatchUp(2), "Second consecutive update without a draw must clear remaining catch-up debt.");
         Assert(FrameRate.Patcher.ShouldCapFixedStepCatchUp(20), "Runaway catch-up spiral must clear remaining catch-up debt.");
+        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(2, isFixedTimeStep: false, Terraria.Enums.FrameSkipMode.Subtle),
+            "FrameSkipMode.Subtle (IsFixedTimeStep=false) must never trigger fixed-step catch-up cap (prevents 0 FPS livelock).");
+        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(20, isFixedTimeStep: true, Terraria.Enums.FrameSkipMode.Subtle),
+            "FrameSkipMode.Subtle must never trigger fixed-step catch-up cap even if IsFixedTimeStep were true.");
+        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(2, isFixedTimeStep: false, Terraria.Enums.FrameSkipMode.Off),
+            "FrameSkipMode.Off must never trigger fixed-step catch-up cap.");
+
+        // SwappyGL presentation VSync must not latch to Immediate on transient IsFramePacingActive==false.
+        Assert(FrameRate.Patcher.ShouldUseVsyncForPresentation(frameCap: 120, isFramePacingActive: false, swappyEnabledByEnv: true),
+            "Capped frame rate with Swappy enabled must keep PresentInterval.One across transient pause/surface resets.");
+        Assert(!FrameRate.Patcher.ShouldUseVsyncForPresentation(frameCap: 0, isFramePacingActive: false, swappyEnabledByEnv: true),
+            "Uncapped (frameCap=0) must use PresentInterval.Immediate.");
+        Assert(!FrameRate.Patcher.ShouldUseVsyncForPresentation(frameCap: 120, isFramePacingActive: false, swappyEnabledByEnv: false),
+            "Capped frame rate with Swappy disabled by env must use PresentInterval.Immediate.");
+        Assert(FrameRate.Patcher.IsSwappyEnabledForDriver("1", "0", "OpenGL") &&
+            !FrameRate.Patcher.IsSwappyEnabledForDriver("1", "0", "Vulkan") &&
+            FrameRate.Patcher.IsSwappyEnabledForDriver("1", "1", "Vulkan") &&
+            !FrameRate.Patcher.IsSwappyEnabledForDriver("1", "1", "D3D11"),
+            "IsSwappyEnabledForDriver must honor TML_PERF_SWAPPY_VK=0 on Vulkan/Turnip and disable on D3D11/DXVK.");
     }
 
     private static void TestFullscreenPortraitNormalization()
@@ -2233,8 +2252,8 @@ internal static class Program
                 Assert(precededByUnbind, "Every orig(...) fallback in OnDrawToMapSectionFast must call UnbindBatchedMapTarget first.");
             }
         }
-        Assert(origCalls == 3 && unbindCalls == 4,
-            $"Expected 3 orig fallbacks and 4 UnbindBatchedMapTarget calls (3 fallbacks + SetRenderTarget catch); got orig={origCalls}, unbind={unbindCalls}.");
+        Assert(origCalls == 3 && unbindCalls == 5,
+            $"Expected 3 orig fallbacks and 5 UnbindBatchedMapTarget calls (3 fallbacks + CheckMap guard + SetRenderTarget catch); got orig={origCalls}, unbind={unbindCalls}.");
         Assert(MinimapExportFastPathPatch.VerifyDrawToMapSectionLayout(),
             "VerifyDrawToMapSectionLayout must match real Terraria.Main static/instance field types (enables Wave 4.2 sectionFastPath).");
         foreach (string accessorName in new[] { "MapColorCacheArrayRef", "MapTargetRef", "InitMapRef", "MapSectionTextureRef", "CheckMap" })
@@ -2326,14 +2345,36 @@ internal static class Program
             bridge.Calls[1] == (true, AndroidGameStateMode.GameplayInterruptible),
             "Mod-load exit with active world load must clear Content while keeping GameplayInterruptible loading=true.");
 
-        // Wave 0 R3: ModLoadFastPathPatch.ComputeThrottleSleepMs settling / busy-frame backoff / steady trickle.
-        Assert(ModLoadFastPathPatch.ComputeThrottleSleepMs(1, 16.0, inWorldSettling: true) == 50,
-            "Deferred combat JIT must back off to 50 ms during initial world settle.");
-        Assert(ModLoadFastPathPatch.ComputeThrottleSleepMs(1, 19.5, inWorldSettling: false) == 50,
-            "Deferred combat JIT must back off to 50 ms when LastFrameMs > 18 ms.");
-        Assert(ModLoadFastPathPatch.ComputeThrottleSleepMs(2, 16.5, inWorldSettling: false) == 16 &&
+        // Wave 0 R3 + Wave 2.1: ModLoadFastPathPatch.ComputeThrottleSleepMs batched settle / busy backoff / steady trickle.
+        Assert(ModLoadFastPathPatch.ComputeThrottleSleepMs(4, 16.0, inWorldSettling: true) == 32 &&
+            ModLoadFastPathPatch.ComputeThrottleSleepMs(1, 16.0, inWorldSettling: true) == 0,
+            "Deferred combat JIT must back off to 32 ms every 4 methods during initial world settle.");
+        Assert(ModLoadFastPathPatch.ComputeThrottleSleepMs(4, 19.5, inWorldSettling: false) == 32 &&
+            ModLoadFastPathPatch.ComputeThrottleSleepMs(3, 19.5, inWorldSettling: false) == 0,
+            "Deferred combat JIT must back off to 32 ms every 4 methods when LastFrameMs exceeds busy threshold.");
+        Assert(ModLoadFastPathPatch.ComputeThrottleSleepMs(8, 16.5, inWorldSettling: false) == 8 &&
             ModLoadFastPathPatch.ComputeThrottleSleepMs(3, 16.5, inWorldSettling: false) == 0,
-            "Steady-state deferred combat JIT must sleep 16 ms every 2 methods.");
+            "Steady-state deferred combat JIT must sleep 8 ms every 8 methods.");
+        Assert(ModLoadFastPathPatch.ResolveBusyFrameThresholdMs(60) == 18.0 &&
+            ModLoadFastPathPatch.ResolveBusyFrameThresholdMs(0) == 18.0 &&
+            ModLoadFastPathPatch.ResolveBusyFrameThresholdMs(120) >= 12.0 &&
+            ModLoadFastPathPatch.ResolveBusyFrameThresholdMs(120) < 13.0,
+            "ResolveBusyFrameThresholdMs must keep 18 ms for <=60/uncapped and scale cleanly for 120 FPS caps.");
+
+        // Wave 1.3 + 2.5: AdpfPatch ultra/max thermal governor bypass & uncapped target resolution.
+        Assert(AdpfPatch.ShouldIgnoreHeadroomGovernor("ultra") &&
+            AdpfPatch.ShouldIgnoreHeadroomGovernor("max") &&
+            !AdpfPatch.ShouldIgnoreHeadroomGovernor("high") &&
+            !AdpfPatch.ShouldIgnoreHeadroomGovernor("balanced"),
+            "Only ultra/max profiles should bypass headroom-based thermal governor stepping.");
+        Assert(AdpfPatch.StepThermalGovernor(0, 0.96f, AndroidThermalPressure.Normal, frameOverBudget: true, ignoreHeadroom: true) == 0 &&
+            AdpfPatch.StepThermalGovernor(0, 0.96f, AndroidThermalPressure.Throttling, frameOverBudget: false, ignoreHeadroom: true) == 2,
+            "When ignoreHeadroom is true, StepThermalGovernor must follow profile-filtered AndroidThermalPressure.");
+        Assert(AdpfPatch.ResolveAdpfTargetFps(0, preferMaxThroughput: true) == FrameRate.Patcher.UnlimitedNativeTargetFps &&
+            AdpfPatch.ResolveAdpfTargetFps(0, preferMaxThroughput: false) == 120 &&
+            AdpfPatch.ResolveAdpfTargetFps(60, preferMaxThroughput: true) == 60 &&
+            AdpfPatch.ResolveAdpfTargetFps(120, preferMaxThroughput: true) == 120,
+            "Uncapped ADPF target must resolve to 240 on ultra/max, 120 on standard profiles, and preserve explicit caps.");
 
         // Wave 0 R4: ParticleBudgetPatch safe Main.maxDustToDraw bound & high-water scan.
         Assert(ParticleBudgetPatch.ComputeSafeMaxDustToDraw(1500, 120, 6000) == 1500,
@@ -2409,6 +2450,12 @@ internal static class Program
             "Rows <= worldSurface + 3 must preserve surface seam.");
         Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 100, 1010, 300.0, 4200, 1200),
             "Rows >= maxTilesY - 190 must stay above DrawBackgroundBlackFill's underworld cutoff.");
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 100, 970, 300.0, 4200, 1200, screenHeight: 720, offScreenRange: 192),
+            "Rows inside DrawBackgroundBlackFill's screenHeight+offScreenRange underworld seam (720p: maxTilesY-239) must not cull.");
+        Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 100, 945, 300.0, 4200, 1200, screenHeight: 1080, offScreenRange: 192),
+            "Rows inside DrawBackgroundBlackFill's 1080p underworld seam (maxTilesY-262) must not cull.");
+        Assert(WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 100, 935, 300.0, 4200, 1200, screenHeight: 1080, offScreenRange: 192),
+            "Rows safely above 1080p underworld seam must remain eligible for culling.");
         Assert(!WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 1, 400, 300.0, 4200, 1200),
             "Border columns x <= 1 must stay uncullable for parallax neighbor safety.");
         Assert(WorldRenderFastPathPatch.CanCullDirtBgCoord(false, 0f, false, false, 1f, 1f, 100, 304, 300.0, 4200, 1200),
@@ -2419,6 +2466,15 @@ internal static class Program
         {
             bgIl.Invoke(il => Assert(WorldRenderFastPathPatch.TryPatchDrawBackgroundDirtCull(il),
                 "Main.DrawBackground dirt-layer cull IL pattern must match game IL."));
+        }
+        using (var dstDmd = new MonoMod.Utils.DynamicMethodDefinition(
+            typeof(Terraria.GameContent.Drawing.TileDrawing).GetMethod("DrawSingleTile",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null,
+                new[] { typeof(Terraria.DataStructures.TileDrawInfo), typeof(bool), typeof(int), typeof(Vector2), typeof(Vector2), typeof(int), typeof(int) }, null)!))
+        using (var dstIl = new ILContext(dstDmd.Definition))
+        {
+            dstIl.Invoke(il => Assert(WorldRenderFastPathPatch.TryPatchDarkSingleTileSkip(il),
+                "TileDrawing.DrawSingleTile post-tileLight dark-skip IL pattern must match game IL."));
         }
 
         // Wave A S3: RenderTargetCachePatch stationary target reuse, LightMap diff, bgHash, and wall-crack guards.
@@ -2458,12 +2514,20 @@ internal static class Program
         lmB[15] = lmA[15];
         Assert(RenderTargetCachePatch.DidLightMapChange(lmArea, new Rectangle(11, 20, 4, 4), lmA, lmB),
             "Shifted lighting area must trigger LightMap diff immediately.");
+        Assert(!RenderTargetCachePatch.ShouldDiffLightMapOnPresent(false, false, false) &&
+            RenderTargetCachePatch.ShouldDiffLightMapOnPresent(true, false, false) &&
+            RenderTargetCachePatch.ShouldDiffLightMapOnPresent(false, true, false) &&
+            RenderTargetCachePatch.ShouldDiffLightMapOnPresent(false, false, true),
+            "OnLightingPresent must skip LightMap SequenceEqual unless at least one stationary target cache is valid.");
         uint bgH1 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(true, false, true, 0xFF808080u, 3, 1f);
         uint bgH2 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(true, false, false, 0xFF808080u, 3, 1f);
         uint bgH3 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(true, false, true, 0xFF808080u, 4, 1f);
         uint bgH4 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(true, false, true, 0xFF808080u, 3, 0.9f);
-        Assert(bgH1 != bgH2 && bgH1 != bgH3 && bgH1 != bgH4,
-            "Background stationary hash must distinguish BackgroundEnabled, undergroundBackground, and GlobalBrightness.");
+        uint bgH5 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(0.5f, false, true, 0xFF808080u, 3, 1f, zoneBits: 0u);
+        uint bgH6 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(1.0f, false, true, 0xFF808080u, 3, 1f, zoneBits: 0u);
+        uint bgH7 = RenderTargetCachePatch.ComputeBackgroundStationaryHash(1.0f, false, true, 0xFF808080u, 3, 1f, zoneBits: 1u);
+        Assert(bgH1 != bgH2 && bgH1 != bgH3 && bgH1 != bgH4 && bgH5 != bgH6 && bgH6 != bgH7,
+            "Background stationary hash must distinguish BackgroundEnabled, undergroundBackground, GlobalBrightness, caveParallax value, and zone bits.");
         var hitTile = new HitTile();
         Assert(!RenderTargetCachePatch.HasActiveWallCracks(hitTile),
             "Fresh HitTile must have no active wall cracks.");
@@ -2519,6 +2583,10 @@ internal static class Program
         rx[0] = 777; ry[0] = 888;
         Assert(SimulationAndWorldFastPathPatch.TryMarkRoomTileVisited(777, 888, numRoomTiles: 1, maxRoomTiles: 750, rx, ry),
             "Mismatched numRoomTiles must re-sync from roomX/roomY.");
+        // Same-count reuse: external caller overwrites roomX/roomY keeping identical numRoomTiles.
+        rx[0] = 901; ry[0] = 902;
+        Assert(!SimulationAndWorldFastPathPatch.TryMarkRoomTileVisited(777, 888, numRoomTiles: 1, maxRoomTiles: 750, rx, ry),
+            "Overwritten roomX/roomY with identical numRoomTiles must invalidate stale table via last-entry spot-check.");
         // Fresh scan reset (numRoomTiles == 0).
         Assert(!SimulationAndWorldFastPathPatch.TryMarkRoomTileVisited(777, 888, numRoomTiles: 0, maxRoomTiles: 750, rx, ry),
             "numRoomTiles == 0 must bump generation and clear prior room tiles.");

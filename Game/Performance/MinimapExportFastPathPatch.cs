@@ -615,6 +615,103 @@ internal static class MinimapExportFastPathPatch
         }
 
         Instruction afterLoop = instrs[detailedIdx];
+
+        // Validate that wrapping [loopStartIdx, detailedIdx) in a try/finally produces legal CLR IL
+        // even when external ILHooks have modified Main.DoDraw.
+        for (int k = loopStartIdx; k < detailedIdx; k++)
+        {
+            Instruction ins = instrs[k];
+            if (ins.OpCode == CecilOpCodes.Ret || ins.OpCode == CecilOpCodes.Switch)
+            {
+                return false;
+            }
+
+            Instruction? branchTarget = ins.Operand switch
+            {
+                Instruction t => t,
+                ILLabel lbl => lbl.Target,
+                _ => null,
+            };
+            if (branchTarget is not null && !ReferenceEquals(branchTarget, afterLoop))
+            {
+                int targetIdx = instrs.IndexOf(branchTarget);
+                if (targetIdx < loopStartIdx || targetIdx >= detailedIdx)
+                {
+                    return false;
+                }
+            }
+        }
+
+        foreach (ExceptionHandler eh in il.Body.ExceptionHandlers)
+        {
+            int ehStart = eh.TryStart is not null ? instrs.IndexOf(eh.TryStart) : -1;
+            int ehEnd = eh.HandlerEnd is not null ? instrs.IndexOf(eh.HandlerEnd) : instrs.Count;
+            if (ehStart < 0 || ehEnd < 0)
+            {
+                return false;
+            }
+            bool completelyBefore = ehEnd <= loopStartIdx;
+            bool completelyAfter = ehStart >= detailedIdx;
+            bool completelyInside = ehStart >= loopStartIdx && ehEnd <= detailedIdx;
+            if (!completelyBefore && !completelyAfter && !completelyInside)
+            {
+                return false;
+            }
+        }
+
+        // Reject incoming branches from outside the try region into its interior (loopStartIdx, detailedIdx).
+        for (int k = 0; k < instrs.Count; k++)
+        {
+            if (k >= loopStartIdx && k < detailedIdx)
+            {
+                continue;
+            }
+
+            Instruction ins = instrs[k];
+            if (ins.Operand is Instruction[] switchTargets)
+            {
+                for (int s = 0; s < switchTargets.Length; s++)
+                {
+                    int targetIdx = instrs.IndexOf(switchTargets[s]);
+                    if (targetIdx > loopStartIdx && targetIdx < detailedIdx)
+                    {
+                        return false;
+                    }
+                }
+            }
+            else if (ins.Operand is ILLabel[] switchLabels)
+            {
+                for (int s = 0; s < switchLabels.Length; s++)
+                {
+                    Instruction? t = switchLabels[s].Target;
+                    if (t is not null)
+                    {
+                        int targetIdx = instrs.IndexOf(t);
+                        if (targetIdx > loopStartIdx && targetIdx < detailedIdx)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                Instruction? branchTarget = ins.Operand switch
+                {
+                    Instruction t => t,
+                    ILLabel lbl => lbl.Target,
+                    _ => null,
+                };
+                if (branchTarget is not null)
+                {
+                    int targetIdx = instrs.IndexOf(branchTarget);
+                    if (targetIdx > loopStartIdx && targetIdx < detailedIdx)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
         MethodReference beginBatch = il.Import(typeof(MinimapExportFastPathPatch).GetMethod(
             nameof(BeginMapSectionBatch), BindingFlags.Static | BindingFlags.NonPublic)!);
         MethodReference endBatch = il.Import(typeof(MinimapExportFastPathPatch).GetMethod(
@@ -731,6 +828,19 @@ internal static class MinimapExportFastPathPatch
         int dstX = xStart % texMaxW;
         int dstY = yStart % texMaxH;
 
+        // Unbind before CheckMap whenever the target is not already initialized & ready so
+        // CheckMap/external hooks cannot rebind/recreate targets behind our cached reference.
+        if (_sectionBatchActive &&
+            ((uint)tx >= (uint)initMaps.GetLength(0) ||
+             (uint)ty >= (uint)initMaps.GetLength(1) ||
+             (uint)tx >= (uint)mapTargets.GetLength(0) ||
+             (uint)ty >= (uint)mapTargets.GetLength(1) ||
+             !initMaps[tx, ty] ||
+             mapTargets[tx, ty] is not { IsDisposed: false, IsContentLost: false }))
+        {
+            UnbindBatchedMapTarget();
+        }
+
         if (!CheckMap(self, tx, ty))
         {
             return;
@@ -750,7 +860,7 @@ internal static class MinimapExportFastPathPatch
 
         RenderTarget2D target = mapTargets[tx, ty];
         GraphicsDevice gd = self.GraphicsDevice;
-        if (gd is null || gd.IsDisposed || target is null || target.IsDisposed)
+        if (gd is null || gd.IsDisposed || target is null || target.IsDisposed || target.IsContentLost)
         {
             initMaps[tx, ty] = false;
             return;

@@ -554,6 +554,10 @@ public static class TileDrawBatchPatch
     [ThreadStatic]
     private static bool _solidTileBatchBegun;
 
+    private static bool IsSafeSolidTileBatchDetour(string source) =>
+        source.StartsWith("FargowiltasSouls:FargowiltasSouls.Common.Graphics.Layering.DrawAtLayerSystem.", StringComparison.Ordinal) ||
+        source.StartsWith("FargowiltasSouls:FargowiltasSouls.Common.Graphics.Metaballs.MetaballSystem.", StringComparison.Ordinal);
+
     private static bool TryInstallSolidTileBatchSkip(List<IDisposable> created)
     {
         try
@@ -564,11 +568,24 @@ public static class TileDrawBatchPatch
                 return false;
             }
 
+            IlInspectionResult inspection = IlConflictGuard.Inspect(target);
+            if (inspection.HasExternalILHooks)
+            {
+                return false;
+            }
+            foreach (string src in inspection.ExternalDetourSources)
+            {
+                if (!IsSafeSolidTileBatchDetour(src))
+                {
+                    return false;
+                }
+            }
+
             GuardedHookResult res = IlConflictGuard.TryInstallILHook(
                 "Main.DoDrawTilesSolidEmptyTileBatchSkip",
                 target,
                 TryApplySkipEmptySolidTileBatch,
-                skipIfExternalILHook: false);
+                skipIfExternalILHook: true);
             if (res.Hook is not null)
             {
                 created.Add(res.Hook);
@@ -937,7 +954,7 @@ public static class TileDrawBatchPatch
         bool hasVisual = settings.VisualScanArea.HasValue;
         Rectangle visualRect = hasVisual ? WorldUtils.ClampToWorld(settings.VisualScanArea!.Value) : default;
 
-        bool canUseCache = !_hasGlobalTileNearbyEffects && Liquid.numLiquid == 0;
+        bool canUseCache = !_hasGlobalTileNearbyEffects && Liquid.numLiquid == 0 && RenderTargetCachePatch.IsRoundRobinManaged;
         int tileEpoch = RenderTargetCachePatch.WorldTileMutationEpoch;
         Tilemap tiles = Main.tile;
 

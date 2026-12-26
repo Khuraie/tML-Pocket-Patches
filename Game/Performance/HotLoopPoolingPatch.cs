@@ -198,7 +198,7 @@ public static class HotLoopPoolingPatch
                     "HotLoopPooling.DoDrawStopwatches",
                     PerfPatchManager.Method(typeof(Main), "DoDraw", typeof(GameTime)),
                     TryApplyDoDrawStopwatchPool,
-                    skipIfExternalILHook: false,
+                    skipIfExternalILHook: true,
                     config: endOfChainOrder);
                 if (doDrawSwResult.Hook is not null)
                 {
@@ -308,6 +308,21 @@ public static class HotLoopPoolingPatch
 
     internal static bool TryApplyDoDrawStopwatchPool(ILContext il)
     {
+        // Only patch when Main.DoDraw has exactly the two vanilla Stopwatch allocations
+        // (frame timer + map-section timer) so mod-injected Stopwatches can never alias.
+        int totalMatches = 0;
+        for (int i = 0; i < il.Instrs.Count; i++)
+        {
+            if (il.Instrs[i].MatchNewobj(typeof(Stopwatch)))
+            {
+                totalMatches++;
+            }
+        }
+        if (totalMatches != 2)
+        {
+            return false;
+        }
+
         MethodReference getFrame = il.Import(PerfPatchManager.Method(typeof(HotLoopPoolingPatch), nameof(GetDoDrawFrameStopwatch)));
         MethodReference getMap = il.Import(PerfPatchManager.Method(typeof(HotLoopPoolingPatch), nameof(GetDoDrawMapSectionStopwatch)));
         int replaced = 0;
@@ -324,7 +339,7 @@ public static class HotLoopPoolingPatch
             }
         }
 
-        return replaced > 0;
+        return replaced == 2;
     }
 
     internal static DepthStencilState GetDepthEnabledState() => DepthStencilState.Default;

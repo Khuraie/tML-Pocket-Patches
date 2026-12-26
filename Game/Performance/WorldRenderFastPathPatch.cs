@@ -324,6 +324,13 @@ internal static class WorldRenderFastPathPatch
         }
     }
 
+    private static bool _bgDirtCullAllowed;
+    private static int _bgDirtMinY;
+    private static int _bgDirtMaxY;
+    private static int _bgDirtMaxX;
+    private static bool _bgDirtShowInvisibleWalls;
+    private static bool _bgDirtHasParallax;
+
     private static void OnDrawBackground(DrawBackgroundOrig orig, Main self)
     {
         int[]? bh = Main.backgroundHeight;
@@ -340,7 +347,37 @@ internal static class WorldRenderFastPathPatch
             }
         }
 
-        orig(self);
+        // Hoist subworld/scenario/zoom/visibility checks once per DrawBackground() instead of per dirt tile.
+        bool inSubworldOrScenario = RenderTargetCachePatch.IsInsideSubworldOrUnknown() ||
+            (InnoVaultPerfInspector.CanInspectScenarios && InnoVaultPerfInspector.IsScenarioEnvironmentActive());
+        Vector2 zoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
+        int minY = (int)Main.worldSurface + 3;
+        int maxY = ComputeDirtBgMaxCullY(Main.maxTilesY, Main.screenHeight, Main.offScreenRange);
+        _bgDirtCullAllowed =
+            !Main.drawToScreen &&
+            Main.shimmerAlpha == 0f &&
+            !Main.remixWorld &&
+            !inSubworldOrScenario &&
+            zoom.X >= 1f &&
+            zoom.Y >= 1f &&
+            maxY > minY + 1;
+        if (_bgDirtCullAllowed)
+        {
+            _bgDirtMinY = minY;
+            _bgDirtMaxY = maxY;
+            _bgDirtMaxX = Main.maxTilesX - 2;
+            _bgDirtShowInvisibleWalls = Main.ShouldShowInvisibleWalls();
+            _bgDirtHasParallax = Main.caveParallax != 0f;
+        }
+
+        try
+        {
+            orig(self);
+        }
+        finally
+        {
+            _bgDirtCullAllowed = false;
+        }
     }
 
     // =========================================================================
@@ -522,6 +559,14 @@ internal static class WorldRenderFastPathPatch
         return true;
     }
 
+    internal static int ComputeDirtBgMaxCullY(int maxTilesY, int screenHeight, int offScreenRange)
+    {
+        // Vanilla DrawBackgroundBlackFill stops at world Y = maxTilesY*16 - 2880 - screenHeight.
+        // Subtract offScreenRange + 2 tiles so backgroundTarget panning never exposes an unfilled underworld seam.
+        int bottomMarginTiles = 180 + (Math.Max(0, screenHeight) + Math.Max(0, offScreenRange) + 15) / 16 + 2;
+        return maxTilesY - bottomMarginTiles;
+    }
+
     internal static bool CanCullDirtBgCoord(
         bool drawToScreen,
         float shimmerAlpha,
@@ -533,10 +578,12 @@ internal static class WorldRenderFastPathPatch
         int y,
         double worldSurface,
         int maxTilesX,
-        int maxTilesY)
+        int maxTilesY,
+        int screenHeight = 720,
+        int offScreenRange = 192)
     {
         // DrawBackgroundBlackFill only fills [0..screenWidth, value..value2] under GameViewMatrix,
-        // so zoomed-out cameras (< 1x) or rows near its maxTilesY - 180 bottom cutoff must not cull.
+        // so zoomed-out cameras (< 1x) or rows near its bottom cutoff must not cull.
         if (drawToScreen || shimmerAlpha != 0f || remixWorld || inSubworldOrScenario ||
             zoomX < 1f || zoomY < 1f)
         {
@@ -546,7 +593,7 @@ internal static class WorldRenderFastPathPatch
         // Stay strictly below DrawBackgroundBlackFill's worldSurface + 2 seam and inside 1-tile parallax border.
         return y > (int)worldSurface + 3 &&
             x > 1 && x < maxTilesX - 2 &&
-            y < maxTilesY - 190;
+            y < ComputeDirtBgMaxCullY(maxTilesY, screenHeight, offScreenRange);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -564,21 +611,11 @@ internal static class WorldRenderFastPathPatch
 
     internal static bool ShouldSkipDirtBgTile(int x, int y, Color color)
     {
-        bool inSubworldOrScenario = RenderTargetCachePatch.IsInsideSubworldOrUnknown() ||
-            (InnoVaultPerfInspector.CanInspectScenarios && InnoVaultPerfInspector.IsScenarioEnvironmentActive());
-        Vector2 zoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
-        if (!CanCullDirtBgCoord(
-                Main.drawToScreen,
-                Main.shimmerAlpha,
-                Main.remixWorld,
-                inSubworldOrScenario,
-                zoom.X,
-                zoom.Y,
-                x,
-                y,
-                Main.worldSurface,
-                Main.maxTilesX,
-                Main.maxTilesY))
+        if (!_bgDirtCullAllowed ||
+            y <= _bgDirtMinY ||
+            y >= _bgDirtMaxY ||
+            x <= 1 ||
+            x >= _bgDirtMaxX)
         {
             return false;
         }
@@ -592,13 +629,13 @@ internal static class WorldRenderFastPathPatch
         // Occluded by opaque non-light-transmitting walls (matches cavern layer's !ShouldDrawBackgroundTileAt).
         Tilemap tiles = Main.tile;
         bool[] wallLight = Main.wallLight;
-        bool showInv = Main.ShouldShowInvisibleWalls();
+        bool showInv = _bgDirtShowInvisibleWalls;
         if (WallLightAtFast(tiles, wallLight, x, y, showInv))
         {
             return false;
         }
 
-        if (Main.caveParallax != 0f &&
+        if (_bgDirtHasParallax &&
             (WallLightAtFast(tiles, wallLight, x - 1, y, showInv) ||
              WallLightAtFast(tiles, wallLight, x + 1, y, showInv)))
         {
@@ -1145,6 +1182,10 @@ internal static class WorldRenderFastPathPatch
     private static bool FullTileFast(WallDrawing self, int x, int y)
     {
         Tilemap tileArray = WallDrawingTileArrayRef(self);
+        if (x <= 0 || y < 0 || x >= tileArray.Width - 1 || y >= tileArray.Height)
+        {
+            return false;
+        }
         Tile tile = tileArray[x, y];
         return IsFullOccludingTileFast(
             tileArray,
@@ -1735,6 +1776,7 @@ internal static class WorldRenderFastPathPatch
         return allSame;
     }
 
+    [SkipLocalsInit]
     private static void OnDrawSingleTileSlicedBlock(
         DrawSlicedBlockOrig orig,
         TileDrawing self,
@@ -1773,13 +1815,23 @@ internal static class WorldRenderFastPathPatch
         }
 
         Tile tileCache = drawData.tileCache;
+        bool canCollapseSingleQuad = drawData.tileSpriteEffect == SpriteEffects.None;
+        if (!canCollapseSingleQuad && !tileCache.IsTileFullbright)
+        {
+            orig(self, normalTilePosition, tileX, tileY, drawData);
+            return;
+        }
+
+        const float Inv255 = 1f / 255f;
         ushort typeCache = drawData.typeCache;
-        Vector3 baseLight = tileLightColor.ToVector3();
-        Vector3 tint = drawData.colorTint.ToVector3();
-        bool hasTint = tint.X != 1f || tint.Y != 1f || tint.Z != 1f;
+        Vector3 baseLight = new Vector3(tileLightColor.R * Inv255, tileLightColor.G * Inv255, tileLightColor.B * Inv255);
+        Color colorTint = drawData.colorTint;
+        bool hasTint = (colorTint.PackedValue & 0x00FFFFFFu) != 0x00FFFFFFu;
+        Vector3 tint = hasTint
+            ? new Vector3(colorTint.R * Inv255, colorTint.G * Inv255, colorTint.B * Inv255)
+            : Vector3.One;
         bool isInactive = tileCache.IsActuated;
         bool shouldShine = !isInactive && ShouldTileShineFast(typeCache, tileCache.TileFrameX);
-        bool canCollapseSingleQuad = drawData.tileSpriteEffect == SpriteEffects.None;
 
         if (tileCache.IsTileFullbright)
         {
@@ -1973,25 +2025,11 @@ internal static class WorldRenderFastPathPatch
             }
 
             _plainDarkSkippableTile = mask;
-            MethodInfo skipHelper = typeof(WorldRenderFastPathPatch).GetMethod(
-                nameof(ShouldFastSkipDarkSingleTile), AnyFlags, null, new[] { typeof(TileDrawing), typeof(int), typeof(int) }, null)!;
             var endOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.darktile.end", priority: null);
             GuardedHookResult res = IlConflictGuard.TryInstallILHook(
                 "TileDrawing.DrawSingleTileDarkSkip",
                 drawSingleTile,
-                il =>
-                {
-                    var c = new ILCursor(il);
-                    ILLabel proceed = c.DefineLabel();
-                    c.Emit(CecilOpCodes.Ldarg_0);
-                    c.Emit(CecilOpCodes.Ldarg, 6);
-                    c.Emit(CecilOpCodes.Ldarg, 7);
-                    c.Emit(CecilOpCodes.Call, il.Import(skipHelper));
-                    c.Emit(CecilOpCodes.Brfalse, proceed);
-                    c.Emit(CecilOpCodes.Ret);
-                    c.MarkLabel(proceed);
-                    return true;
-                },
+                TryPatchDarkSingleTileSkip,
                 config: endOrder);
             if (res.Hook is not null)
             {
@@ -2008,6 +2046,36 @@ internal static class WorldRenderFastPathPatch
             Console.WriteLine($"[MobilePerfWorldRender] darkTileSkip skipped: {ex.Message}");
             return false;
         }
+    }
+
+    internal static bool TryPatchDarkSingleTileSkip(ILContext il)
+    {
+        MethodInfo? skipHelper = typeof(WorldRenderFastPathPatch).GetMethod(
+            nameof(ShouldFastSkipDarkSingleTile), AnyFlags, null, new[] { typeof(TileDrawing), typeof(TileDrawInfo) }, null);
+        if (skipHelper is null)
+        {
+            return false;
+        }
+
+        // Inject immediately after `drawData.tileLight = Lighting.GetColor(tileX, tileY);` so lit tiles
+        // never pay duplicate Main.tile or Lighting.GetColor lookups.
+        var c = new ILCursor(il);
+        if (!c.TryGotoNext(
+                MoveType.After,
+                i => i.MatchCall(typeof(Lighting), nameof(Lighting.GetColor)),
+                i => i.MatchStfld(typeof(TileDrawInfo), nameof(TileDrawInfo.tileLight))))
+        {
+            return false;
+        }
+
+        ILLabel proceed = c.DefineLabel();
+        c.Emit(CecilOpCodes.Ldarg_0);
+        c.Emit(CecilOpCodes.Ldarg_1);
+        c.Emit(CecilOpCodes.Call, il.Import(skipHelper));
+        c.Emit(CecilOpCodes.Brfalse, proceed);
+        c.Emit(CecilOpCodes.Ret);
+        c.MarkLabel(proceed);
+        return true;
     }
 
     private static bool TryBuildPlainDarkSkippableTileMask(out bool[] mask)
@@ -2092,29 +2160,29 @@ internal static class WorldRenderFastPathPatch
         }
     }
 
-    private static bool ShouldFastSkipDarkSingleTile(TileDrawing self, int tileX, int tileY)
+    private static bool ShouldFastSkipDarkSingleTile(TileDrawing self, TileDrawInfo drawData)
     {
-        Player? local = TileDrawingLocalPlayerRef(self);
-        if (local is null || local.dangerSense || local.findTreasure || local.biomeSight)
+        // Fast reject for lit tiles (1 integer check; reuses already-fetched drawData.tileLight/tileCache).
+        if ((drawData.tileLight.PackedValue & 0x00FFFFFFu) != 0u)
         {
             return false;
         }
 
-        Tile tile = Main.tile[tileX, tileY];
-        if (tile.IsTileFullbright || tile.WallType == 318 || tile.IsWallFullbright)
-        {
-            return false;
-        }
-
-        ushort type = tile.TileType;
+        ushort type = drawData.typeCache;
         bool[] mask = _plainDarkSkippableTile;
         if ((uint)type >= (uint)mask.Length || !mask[type])
         {
             return false;
         }
 
-        Color light = Lighting.GetColor(tileX, tileY);
-        return (light.PackedValue & 0x00FFFFFFu) == 0u;
+        Tile tile = drawData.tileCache;
+        if (tile.IsTileFullbright || tile.WallType == 318 || tile.IsWallFullbright)
+        {
+            return false;
+        }
+
+        Player? local = TileDrawingLocalPlayerRef(self);
+        return local is not null && !local.dangerSense && !local.findTreasure && !local.biomeSight;
     }
 
     // =========================================================================
@@ -2473,6 +2541,7 @@ internal static class WorldRenderFastPathPatch
 
     private static void ResetState()
     {
+        _bgDirtCullAllowed = false;
         _getScreenDrawArea = null;
         _drawTileLiquidBehind = null;
         _wallGetTileDrawTexture = null;

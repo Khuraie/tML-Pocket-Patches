@@ -193,7 +193,7 @@ public static class ParticleBudgetPatch
                 "ParticleBudget.DoDrawEmptyUiBatches",
                 PerfPatchManager.Method(typeof(Main), "DoDraw", typeof(GameTime)),
                 TryPatchDoDrawEmptyParticleAndTextBatches,
-                skipIfExternalILHook: false);
+                skipIfExternalILHook: true);
             if (emptyUiBatches.Hook is not null)
             {
                 created.Add(emptyUiBatches.Hook);
@@ -541,7 +541,11 @@ public static class ParticleBudgetPatch
             }
             if (highestActive >= 0)
             {
-                _activeDustHighWater = Math.Min(_activeDustHighWater, highestActive + 1);
+                int observedHighWater = highestActive + 1;
+                if (scanLimit >= _activeDustHighWater || observedHighWater > _activeDustHighWater)
+                {
+                    _activeDustHighWater = observedHighWater;
+                }
             }
         }
 
@@ -1027,11 +1031,17 @@ public static class ParticleBudgetPatch
             {
                 if (instrs[k].OpCode == OpCodes.Callvirt &&
                     instrs[k].Operand is MethodReference b &&
-                    b.Name == "Begin" &&
                     b.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch")
                 {
-                    beginIdx = k;
-                    break;
+                    if (b.Name == "End")
+                    {
+                        break;
+                    }
+                    if (b.Name == "Begin")
+                    {
+                        beginIdx = k;
+                        break;
+                    }
                 }
             }
 

@@ -830,7 +830,7 @@ internal static class SimulationAndWorldFastPathPatch
 
     private static void OnFindWaterfalls(FindWaterfallsOrig orig, WaterfallManager self, bool forced)
     {
-        if (forced || Main.gameMenu || Main.dedServ)
+        if (forced || Main.gameMenu || Main.dedServ || Main.netMode == 1 || !RenderTargetCachePatch.IsRoundRobinManaged)
         {
             _wfCacheValid = false;
             orig(self, forced);
@@ -919,6 +919,8 @@ internal static class SimulationAndWorldFastPathPatch
 
     private static void OnPreparePaintForTilesOnScreen(PreparePaintOrig orig, TileDrawing self)
     {
+        // Vanilla PreparePaintForTilesOnScreen exits immediately on non-% 6 ticks; gate before
+        // calling orig so we never cache viewport bounds from a tick where vanilla skipped work.
         if (Main.GameUpdateCount % 6u != 0u)
         {
             return;
@@ -926,7 +928,7 @@ internal static class SimulationAndWorldFastPathPatch
 
         if (Main.gameMenu || Main.dedServ || Main.Camera is null ||
             Main.LocalPlayer is null || Main.LocalPlayer.itemAnimation != 0 ||
-            _paintGetScreenDrawArea is null)
+            _paintGetScreenDrawArea is null || !RenderTargetCachePatch.IsRoundRobinManaged)
         {
             _paintCacheValid = false;
             orig(self);
@@ -972,11 +974,15 @@ internal static class SimulationAndWorldFastPathPatch
         public uint[] Stamps = Array.Empty<uint>();
         public uint Generation;
         public int TrackedRoomTiles = -1;
+        public int LastX;
+        public int LastY;
 
         public void Reset()
         {
             TrackedRoomTiles = -1;
             Generation = 0;
+            LastX = 0;
+            LastY = 0;
             if (Stamps.Length > 0)
             {
                 Array.Clear(Stamps);
@@ -1052,10 +1058,16 @@ internal static class SimulationAndWorldFastPathPatch
                 long k = PackKey(x, y);
                 InsertUnique(k);
                 TrackedRoomTiles = 1;
+                LastX = x;
+                LastY = y;
                 return false;
             }
 
-            if (TrackedRoomTiles != numRoomTiles)
+            bool lastMatches = numRoomTiles <= roomX.Length &&
+                numRoomTiles <= roomY.Length &&
+                roomX[numRoomTiles - 1] == LastX &&
+                roomY[numRoomTiles - 1] == LastY;
+            if (TrackedRoomTiles != numRoomTiles || !lastMatches)
             {
                 AdvanceGeneration();
                 int count = Math.Min(numRoomTiles, Math.Min(roomX.Length, roomY.Length));
@@ -1064,6 +1076,11 @@ internal static class SimulationAndWorldFastPathPatch
                     InsertUnique(PackKey(roomX[i], roomY[i]));
                 }
                 TrackedRoomTiles = numRoomTiles;
+                if (count > 0)
+                {
+                    LastX = roomX[count - 1];
+                    LastY = roomY[count - 1];
+                }
             }
 
             long key = PackKey(x, y);
@@ -1082,6 +1099,8 @@ internal static class SimulationAndWorldFastPathPatch
             Stamps[slot] = gen;
             Keys[slot] = key;
             TrackedRoomTiles = numRoomTiles + 1;
+            LastX = x;
+            LastY = y;
             return false;
         }
     }
@@ -1188,6 +1207,20 @@ internal static class SimulationAndWorldFastPathPatch
                 i => i.OpCode == CecilOpCodes.Stelem_I4))
         {
             return false;
+        }
+
+        // Guard against external mods injecting calls/checks between the visited loop and roomX[numRoomTiles] = x.
+        if (afterLoop.Index <= loopStart.Index || afterLoop.Index - loopStart.Index > 36)
+        {
+            return false;
+        }
+        for (int k = loopStart.Index; k < afterLoop.Index; k++)
+        {
+            Mono.Cecil.Cil.OpCode op = il.Instrs[k].OpCode;
+            if (op == CecilOpCodes.Call || op == CecilOpCodes.Callvirt || op == CecilOpCodes.Calli)
+            {
+                return false;
+            }
         }
 
         ILLabel proceedToStore = afterLoop.MarkLabel();

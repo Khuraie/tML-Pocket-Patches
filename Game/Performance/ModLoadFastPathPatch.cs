@@ -666,17 +666,32 @@ internal static class ModLoadFastPathPatch
         return methodIndex < combatCount ? DeferredJitPace.Throttle : DeferredJitPace.Pause;
     }
 
-    internal const double DeferredJitSettleSeconds = 5.0;
+    internal const double DeferredJitSettleSeconds = 2.0;
     internal const double DeferredJitBusyFrameMs = 18.0;
 
-    internal static int ComputeThrottleSleepMs(int batchDone, double recentFrameMs, bool inWorldSettling)
+    internal static double ResolveBusyFrameThresholdMs(int targetFps)
     {
-        if (inWorldSettling || recentFrameMs > DeferredJitBusyFrameMs)
+        if (targetFps <= 60)
         {
-            return 50;
+            return DeferredJitBusyFrameMs;
         }
 
-        return (batchDone & 1) == 0 ? 16 : 0;
+        double budgetMs = 1000.0 / Math.Min(targetFps, 120);
+        return Math.Max(12.0, budgetMs * 1.45);
+    }
+
+    internal static int ComputeThrottleSleepMs(
+        int batchDone,
+        double recentFrameMs,
+        bool inWorldSettling,
+        double busyFrameMs = DeferredJitBusyFrameMs)
+    {
+        if (inWorldSettling || recentFrameMs > busyFrameMs)
+        {
+            return (batchDone & 3) == 0 ? 32 : 0;
+        }
+
+        return (batchDone & 7) == 0 ? 8 : 0;
     }
 
     private static void StartDeferredJitTrickle(MethodBase[] methods, int combatCount)
@@ -720,7 +735,7 @@ internal static class ModLoadFastPathPatch
                         i,
                         clampedCombatCount,
                         inMenu,
-                        IsModLoaderLoading(),
+                        IsModLoaderLoading() || AdpfPatch.IsLoading,
                         Main.gamePaused);
                     while (pace == DeferredJitPace.Pause)
                     {
@@ -756,7 +771,7 @@ internal static class ModLoadFastPathPatch
                             i,
                             clampedCombatCount,
                             inMenu,
-                            IsModLoaderLoading(),
+                            IsModLoaderLoading() || AdpfPatch.IsLoading,
                             Main.gamePaused);
                     }
 
@@ -785,7 +800,8 @@ internal static class ModLoadFastPathPatch
                     {
                         bool settling = worldEntryTs != 0L &&
                             Stopwatch.GetElapsedTime(worldEntryTs).TotalSeconds < DeferredJitSettleSeconds;
-                        int sleepMs = ComputeThrottleSleepMs(done, FrameStatistics.LastFrameMs, settling);
+                        double busyMs = ResolveBusyFrameThresholdMs(FrameRate.Patcher.ActiveTargetFps);
+                        int sleepMs = ComputeThrottleSleepMs(done, FrameStatistics.LastFrameMs, settling, busyMs);
                         if (sleepMs > 0)
                         {
                             try

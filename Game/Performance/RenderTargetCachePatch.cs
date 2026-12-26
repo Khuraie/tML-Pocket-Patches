@@ -1184,16 +1184,51 @@ public static class RenderTargetCachePatch
         bool backgroundEnabled,
         uint tileColorPacked,
         int undergroundBackground,
-        float globalBrightness)
+        float globalBrightness) =>
+        ComputeBackgroundStationaryHash(
+            hasCaveParallax ? 1f : 0f,
+            showInvisibleWalls,
+            backgroundEnabled,
+            tileColorPacked,
+            undergroundBackground,
+            globalBrightness,
+            zoneBits: 0u);
+
+    internal static uint ComputeBackgroundStationaryHash(
+        float caveParallax,
+        bool showInvisibleWalls,
+        bool backgroundEnabled,
+        uint tileColorPacked,
+        int undergroundBackground,
+        float globalBrightness,
+        uint zoneBits)
     {
-        uint flags = (hasCaveParallax ? 1u : 0u) |
-            (showInvisibleWalls ? 2u : 0u) |
+        uint flags = (showInvisibleWalls ? 2u : 0u) |
             (backgroundEnabled ? 4u : 0u);
         uint h = MixHash(2166136261u, flags);
+        h = MixHash(h, BitConverter.SingleToUInt32Bits(caveParallax));
         h = MixHash(h, tileColorPacked);
         h = MixHash(h, (uint)undergroundBackground);
         h = MixHash(h, BitConverter.SingleToUInt32Bits(globalBrightness));
+        h = MixHash(h, zoneBits);
         return h;
+    }
+
+    private static uint ComputeLocalZoneBits(Player? player)
+    {
+        if (player is null) return 0u;
+        uint bits = 0u;
+        if (player.ZoneSnow) bits |= 1u << 0;
+        if (player.ZoneJungle) bits |= 1u << 1;
+        if (player.ZoneDungeon) bits |= 1u << 2;
+        if (player.ZoneCorrupt) bits |= 1u << 3;
+        if (player.ZoneCrimson) bits |= 1u << 4;
+        if (player.ZoneHallow) bits |= 1u << 5;
+        if (player.ZoneUndergroundDesert) bits |= 1u << 6;
+        if (player.ZoneGlowshroom) bits |= 1u << 7;
+        if (player.ZoneLihzhardTemple) bits |= 1u << 8;
+        if (player.ZoneUnderworldHeight) bits |= 1u << 9;
+        return bits;
     }
 
     internal static bool HasActiveWallCracks(HitTile? hitter)
@@ -1216,20 +1251,30 @@ public static class RenderTargetCachePatch
         return false;
     }
 
+    internal static bool ShouldDiffLightMapOnPresent(bool wallValid, bool bgValid, bool blackValid) =>
+        wallValid || bgValid || blackValid;
+
     private static void OnLightingPresent(LightingPresentOrig orig, LightingEngine self)
     {
         bool changed = true;
-        if (_hasLightMapDiffAccessors && self is not null)
+        if (_hasLightMapDiffAccessors &&
+            self is not null &&
+            ShouldDiffLightMapOnPresent(_wallStationaryKey.Valid, _bgStationaryKey.Valid, _blackStationaryKey.Valid))
         {
             LightMap? activeMap = LightingActiveMapRef(self);
             LightMap? workingMap = LightingWorkingMapRef(self);
             if (activeMap is not null && workingMap is not null)
             {
-                changed = DidLightMapChange(
-                    LightingActiveAreaRef(self),
-                    LightingWorkingAreaRef(self),
-                    LightMapColorsRef(activeMap),
-                    LightMapColorsRef(workingMap));
+                Rectangle activeArea = LightingActiveAreaRef(self);
+                Rectangle workingArea = LightingWorkingAreaRef(self);
+                if (activeMap.Height == activeArea.Height && workingMap.Height == workingArea.Height)
+                {
+                    changed = DidLightMapChange(
+                        activeArea,
+                        workingArea,
+                        LightMapColorsRef(activeMap),
+                        LightMapColorsRef(workingMap));
+                }
             }
         }
 
@@ -1279,13 +1324,15 @@ public static class RenderTargetCachePatch
                 (Main.screenPosition.Y + Main.screenHeight + Main.offScreenRange) < (Main.maxTilesY - 220) * 16f &&
                 IsTargetReady(main.backgroundTarget) &&
                 IsTargetReady(main.backWaterTarget);
+            uint zoneBits = ComputeLocalZoneBits(Main.LocalPlayer);
             uint bgHash = ComputeBackgroundStationaryHash(
-                Main.caveParallax != 0f,
+                Main.caveParallax,
                 Main.ShouldShowInvisibleWalls(),
                 Main.BackgroundEnabled,
                 Main.tileColor.PackedValue,
                 Main.undergroundBackground,
-                Lighting.GlobalBrightness);
+                Lighting.GlobalBrightness,
+                zoneBits);
 
             if (canCacheStationary && _backWaterCleanEmpty && TryReuseStationary(ref _bgStationaryKey, targetReady: true, bgHash))
             {
@@ -1298,12 +1345,13 @@ public static class RenderTargetCachePatch
             if (canCacheStationary && IsTargetReady(main.backgroundTarget) && IsTargetReady(main.backWaterTarget))
             {
                 uint postBgHash = ComputeBackgroundStationaryHash(
-                    Main.caveParallax != 0f,
+                    Main.caveParallax,
                     Main.ShouldShowInvisibleWalls(),
                     Main.BackgroundEnabled,
                     Main.tileColor.PackedValue,
                     Main.undergroundBackground,
-                    Lighting.GlobalBrightness);
+                    Lighting.GlobalBrightness,
+                    ComputeLocalZoneBits(Main.LocalPlayer));
                 RecordStationary(ref _bgStationaryKey, postBgHash);
             }
             else
@@ -1350,8 +1398,10 @@ public static class RenderTargetCachePatch
             !HasActiveWallCracks(localPlayer.hitReplace);
         bool wallTargetReady = IsTargetReady(main.wallTarget);
         uint wallHash = MixHash(
-            Main.ShouldShowInvisibleWalls() ? 1u : 0u,
-            BitConverter.SingleToUInt32Bits(Lighting.GlobalBrightness));
+            MixHash(
+                Main.ShouldShowInvisibleWalls() ? 1u : 0u,
+                BitConverter.SingleToUInt32Bits(Lighting.GlobalBrightness)),
+            BitConverter.SingleToUInt32Bits(Main.gfxQuality));
         if (WorldRenderFastPathPatch.CanTrustAnimatedWallTracking &&
             !WorldRenderFastPathPatch.LastWallsHadAnimated &&
             noWallCracks &&
@@ -1403,8 +1453,10 @@ public static class RenderTargetCachePatch
 
         _blackCleanEmpty = false;
         bool canCacheBlack = Liquid.numLiquid == 0 && Main.shimmerAlpha == 0f && IsTargetReady(main.blackTarget);
+        uint blackFlags = (Main.ShouldShowInvisibleWalls() ? 1u : 0u) |
+            (Terraria.GameContent.Liquid.LiquidEdgeRenderer.Active ? 2u : 0u);
         uint blackHash = MixHash(
-            MixHash(Main.tileColor.PackedValue, Main.ShouldShowInvisibleWalls() ? 1u : 0u),
+            MixHash(Main.tileColor.PackedValue, blackFlags),
             BitConverter.SingleToUInt32Bits(Lighting.GlobalBrightness));
         if (canCacheBlack && TryReuseStationary(ref _blackStationaryKey, targetReady: true, blackHash))
         {
