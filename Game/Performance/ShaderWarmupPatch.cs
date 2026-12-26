@@ -1665,12 +1665,43 @@ internal static class ShaderWarmupPatch
         return 256L * 1024L;
     }
 
+    [DllImport("SDL3", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint SDL_GetGlobalProperties();
+
+    [DllImport("SDL3", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr SDL_GetStringProperty(
+        uint props,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string name,
+        IntPtr defaultValue);
+
+    private static string? TryReadNativeVulkanPipelineCacheLoadedPath()
+    {
+        try
+        {
+            uint props = SDL_GetGlobalProperties();
+            if (props != 0)
+            {
+                IntPtr ptr = SDL_GetStringProperty(props, "tml.gpu.vulkan.pipeline_cache_loaded_path", IntPtr.Zero);
+                if (ptr != IntPtr.Zero)
+                {
+                    return Marshal.PtrToStringUTF8(ptr);
+                }
+            }
+        }
+        catch
+        {
+            // Non-SDL3 host or desktop test runner: fall back to environment variable.
+        }
+
+        return Environment.GetEnvironmentVariable("TML_VULKAN_PIPELINE_CACHE_LOADED_PATH");
+    }
+
     private static bool HasWarmVulkanPipelineCache()
     {
         int loadedMods = Math.Max(0, (ModLoader.Mods?.Length ?? 0) - 1);
         long minWarmCacheBytes = ComputeMinWarmVulkanCacheBytes(loadedMods);
         return HasWarmVulkanPipelineCache(
-            Environment.GetEnvironmentVariable("TML_VULKAN_PIPELINE_CACHE_LOADED_PATH"),
+            TryReadNativeVulkanPipelineCacheLoadedPath(),
             Environment.GetEnvironmentVariable("TML_VULKAN_PIPELINE_CACHE"),
             Environment.GetEnvironmentVariable("TML_ANDROID_CACHE"),
             minWarmCacheBytes);
@@ -1741,7 +1772,11 @@ internal static class ShaderWarmupPatch
         }
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         byte[] header = new byte[VulkanPipelineCacheHeaderBytes];
-        if (fs.Read(header, 0, header.Length) != header.Length)
+        try
+        {
+            fs.ReadExactly(header);
+        }
+        catch (EndOfStreamException)
         {
             return false;
         }
@@ -1762,7 +1797,11 @@ internal static class ShaderWarmupPatch
             return true;
         }
         byte[] payload = new byte[declaredLength];
-        if (fs.Read(payload, 0, payload.Length) != payload.Length)
+        try
+        {
+            fs.ReadExactly(payload);
+        }
+        catch (EndOfStreamException)
         {
             return false;
         }

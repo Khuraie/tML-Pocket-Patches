@@ -728,7 +728,7 @@ internal static class GpuBandwidthFastPathPatch
                 rtBound == _lastRtBound &&
                 _lastViewportHeight == dev.Viewport.Height &&
                 _lastScissorRectangle == dev.ScissorRectangle &&
-                ReferenceEquals(_lastRenderTarget, rtBound
+                ReferenceEquals(_lastRenderTarget, (rtBound && DeviceRenderTargetBindingsRef(dev).Length > 0)
                     ? DeviceRenderTargetBindingsRef(dev)[0].RenderTarget : null) &&
                 rs.CullMode == _lastCullMode &&
                 rs.FillMode == _lastFillMode &&

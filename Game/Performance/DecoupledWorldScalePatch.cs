@@ -137,14 +137,13 @@ internal static class DecoupledWorldScalePatch
         int percent = 100;
         if (int.TryParse(Environment.GetEnvironmentVariable("TML_RENDER_RESOLUTION_PERCENT"), out int parsed))
         {
-            percent = Math.Clamp(parsed, 30, 100);
+            percent = ClampResolutionPercent(parsed);
         }
 
         int uiPercent = 100;
-        if (int.TryParse(Environment.GetEnvironmentVariable("TML_UI_RESOLUTION_PERCENT"), out int parsedUi) &&
-            parsedUi is >= 30 and <= 100)
+        if (int.TryParse(Environment.GetEnvironmentVariable("TML_UI_RESOLUTION_PERCENT"), out int parsedUi))
         {
-            uiPercent = parsedUi;
+            uiPercent = ClampResolutionPercent(parsedUi);
         }
 
         bool fixed1080 = string.Equals(Environment.GetEnvironmentVariable("TML_FIXED_2400_1080"), "1", StringComparison.Ordinal);
@@ -276,6 +275,8 @@ internal static class DecoupledWorldScalePatch
         DisposeTargets();
     }
 
+    internal static int ClampResolutionPercent(int value) => Math.Clamp(value, 30, 100);
+
     internal static float ComputeBaseWorldScale(bool decoupledEnv, bool hasExplicitRes, int percent, int uiPercent = 100)
     {
         if (!decoupledEnv || hasExplicitRes)
@@ -283,8 +284,8 @@ internal static class DecoupledWorldScalePatch
             return 1f;
         }
 
-        int clampedRender = Math.Clamp(percent, 30, 100);
-        int clampedUi = Math.Clamp(uiPercent, 30, 100);
+        int clampedRender = ClampResolutionPercent(percent);
+        int clampedUi = ClampResolutionPercent(uiPercent);
         // BackBuffer is sized to uiPercent (ImportedGameCompatibility): scale the world target by
         // renderPercent / uiPercent so final world resolution matches renderPercent of physical display.
         return clampedRender < clampedUi

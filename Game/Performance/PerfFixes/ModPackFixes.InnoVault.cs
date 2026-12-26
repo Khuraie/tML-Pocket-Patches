@@ -1044,6 +1044,17 @@ internal static class ModPackFixesInnoVault
             Vector2 screenPos = Main.screenPosition;
             float sw = Main.screenWidth;
             float sh = Main.screenHeight;
+            var camera = Main.Camera;
+            if (camera is not null)
+            {
+                Vector2 scaledSize = camera.ScaledSize;
+                if (scaledSize.X > 0f && scaledSize.Y > 0f)
+                {
+                    screenPos = camera.ScaledPosition;
+                    sw = scaledSize.X;
+                    sh = scaledSize.Y;
+                }
+            }
             for (int i = 0; i < count; i++)
             {
                 object? tp = list[i];

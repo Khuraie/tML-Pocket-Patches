@@ -80,6 +80,7 @@ internal static class GcTuningPatch
     private static uint _lastPressureCheckGameTick;
     private static bool _hasPressureCheckGameTick;
     private static long _lastTrimCollectTickMs;
+    private static long _lastCriticalTrimCollectTickMs;
     private static uint _pressureCheckTicks;
 
     internal static bool IsInitialized
@@ -569,6 +570,31 @@ internal static class GcTuningPatch
     internal static bool ShouldCompactOnAndroidMemoryTrim(MemoryTrimAction action, bool safeToCompact) =>
         action == MemoryTrimAction.TrimCritical || safeToCompact;
 
+    internal static bool ShouldRunAndroidMemoryTrimCollect(
+        MemoryTrimAction action,
+        long nowMs,
+        ref long lastTrimTickMs,
+        ref long lastCriticalTrimTickMs)
+    {
+        if (action == MemoryTrimAction.TrimCritical)
+        {
+            if (lastCriticalTrimTickMs != 0 && nowMs - lastCriticalTrimTickMs < TrimMemoryCooldownMs)
+            {
+                return false;
+            }
+            lastCriticalTrimTickMs = nowMs;
+            lastTrimTickMs = nowMs;
+            return true;
+        }
+
+        if (lastTrimTickMs != 0 && nowMs - lastTrimTickMs < TrimMemoryCooldownMs)
+        {
+            return false;
+        }
+        lastTrimTickMs = nowMs;
+        return true;
+    }
+
     internal static void PollAndroidMemoryTrim()
     {
         IAndroidBridge? bridge = _bridge;
@@ -587,11 +613,10 @@ internal static class GcTuningPatch
         }
 
         long now = Environment.TickCount64;
-        if (_lastTrimCollectTickMs != 0 && now - _lastTrimCollectTickMs < TrimMemoryCooldownMs)
+        if (!ShouldRunAndroidMemoryTrimCollect(action, now, ref _lastTrimCollectTickMs, ref _lastCriticalTrimCollectTickMs))
         {
             return;
         }
-        _lastTrimCollectTickMs = now;
 
         long beforeMiB = GC.GetTotalMemory(false) / (1024L * 1024L);
         bool trimmedPools = ShouldTrimPoolsForAndroidMemoryTrim(trimLevel);

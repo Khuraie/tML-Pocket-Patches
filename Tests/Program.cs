@@ -205,6 +205,20 @@ internal static class Program
             "COMPLETE (80) must be TrimCritical.");
         Assert(GcTuningPatch.ShouldTrimPoolsForAndroidMemoryTrim(80),
             "COMPLETE (80) must trim pools.");
+
+        // Wave 4: TrimCritical must bypass a recent TrimNonCritical cooldown, while repeated critical trims stay rate-limited.
+        long lastTrim = 0;
+        long lastCritical = 0;
+        Assert(GcTuningPatch.ShouldRunAndroidMemoryTrimCollect(GcTuningPatch.MemoryTrimAction.TrimNonCritical, 1000, ref lastTrim, ref lastCritical),
+            "Initial TrimNonCritical must run.");
+        Assert(!GcTuningPatch.ShouldRunAndroidMemoryTrimCollect(GcTuningPatch.MemoryTrimAction.TrimNonCritical, 2000, ref lastTrim, ref lastCritical),
+            "Second TrimNonCritical inside cooldown must be throttled.");
+        Assert(GcTuningPatch.ShouldRunAndroidMemoryTrimCollect(GcTuningPatch.MemoryTrimAction.TrimCritical, 2000, ref lastTrim, ref lastCritical),
+            "TrimCritical right after TrimNonCritical must bypass non-critical cooldown.");
+        Assert(!GcTuningPatch.ShouldRunAndroidMemoryTrimCollect(GcTuningPatch.MemoryTrimAction.TrimCritical, 3000, ref lastTrim, ref lastCritical),
+            "Repeated TrimCritical inside critical cooldown must be throttled.");
+        Assert(GcTuningPatch.ShouldRunAndroidMemoryTrimCollect(GcTuningPatch.MemoryTrimAction.TrimCritical, 13_000, ref lastTrim, ref lastCritical),
+            "TrimCritical after cooldown expires must run again.");
     }
 
     private static void TestGcTuningGameplayPressureCadence()
@@ -1396,6 +1410,11 @@ internal static class Program
         Assert(scaled[1].RenderTarget == world && bindings[1].RenderTarget == screen &&
             DecoupledWorldScalePatch.MatchMrtSize(scaled, screen, world) == scaled,
             "Already matching MRT sets require no new array.");
+        Assert(DecoupledWorldScalePatch.ClampResolutionPercent(10) == 30 &&
+            DecoupledWorldScalePatch.ClampResolutionPercent(30) == 30 &&
+            DecoupledWorldScalePatch.ClampResolutionPercent(75) == 75 &&
+            DecoupledWorldScalePatch.ClampResolutionPercent(150) == 100,
+            "UI and render resolution percents must clamp symmetrically to [30, 100].");
         Assert(DecoupledWorldScalePatch.UsesNativeScreenSize(new(1920, 1080), 1920, 1080) &&
             !DecoupledWorldScalePatch.UsesNativeScreenSize(new(960, 540), 1920, 1080) &&
             !DecoupledWorldScalePatch.UsesNativeScreenSize(new(1920, 720), 1920, 1080),

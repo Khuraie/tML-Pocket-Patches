@@ -1083,73 +1083,78 @@ internal static class CalamityPerfPatch
             // Note: particle.Update() may enqueue into particlesToKill, so collect kill set after update loop.
             bool anyDeadByLifetime = false;
             DeadParticlesSet.Clear();
-            for (int i = 0; i < count && i < active.Count; i++)
+            try
             {
-                object? p = active[i];
-                if (p is null)
-                {
-                    anyDeadByLifetime = true;
-                    continue;
-                }
-
-                if (stepDead(p))
-                {
-                    DeadParticlesSet.Add(p);
-                    anyDeadByLifetime = true;
-                }
-            }
-
-            int killCount = toKill.Count;
-            bool hasKills = killCount > 0;
-            if (hasKills)
-            {
-                for (int i = 0; i < killCount && i < toKill.Count; i++)
-                {
-                    object? kp = toKill[i];
-                    if (kp is not null)
-                    {
-                        DeadParticlesSet.Add(kp);
-                    }
-                }
-            }
-
-            if (anyDeadByLifetime || hasKills)
-            {
-                // O(N) compaction of activeParticles (may have grown if Update spawned particles).
-                int totalNow = active.Count;
-                int write = 0;
-                for (int i = 0; i < totalNow; i++)
+                for (int i = 0; i < count && i < active.Count; i++)
                 {
                     object? p = active[i];
-                    if (p is null || DeadParticlesSet.Contains(p))
+                    if (p is null)
                     {
+                        anyDeadByLifetime = true;
                         continue;
                     }
 
-                    if (write != i)
+                    if (stepDead(p))
                     {
-                        active[write] = p;
-                    }
-
-                    write++;
-                }
-
-                for (int i = totalNow - 1; i >= write; i--)
-                {
-                    active.RemoveAt(i);
-                }
-
-                if (DeadParticlesSet.Count > 0)
-                {
-                    CompactBlendDict(_getParticlesToDraw?.Invoke(), DeadParticlesSet);
-                    CompactBlendDict(_getParticlesToDrawPixelated?.Invoke(), DeadParticlesSet);
-                    IDictionary? shaderDict = _getParticlesToDrawCustomShader?.Invoke();
-                    if (shaderDict is not null && shaderDict.Count > 0)
-                    {
-                        CompactShaderDict(shaderDict, DeadParticlesSet);
+                        DeadParticlesSet.Add(p);
+                        anyDeadByLifetime = true;
                     }
                 }
 
+                int killCount = toKill.Count;
+                bool hasKills = killCount > 0;
+                if (hasKills)
+                {
+                    for (int i = 0; i < killCount && i < toKill.Count; i++)
+                    {
+                        object? kp = toKill[i];
+                        if (kp is not null)
+                        {
+                            DeadParticlesSet.Add(kp);
+                        }
+                    }
+                }
+
+                if (anyDeadByLifetime || hasKills)
+                {
+                    // O(N) compaction of activeParticles (may have grown if Update spawned particles).
+                    int totalNow = active.Count;
+                    int write = 0;
+                    for (int i = 0; i < totalNow; i++)
+                    {
+                        object? p = active[i];
+                        if (p is null || DeadParticlesSet.Contains(p))
+                        {
+                            continue;
+                        }
+
+                        if (write != i)
+                        {
+                            active[write] = p;
+                        }
+
+                        write++;
+                    }
+
+                    for (int i = totalNow - 1; i >= write; i--)
+                    {
+                        active.RemoveAt(i);
+                    }
+
+                    if (DeadParticlesSet.Count > 0)
+                    {
+                        CompactBlendDict(_getParticlesToDraw?.Invoke(), DeadParticlesSet);
+                        CompactBlendDict(_getParticlesToDrawPixelated?.Invoke(), DeadParticlesSet);
+                        IDictionary? shaderDict = _getParticlesToDrawCustomShader?.Invoke();
+                        if (shaderDict is not null && shaderDict.Count > 0)
+                        {
+                            CompactShaderDict(shaderDict, DeadParticlesSet);
+                        }
+                    }
+                }
+            }
+            finally
+            {
                 DeadParticlesSet.Clear();
             }
 
