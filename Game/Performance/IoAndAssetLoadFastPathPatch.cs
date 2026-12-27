@@ -1,13 +1,16 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.Numerics;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Arm;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 using Microsoft.Xna.Framework.Graphics;
@@ -51,6 +54,11 @@ internal static class IoAndAssetLoadFastPathPatch
 
     private const int WorldSaveStreamBufferBytes = 128 * 1024;
     private const int RandomAccessReadAheadBytes = 4096;
+    internal const long FourGiBBytes = 4L * 1024L * 1024L * 1024L;
+    internal const int LohThresholdBytes = 85_000;
+    internal const int SharedArrayPoolMaxBucketBytes = 1024 * 1024;
+    internal const long LowRamInFlightLohBudgetBytes = 16L * 1024L * 1024L;
+    internal const long DefaultInFlightLohBudgetBytes = 32L * 1024L * 1024L;
 
     private delegate void InternalSaveWorldOrig(bool useCloudSaving, bool resetTime);
     private delegate void InternalSaveWorldHook(InternalSaveWorldOrig orig, bool useCloudSaving, bool resetTime);
@@ -67,6 +75,13 @@ internal static class IoAndAssetLoadFastPathPatch
     private delegate void LoadModTranslationsOrig(GameCulture culture);
     private delegate void LoadModTranslationsHook(LoadModTranslationsOrig orig, GameCulture culture);
     private delegate List<(string key, string value)> LoadSingleModTranslationsDelegate(TmodFile tModFile, GameCulture culture);
+
+    private delegate void ModLoadAssembliesOrig(object self);
+    private delegate void ModLoadAssembliesHook(ModLoadAssembliesOrig orig, object self);
+    private delegate Assembly ModLoadAssemblyOrig(object self, byte[] code, byte[]? pdb);
+    private delegate Assembly ModLoadAssemblyHook(ModLoadAssemblyOrig orig, object self, byte[] code, byte[]? pdb);
+    private delegate byte[]? TmodGetBytesByNameOrig(TmodFile self, string fileName);
+    private delegate byte[]? TmodGetBytesByNameHook(TmodGetBytesByNameOrig orig, TmodFile self, string fileName);
 
     private static LoadSingleModTranslationsDelegate? _loadSingleModTranslations;
 
@@ -97,13 +112,201 @@ internal static class IoAndAssetLoadFastPathPatch
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "cachedBytes")]
     private static extern ref byte[]? EntryCachedBytesRef(TmodFile.FileEntry entry);
 
-    // ---- #61 RawImgReader accessor ----
+    // ---- #61 RawImgReader accessor & LOH limiter ----
     private static FieldInfo? _rawImgGraphicsDeviceField;
+    private static InFlightLohByteLimiter _sharedRawImgLohLimiter = new(DefaultInFlightLohBudgetBytes);
+
+    // ---- Low-RAM mod .pdb skip ----
+    private static long _cachedPhysicalTotalMemoryBytes = -1L;
+    [ThreadStatic]
+    private static int _modLoadAssembliesDepth;
+    private static int _skippedModPdbCount;
+
+    internal static int ConsumeSkippedModPdbCount() => Interlocked.Exchange(ref _skippedModPdbCount, 0);
+
+    internal static long ParseLinuxMemTotalBytes(string? memInfoContent)
+    {
+        if (string.IsNullOrEmpty(memInfoContent))
+        {
+            return 0L;
+        }
+
+        int lineStart = 0;
+        while (lineStart < memInfoContent.Length)
+        {
+            int lineEnd = memInfoContent.IndexOf('\n', lineStart);
+            if (lineEnd < 0)
+            {
+                lineEnd = memInfoContent.Length;
+            }
+
+            ReadOnlySpan<char> line = memInfoContent.AsSpan(lineStart, lineEnd - lineStart).Trim();
+            if (line.StartsWith("MemTotal:".AsSpan(), StringComparison.Ordinal))
+            {
+                ReadOnlySpan<char> rest = line.Slice("MemTotal:".Length).TrimStart();
+                int digits = 0;
+                while (digits < rest.Length && rest[digits] >= '0' && rest[digits] <= '9')
+                {
+                    digits++;
+                }
+
+                if (digits > 0 &&
+                    long.TryParse(rest.Slice(0, digits), NumberStyles.None, CultureInfo.InvariantCulture, out long value) &&
+                    value > 0)
+                {
+                    ReadOnlySpan<char> unit = rest.Slice(digits).TrimStart();
+                    if (unit.StartsWith("kB".AsSpan(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return value * 1024L;
+                    }
+
+                    if (unit.StartsWith("mB".AsSpan(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return value * 1024L * 1024L;
+                    }
+
+                    return value;
+                }
+                return 0L;
+            }
+
+            lineStart = lineEnd + 1;
+        }
+
+        return 0L;
+    }
+
+    private static long ReadPhysicalTotalMemoryBytes()
+    {
+        long cached = Volatile.Read(ref _cachedPhysicalTotalMemoryBytes);
+        if (cached >= 0L)
+        {
+            return cached;
+        }
+
+        long parsed = 0L;
+        try
+        {
+            if (File.Exists("/proc/meminfo"))
+            {
+                parsed = ParseLinuxMemTotalBytes(File.ReadAllText("/proc/meminfo"));
+            }
+        }
+        catch
+        {
+        }
+
+        Volatile.Write(ref _cachedPhysicalTotalMemoryBytes, parsed);
+        return parsed;
+    }
+
+    internal static bool IsLowRamFourGbOrLess(
+        bool is64BitProcess,
+        long physicalMemoryBytes,
+        bool hasHeapHardLimitEnv,
+        long gcTotalAvailableMemoryBytes)
+    {
+        if (!is64BitProcess)
+        {
+            return true;
+        }
+
+        if (physicalMemoryBytes > 0L)
+        {
+            if (physicalMemoryBytes <= FourGiBBytes)
+            {
+                return true;
+            }
+
+            return hasHeapHardLimitEnv &&
+                gcTotalAvailableMemoryBytes > 0L &&
+                gcTotalAvailableMemoryBytes <= GcTuningPatch.LowRamHeapLimitThresholdBytes;
+        }
+
+        if (hasHeapHardLimitEnv)
+        {
+            return gcTotalAvailableMemoryBytes > 0L &&
+                gcTotalAvailableMemoryBytes <= GcTuningPatch.LowRamHeapLimitThresholdBytes;
+        }
+
+        return gcTotalAvailableMemoryBytes > 0L && gcTotalAvailableMemoryBytes <= FourGiBBytes;
+    }
+
+    private static bool IsCurrentDeviceLowRamFourGbOrLess()
+    {
+        bool hasHardLimit = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DOTNET_GCHeapHardLimit"));
+        return IsLowRamFourGbOrLess(
+            Environment.Is64BitProcess,
+            ReadPhysicalTotalMemoryBytes(),
+            hasHardLimit,
+            GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+    }
+
+    internal static bool ShouldSkipModPdb(
+        string? skipPdbEnv,
+        bool is64BitProcess,
+        long physicalMemoryBytes,
+        bool hasHeapHardLimitEnv,
+        long gcTotalAvailableMemoryBytes)
+    {
+        if (string.Equals(skipPdbEnv, "1", StringComparison.Ordinal) ||
+            string.Equals(skipPdbEnv, "true", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (string.Equals(skipPdbEnv, "0", StringComparison.Ordinal) ||
+            string.Equals(skipPdbEnv, "false", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return IsLowRamFourGbOrLess(
+            is64BitProcess,
+            physicalMemoryBytes,
+            hasHeapHardLimitEnv,
+            gcTotalAvailableMemoryBytes);
+    }
+
+    internal static bool IsPdbEntryName(string? fileName) =>
+        !string.IsNullOrEmpty(fileName) &&
+        fileName.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase);
+
+    internal static long EstimateRawImgLohBytes(int byteCount)
+    {
+        if (byteCount < LohThresholdBytes)
+        {
+            return 0L;
+        }
+
+        if (byteCount <= SharedArrayPoolMaxBucketBytes)
+        {
+            return (long)BitOperations.RoundUpToPowerOf2((uint)byteCount);
+        }
+
+        return byteCount;
+    }
+
+    internal static long ResolveInFlightLohBudgetBytes(bool isLowRam, string? envOverride)
+    {
+        if (!string.IsNullOrWhiteSpace(envOverride) && int.TryParse(envOverride.Trim(), out int mib) && mib > 0)
+        {
+            return Math.Clamp(mib, 4, 128) * 1024L * 1024L;
+        }
+
+        return isLowRam ? LowRamInFlightLohBudgetBytes : DefaultInFlightLohBudgetBytes;
+    }
 
     internal static IReadOnlyList<IDisposable> Install()
     {
         var created = new List<IDisposable>();
         var order = new DetourConfig("app.com.tmlpocket.perf.iofast", priority: 910);
+
+        bool isLowRam = IsCurrentDeviceLowRamFourGbOrLess();
+        long lohBudgetBytes = ResolveInFlightLohBudgetBytes(
+            isLowRam,
+            Environment.GetEnvironmentVariable("TML_RAWIMG_INFLIGHT_LOH_MIB"));
+        _sharedRawImgLohLimiter = new InFlightLohByteLimiter(lohBudgetBytes);
 
         bool worldSaveOk = Environment.GetEnvironmentVariable("TML_NATIVE_WORLD_SAVE") != "1" &&
             TryInstallWorldSaveStream(created, order);
@@ -111,15 +314,23 @@ internal static class IoAndAssetLoadFastPathPatch
         bool rawImgPoolOk = TryInstallRawImgPooling(created, order);
         bool pngSimdOk = TryInstallPngPreMultiplySimd(created, order);
         bool parallelLocOk = TryInstallParallelModTranslations(created, order);
+        bool skipPdbRequested = ShouldSkipModPdb(
+            Environment.GetEnvironmentVariable("TML_SKIP_MOD_PDB"),
+            Environment.Is64BitProcess,
+            ReadPhysicalTotalMemoryBytes(),
+            !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DOTNET_GCHeapHardLimit")),
+            GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+        bool skipPdbOk = skipPdbRequested && TryInstallSkipModPdb(created, order);
 
         if (created.Count > 0)
         {
             Console.WriteLine(
                 $"[MobilePerfIO] Active: streamWorldSave={(worldSaveOk ? "on" : "off")}, " +
                 $"tmodRandomAccess={(tmodRandomAccessOk ? "on" : "off")}, " +
-                $"pooledRawImg={(rawImgPoolOk ? "on" : "off")}, " +
+                $"pooledRawImg={(rawImgPoolOk ? $"on(lohCap={lohBudgetBytes / (1024L * 1024L)}MiB)" : "off")}, " +
                 $"pngPremulSimd={(pngSimdOk ? (AdvSimd.IsSupported ? "on:neon" : "on:scalar-nodiv") : "off")}, " +
-                $"parallelLoc={(parallelLocOk ? "on" : "off")}.");
+                $"parallelLoc={(parallelLocOk ? "on" : "off")}, " +
+                $"skipModPdb={(skipPdbOk ? "on" : "off")}.");
         }
 
         return created;
@@ -653,20 +864,116 @@ internal static class IoAndAssetLoadFastPathPatch
     {
         if (reader is RawImgReader && _rawImgGraphicsDeviceField?.GetValue(reader) is GraphicsDevice gd)
         {
-            orig(self, new PooledRawImgReader(gd), extensions);
+            orig(self, new PooledRawImgReader(gd, _sharedRawImgLohLimiter), extensions);
             return;
         }
 
         orig(self, reader, extensions);
     }
 
+    /// <summary>
+    /// Asynchronous FIFO byte budget gate that caps simultaneous in-flight LOH pixel buffers
+    /// across async <see cref="PooledRawImgReader"/> loads without blocking ThreadPool threads.
+    /// A single oversized texture is always allowed once in-flight usage drains to zero.
+    /// </summary>
+    internal sealed class InFlightLohByteLimiter
+    {
+        private readonly object _gate = new();
+        private readonly long _maxBytes;
+        private readonly Queue<(long Bytes, TaskCompletionSource Waiter)> _waiters = new();
+        private long _inFlightBytes;
+
+        internal InFlightLohByteLimiter(long maxBytes)
+        {
+            _maxBytes = Math.Max(1L, maxBytes);
+        }
+
+        internal long MaxBytes => _maxBytes;
+
+        internal long InFlightBytes
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _inFlightBytes;
+                }
+            }
+        }
+
+        internal ValueTask AcquireAsync(long bytes)
+        {
+            if (bytes <= 0L)
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            lock (_gate)
+            {
+                if (_waiters.Count == 0 && (_inFlightBytes == 0L || _inFlightBytes + bytes <= _maxBytes))
+                {
+                    _inFlightBytes += bytes;
+                    return ValueTask.CompletedTask;
+                }
+
+                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _waiters.Enqueue((bytes, tcs));
+                return new ValueTask(tcs.Task);
+            }
+        }
+
+        internal void Release(long bytes)
+        {
+            if (bytes <= 0L)
+            {
+                return;
+            }
+
+            List<TaskCompletionSource>? toWake = null;
+            lock (_gate)
+            {
+                _inFlightBytes = Math.Max(0L, _inFlightBytes - bytes);
+                while (_waiters.Count > 0)
+                {
+                    (long needed, TaskCompletionSource waiter) = _waiters.Peek();
+                    if (_inFlightBytes == 0L || _inFlightBytes + needed <= _maxBytes)
+                    {
+                        _waiters.Dequeue();
+                        _inFlightBytes += needed;
+                        toWake ??= new List<TaskCompletionSource>(4);
+                        toWake.Add(waiter);
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if (toWake is not null)
+            {
+                for (int i = 0; i < toWake.Count; i++)
+                {
+                    toWake[i].TrySetResult();
+                }
+            }
+        }
+    }
+
     internal sealed class PooledRawImgReader : IAssetReader
     {
         private readonly GraphicsDevice _graphicsDevice;
+        private readonly InFlightLohByteLimiter _lohLimiter;
 
         internal PooledRawImgReader(GraphicsDevice graphicsDevice)
+            : this(graphicsDevice, _sharedRawImgLohLimiter)
+        {
+        }
+
+        internal PooledRawImgReader(GraphicsDevice graphicsDevice, InFlightLohByteLimiter lohLimiter)
         {
             _graphicsDevice = graphicsDevice;
+            _lohLimiter = lohLimiter ?? _sharedRawImgLohLimiter;
         }
 
         public async ValueTask<T> FromStream<T>(Stream stream, MainThreadCreationContext mainThreadCtx) where T : class
@@ -693,9 +1000,18 @@ internal static class IoAndAssetLoadFastPathPatch
             }
 
             int byteCount = (int)byteCountLong;
-            byte[] rented = ArrayPool<byte>.Shared.Rent(byteCount);
+            // Never wait on the main thread (ImmediateLoad): async readers waiting on mainThreadCtx
+            // rely on the main thread to drain transfers and release their in-flight LOH buffers.
+            long lohBytes = Program.IsMainThread ? 0L : EstimateRawImgLohBytes(byteCount);
+            if (lohBytes > 0L)
+            {
+                await _lohLimiter.AcquireAsync(lohBytes).ConfigureAwait(false);
+            }
+
+            byte[]? rented = null;
             try
             {
+                rented = ArrayPool<byte>.Shared.Rent(byteCount);
                 ReadExact(stream, rented.AsSpan(0, byteCount));
                 await mainThreadCtx;
                 var texture = new Texture2D(_graphicsDevice, width, height);
@@ -704,7 +1020,15 @@ internal static class IoAndAssetLoadFastPathPatch
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(rented);
+                if (rented is not null)
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+
+                if (lohBytes > 0L)
+                {
+                    _lohLimiter.Release(lohBytes);
+                }
             }
         }
 
@@ -932,6 +1256,99 @@ internal static class IoAndAssetLoadFastPathPatch
                 SetLocalizedTextValue(instance.GetText(key), value);
             }
         }
+    }
+
+    // =========================================================================
+    // #66: Skip loading mod .pdb debug symbols on <= 4 GB RAM devices
+    // =========================================================================
+
+    private static bool TryInstallSkipModPdb(List<IDisposable> created, DetourConfig order)
+    {
+        try
+        {
+            Type? modLoadContextType = typeof(AssemblyManager).GetNestedType("ModLoadContext", AnyFlags);
+            if (modLoadContextType is null)
+            {
+                return false;
+            }
+
+            bool installedAny = false;
+            MethodInfo? loadAssembly = modLoadContextType.GetMethod(
+                "LoadAssembly",
+                AnyFlags,
+                null,
+                new[] { typeof(byte[]), typeof(byte[]) },
+                null);
+            if (loadAssembly is not null && loadAssembly.ReturnType == typeof(Assembly) && !HasExternalHooks(loadAssembly))
+            {
+                created.Add(new Hook(loadAssembly, (ModLoadAssemblyHook)OnModLoadAssemblySkipPdb, order));
+                installedAny = true;
+            }
+
+            MethodInfo? loadAssemblies = modLoadContextType.GetMethod(
+                "LoadAssemblies",
+                AnyFlags,
+                null,
+                Type.EmptyTypes,
+                null);
+            MethodInfo? getBytes = typeof(TmodFile).GetMethod(
+                nameof(TmodFile.GetBytes),
+                AnyFlags,
+                null,
+                new[] { typeof(string) },
+                null);
+            if (loadAssemblies is not null &&
+                getBytes is not null &&
+                getBytes.ReturnType == typeof(byte[]) &&
+                !HasExternalHooks(loadAssemblies) &&
+                !HasExternalHooks(getBytes))
+            {
+                created.Add(new Hook(loadAssemblies, (ModLoadAssembliesHook)OnModLoadAssembliesScope, order));
+                created.Add(new Hook(getBytes, (TmodGetBytesByNameHook)OnTmodGetBytesSkipPdb, order));
+                installedAny = true;
+            }
+
+            return installedAny;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfIO] skipModPdb skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void OnModLoadAssembliesScope(ModLoadAssembliesOrig orig, object self)
+    {
+        _modLoadAssembliesDepth++;
+        try
+        {
+            orig(self);
+        }
+        finally
+        {
+            _modLoadAssembliesDepth--;
+        }
+    }
+
+    private static byte[]? OnTmodGetBytesSkipPdb(TmodGetBytesByNameOrig orig, TmodFile self, string fileName)
+    {
+        if (_modLoadAssembliesDepth > 0 && IsPdbEntryName(fileName))
+        {
+            Interlocked.Increment(ref _skippedModPdbCount);
+            return null;
+        }
+
+        return orig(self, fileName);
+    }
+
+    private static Assembly OnModLoadAssemblySkipPdb(ModLoadAssemblyOrig orig, object self, byte[] code, byte[]? pdb)
+    {
+        if (pdb is not null)
+        {
+            Interlocked.Increment(ref _skippedModPdbCount);
+        }
+
+        return orig(self, code, null);
     }
 
     // ---- Shared helpers ---------------------------------------------------------------------

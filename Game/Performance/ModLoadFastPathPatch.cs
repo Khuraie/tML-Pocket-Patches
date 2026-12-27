@@ -329,9 +329,11 @@ internal static class ModLoadFastPathPatch
             long modLoadMs = ElapsedMs(startTs);
             long totalFromSessionMs = _sessionStartTimestamp > 0 ? ElapsedMs(_sessionStartTimestamp) : modLoadMs;
             int modCount = Math.Max(0, (ModLoader.Mods?.Length ?? 0) - 1);
+            int skippedPdb = IoAndAssetLoadFastPathPatch.ConsumeSkippedModPdbCount();
+            string pdbSuffix = skippedPdb > 0 ? $", skippedPdb={skippedPdb}" : string.Empty;
             RecordPerfLine(
                 $"[MobilePerfLoad] ModLoader.Load #{seq} finished in {modLoadMs} ms " +
-                $"(mods={modCount}, splash={_splashCompletedMs} ms, startupTotal={totalFromSessionMs} ms).");
+                $"(mods={modCount}, splash={_splashCompletedMs} ms, startupTotal={totalFromSessionMs} ms{pdbSuffix}).");
             FlushPerfLog();
 
             MethodBase[]? deferred = Interlocked.Exchange(ref _pendingDeferredMethods, null);

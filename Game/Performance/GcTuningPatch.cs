@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Runtime;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
 using MobileLauncher.Bootstrap.Platform;
 using MonoMod.RuntimeDetour;
 using Terraria;
@@ -67,12 +69,45 @@ internal static class GcTuningPatch
     private const long MinEmergencyHeapFloorBytes = 384L * 1024L * 1024L;
     private const long MaxEmergencyHeapFloorBytes = 6144L * 1024L * 1024L;
 
+    internal readonly record struct MapTargetKeepBounds(int MinX, int MaxX, int MinY, int MaxY)
+    {
+        internal static readonly MapTargetKeepBounds None = new(1, 0, 1, 0);
+
+        internal bool Contains(int tx, int ty) =>
+            tx >= MinX && tx <= MaxX && ty >= MinY && ty <= MaxY;
+    }
+
+    private const BindingFlags MapFieldFlags =
+        BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+    private static readonly bool HasMapTargetLayout =
+        typeof(Main).GetField("mapTarget", MapFieldFlags) is { IsStatic: false } mapTargetField &&
+        mapTargetField.FieldType == typeof(RenderTarget2D[,]) &&
+        typeof(Main).GetField("initMap", MapFieldFlags) is { IsStatic: true } initMapField &&
+        initMapField.FieldType == typeof(bool[,]);
+
+    private static readonly FieldInfo? MapWasContentLostField = ResolveStaticField("mapWasContentLost", typeof(bool[,]));
+    private static readonly FieldInfo? MapOverlayScaleField = ResolveStaticField("mapOverlayScale", typeof(float));
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "mapTarget")]
+    private static extern ref RenderTarget2D[,]? MapTargetRef(Main main);
+
+    [UnsafeAccessor(UnsafeAccessorKind.StaticField, Name = "initMap")]
+    private static extern ref bool[,]? InitMapRef(Main? main);
+
+    private static FieldInfo? ResolveStaticField(string name, Type expectedType)
+    {
+        FieldInfo? field = typeof(Main).GetField(name, MapFieldFlags);
+        return field is { IsStatic: true } && field.FieldType == expectedType ? field : null;
+    }
+
     private static readonly List<IDisposable> Hooks = new();
     private static readonly object SyncLock = new();
     private static IAndroidBridge? _bridge;
     private static volatile bool _inActiveGameplay;
     private static bool _wasInMenu = true;
     private static bool _latencyModeSupported = true;
+    private static bool _sustainedLowLatencyAllowed = true;
     private static long _lastCollectTickMs;
     private static long _lastCompactCollectTickMs;
     private static long _lastCollectHeapBytes;
@@ -82,6 +117,8 @@ internal static class GcTuningPatch
     private static long _lastTrimCollectTickMs;
     private static long _lastCriticalTrimCollectTickMs;
     private static uint _pressureCheckTicks;
+    private static bool[,]? _trimmedMapTargets;
+    private static bool _hasTrimmedMapTargets;
 
     internal static bool IsInitialized
     {
@@ -94,7 +131,18 @@ internal static class GcTuningPatch
         }
     }
 
-    public static int Initialize(IAndroidBridge? bridge = null)
+    internal static bool IsSustainedLowLatencyEnabled
+    {
+        get
+        {
+            lock (SyncLock)
+            {
+                return Hooks.Count > 0 && _latencyModeSupported && _sustainedLowLatencyAllowed;
+            }
+        }
+    }
+
+    public static int Initialize(IAndroidBridge? bridge = null, bool allowSustainedLowLatency = true)
     {
         lock (SyncLock)
         {
@@ -104,6 +152,7 @@ internal static class GcTuningPatch
             }
             if (Hooks.Count > 0)
             {
+                ConfigureSustainedLowLatencyLocked(allowSustainedLowLatency);
                 return 0;
             }
         }
@@ -119,7 +168,7 @@ internal static class GcTuningPatch
             createdHooks.Add(new Hook(Method(typeof(WorldGen), "SaveAndQuitCallBack", typeof(object)), (Action<SaveAndQuitOrig, object>)OnSaveAndQuit));
             createdHooks.Add(new Hook(Method(typeof(NPC), "checkDead"), (CheckDeadHook)OnNpcCheckDead));
 
-            bool allowSustainedLowLatency = !GCSettings.IsServerGC && ShouldUseSustainedLowLatency(
+            bool latencyModeSupported = !GCSettings.IsServerGC && ShouldUseSustainedLowLatency(
                 Environment.GetEnvironmentVariable("TML_PERFORMANCE_PROFILE"),
                 Environment.GetEnvironmentVariable("DOTNET_GCConserveMemory"),
                 Environment.Is64BitProcess,
@@ -131,17 +180,21 @@ internal static class GcTuningPatch
                 createdHooks.Clear();
                 _inActiveGameplay = false;
                 _wasInMenu = true;
-                _latencyModeSupported = allowSustainedLowLatency;
+                _latencyModeSupported = latencyModeSupported;
+                _sustainedLowLatencyAllowed = allowSustainedLowLatency;
                 _lastCollectTickMs = 0;
                 _lastCompactCollectTickMs = 0;
                 _lastCollectHeapBytes = 0;
                 _lastPressureCheckTickMs = 0;
                 _lastPressureCheckGameTick = 0;
                 _hasPressureCheckGameTick = false;
+                _trimmedMapTargets = null;
+                _hasTrimmedMapTargets = false;
             }
 
             Console.WriteLine(
-                $"[MobilePerfGC] Ready: serverGC={GCSettings.IsServerGC}, initialLatency={GCSettings.LatencyMode}, sustainedLowLatencySupported={_latencyModeSupported}.");
+                $"[MobilePerfGC] Ready: serverGC={GCSettings.IsServerGC}, initialLatency={GCSettings.LatencyMode}, " +
+                $"sustainedLowLatencySupported={latencyModeSupported}, sustainedLowLatencyEnabled={latencyModeSupported && allowSustainedLowLatency}.");
             return 0;
         }
         catch (Exception ex)
@@ -157,6 +210,37 @@ internal static class GcTuningPatch
         }
     }
 
+    internal static void ConfigureSustainedLowLatency(bool allowed)
+    {
+        lock (SyncLock)
+        {
+            if (Hooks.Count == 0)
+            {
+                return;
+            }
+
+            ConfigureSustainedLowLatencyLocked(allowed);
+        }
+    }
+
+    private static void ConfigureSustainedLowLatencyLocked(bool allowed)
+    {
+        if (_sustainedLowLatencyAllowed == allowed)
+        {
+            return;
+        }
+
+        _sustainedLowLatencyAllowed = allowed;
+        if (!allowed)
+        {
+            RestoreInteractiveLocked("config-disabled");
+        }
+        else if (_inActiveGameplay)
+        {
+            EnterSustainedLowLatencyLocked();
+        }
+    }
+
     internal static void Shutdown()
     {
         List<IDisposable> toDispose;
@@ -167,9 +251,12 @@ internal static class GcTuningPatch
             Hooks.Clear();
             _inActiveGameplay = false;
             _wasInMenu = true;
+            _sustainedLowLatencyAllowed = true;
             _lastPressureCheckTickMs = 0;
             _lastPressureCheckGameTick = 0;
             _hasPressureCheckGameTick = false;
+            _trimmedMapTargets = null;
+            _hasTrimmedMapTargets = false;
         }
 
         foreach (IDisposable hook in toDispose)
@@ -210,6 +297,7 @@ internal static class GcTuningPatch
     {
         bool hadLoadedMods = (ModLoader.Mods?.Length ?? 0) > 1;
         RestoreInteractive("mod-unload");
+        ClearTrimmedMapTargetTracking();
         bool result = orig();
         if (!Main.dedServ && hadLoadedMods)
         {
@@ -224,6 +312,11 @@ internal static class GcTuningPatch
         if (Main.dedServ)
         {
             return;
+        }
+
+        if (_hasTrimmedMapTargets)
+        {
+            MaybeRestoreVisibleTrimmedMapTargets();
         }
 
         bool inMenu = Main.gameMenu;
@@ -308,6 +401,7 @@ internal static class GcTuningPatch
 
     private static void OnFinishPlayWorld(FinishPlayWorldOrig orig)
     {
+        ClearTrimmedMapTargetTracking();
         orig();
         if (!Main.dedServ)
         {
@@ -318,6 +412,7 @@ internal static class GcTuningPatch
     private static void OnSaveAndQuit(SaveAndQuitOrig orig, object threadContext)
     {
         RestoreInteractive("world-exit");
+        ClearTrimmedMapTargetTracking();
         orig(threadContext);
         if (!Main.dedServ)
         {
@@ -358,7 +453,7 @@ internal static class GcTuningPatch
 
     private static void EnterSustainedLowLatencyLocked()
     {
-        if (!_latencyModeSupported || GCSettings.LatencyMode == GCLatencyMode.SustainedLowLatency)
+        if (!_sustainedLowLatencyAllowed || !_latencyModeSupported || GCSettings.LatencyMode == GCLatencyMode.SustainedLowLatency)
         {
             return;
         }
@@ -379,7 +474,7 @@ internal static class GcTuningPatch
         lock (SyncLock)
         {
             _inActiveGameplay = false;
-            if (!_latencyModeSupported || GCSettings.LatencyMode == GCLatencyMode.Batch)
+            if (!_sustainedLowLatencyAllowed || !_latencyModeSupported || GCSettings.LatencyMode == GCLatencyMode.Batch)
             {
                 return;
             }
@@ -405,6 +500,11 @@ internal static class GcTuningPatch
         }
 
         GCMemoryInfo info = GC.GetGCMemoryInfo();
+        if (info.TotalAvailableMemoryBytes > 0 && info.TotalAvailableMemoryBytes <= LowRamHeapLimitThresholdBytes)
+        {
+            return true;
+        }
+
         if (info.HeapSizeBytes >= ComputeEmergencyHeapFloorBytes(info.TotalAvailableMemoryBytes))
         {
             return true;
@@ -442,6 +542,26 @@ internal static class GcTuningPatch
     }
 
     internal const long LowRamHeapLimitThresholdBytes = 1280L * 1024L * 1024L;
+
+    internal static bool ResolveEffectiveSustainedLowLatency(
+        bool configEnabled,
+        bool isServerGc,
+        string? performanceProfile,
+        string? conserveMemoryEnv,
+        bool is64BitProcess,
+        long totalAvailableMemoryBytes)
+    {
+        if (!configEnabled || isServerGc)
+        {
+            return false;
+        }
+
+        return ShouldUseSustainedLowLatency(
+            performanceProfile,
+            conserveMemoryEnv,
+            is64BitProcess,
+            totalAvailableMemoryBytes);
+    }
 
     internal static bool ShouldUseSustainedLowLatency(string? performanceProfile, string? conserveMemoryEnv) =>
         ShouldUseSustainedLowLatency(
@@ -625,12 +745,17 @@ internal static class GcTuningPatch
             TrimManagedPools();
         }
 
+        if (trimmedPools || action == MemoryTrimAction.TrimCritical)
+        {
+            TrimOffscreenMapTargets();
+        }
+
         if (action == MemoryTrimAction.TrimCritical)
         {
             RenderTargetCachePatch.ReleaseIdleCachedTargetsHint();
             bool compact = ShouldCompactOnAndroidMemoryTrim(action, safeToCompact);
             // Final LMKD warning: briefly drop SustainedLowLatency so Gen2+LOH compaction actually frees memory.
-            bool restoreLowLatency = compact && !safeToCompact && _latencyModeSupported &&
+            bool restoreLowLatency = compact && !safeToCompact && _sustainedLowLatencyAllowed && _latencyModeSupported &&
                 GCSettings.LatencyMode == GCLatencyMode.SustainedLowLatency;
             if (restoreLowLatency)
             {
@@ -707,6 +832,342 @@ internal static class GcTuningPatch
         {
             PerfFixes.TextureAheadPatch.Trim();
         }
+
+        if (cfg.TrimHookMemory && !PerfPatchManager.HasStandalonePerformanceFixesMod())
+        {
+            PerfFixes.AssetMemoryPatch.TrimHookMemoryIncremental(force: true);
+        }
+    }
+
+    private static void ClearTrimmedMapTargetTracking()
+    {
+        _hasTrimmedMapTargets = false;
+        _trimmedMapTargets = null;
+    }
+
+    internal static MapTargetKeepBounds ComputeVisibleMapTargetBounds(
+        bool inGameMenu,
+        bool mapEnabled,
+        int mapStyle,
+        bool mapFullscreen,
+        Vector2 mapFullscreenPos,
+        float mapFullscreenScale,
+        Vector2 playerCenterTiles,
+        int screenWidth,
+        int screenHeight,
+        int miniMapWidth,
+        int miniMapHeight,
+        float miniMapScale,
+        float overlayScale,
+        int texMaxWidth,
+        int texMaxHeight,
+        int targetCountX,
+        int targetCountY)
+    {
+        if (targetCountX <= 0 || targetCountY <= 0 || texMaxWidth <= 0 || texMaxHeight <= 0 || inGameMenu || !mapEnabled)
+        {
+            return MapTargetKeepBounds.None;
+        }
+
+        Vector2 centerTiles;
+        float halfW;
+        float halfH;
+        if (mapFullscreen)
+        {
+            float scale = MathF.Max(0.1f, mapFullscreenScale);
+            centerTiles = mapFullscreenPos;
+            halfW = (Math.Max(1, screenWidth) * 0.5f) / scale + 64f;
+            halfH = (Math.Max(1, screenHeight) * 0.5f) / scale + 64f;
+        }
+        else if (mapStyle == 0)
+        {
+            return MapTargetKeepBounds.None;
+        }
+        else if (mapStyle == 1)
+        {
+            float scale = MathF.Max(0.25f, miniMapScale);
+            int mmW = miniMapWidth > 0 ? miniMapWidth : 240;
+            int mmH = miniMapHeight > 0 ? miniMapHeight : 240;
+            centerTiles = playerCenterTiles;
+            halfW = (mmW * 0.5f) / scale + 128f;
+            halfH = (mmH * 0.5f) / scale + 128f;
+        }
+        else
+        {
+            float scale = MathF.Max(0.5f, overlayScale);
+            centerTiles = playerCenterTiles;
+            halfW = (Math.Max(1, screenWidth) * 0.5f) / scale + 128f;
+            halfH = (Math.Max(1, screenHeight) * 0.5f) / scale + 128f;
+        }
+
+        int minX = Math.Clamp((int)MathF.Floor((centerTiles.X - halfW) / texMaxWidth), 0, targetCountX - 1);
+        int maxX = Math.Clamp((int)MathF.Floor((centerTiles.X + halfW) / texMaxWidth), 0, targetCountX - 1);
+        int minY = Math.Clamp((int)MathF.Floor((centerTiles.Y - halfH) / texMaxHeight), 0, targetCountY - 1);
+        int maxY = Math.Clamp((int)MathF.Floor((centerTiles.Y + halfH) / texMaxHeight), 0, targetCountY - 1);
+        return new MapTargetKeepBounds(minX, maxX, minY, maxY);
+    }
+
+    internal static int TrimOffscreenMapTargetsCore(
+        RenderTarget2D[,] mapTargets,
+        bool[,] initMaps,
+        bool[,]? mapWasContentLost,
+        ref bool[,]? trimmedFlags,
+        MapTargetKeepBounds keep,
+        bool trackForRestore,
+        out long freedBytes,
+        Action<RenderTarget2D>? disposeTarget = null)
+    {
+        freedBytes = 0L;
+        int countX = Math.Min(mapTargets.GetLength(0), initMaps.GetLength(0));
+        int countY = Math.Min(mapTargets.GetLength(1), initMaps.GetLength(1));
+        if (countX <= 0 || countY <= 0)
+        {
+            return 0;
+        }
+
+        int lostX = mapWasContentLost?.GetLength(0) ?? 0;
+        int lostY = mapWasContentLost?.GetLength(1) ?? 0;
+        if (trackForRestore &&
+            (trimmedFlags is null || trimmedFlags.GetLength(0) != countX || trimmedFlags.GetLength(1) != countY))
+        {
+            trimmedFlags = new bool[countX, countY];
+        }
+
+        int trimmedCount = 0;
+        for (int tx = 0; tx < countX; tx++)
+        {
+            for (int ty = 0; ty < countY; ty++)
+            {
+                if (keep.Contains(tx, ty))
+                {
+                    continue;
+                }
+
+                RenderTarget2D? target = mapTargets[tx, ty];
+                if (target is null)
+                {
+                    if (initMaps[tx, ty])
+                    {
+                        initMaps[tx, ty] = false;
+                    }
+                    continue;
+                }
+
+                if (target.IsDisposed)
+                {
+                    mapTargets[tx, ty] = null;
+                    initMaps[tx, ty] = false;
+                    continue;
+                }
+
+                try
+                {
+                    long approxBytes = (long)Math.Max(0, target.Width) * Math.Max(0, target.Height) * 4L;
+                    if (disposeTarget is not null)
+                    {
+                        disposeTarget(target);
+                    }
+                    else
+                    {
+                        target.Dispose();
+                    }
+                    mapTargets[tx, ty] = null;
+                    initMaps[tx, ty] = false;
+                    if (mapWasContentLost is not null && tx < lostX && ty < lostY)
+                    {
+                        mapWasContentLost[tx, ty] = true;
+                    }
+
+                    if (trackForRestore && trimmedFlags is not null)
+                    {
+                        trimmedFlags[tx, ty] = true;
+                    }
+
+                    freedBytes += approxBytes;
+                    trimmedCount++;
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        return trimmedCount;
+    }
+
+    internal static bool HasTrimmedMapTargetInBounds(bool[,]? trimmedFlags, MapTargetKeepBounds visible)
+    {
+        if (trimmedFlags is null || visible.MinX > visible.MaxX || visible.MinY > visible.MaxY)
+        {
+            return false;
+        }
+
+        int maxX = Math.Min(visible.MaxX, trimmedFlags.GetLength(0) - 1);
+        int maxY = Math.Min(visible.MaxY, trimmedFlags.GetLength(1) - 1);
+        for (int tx = Math.Max(0, visible.MinX); tx <= maxX; tx++)
+        {
+            for (int ty = Math.Max(0, visible.MinY); ty <= maxY; ty++)
+            {
+                if (trimmedFlags[tx, ty])
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static MapTargetKeepBounds ComputeCurrentVisibleMapTargetBounds(int countX, int countY)
+    {
+        Vector2 playerCenterTiles;
+        Player? player = Main.LocalPlayer;
+        if (player is not null && player.active)
+        {
+            playerCenterTiles = player.Center * (1f / 16f);
+        }
+        else
+        {
+            playerCenterTiles = (Main.screenPosition + new Vector2(Main.screenWidth * 0.5f, Main.screenHeight * 0.5f)) * (1f / 16f);
+        }
+
+        float overlayScale = MapOverlayScaleField?.GetValue(null) is float overlay ? overlay : 1f;
+        return ComputeVisibleMapTargetBounds(
+            Main.gameMenu,
+            Main.mapEnabled,
+            Main.mapStyle,
+            Main.mapFullscreen,
+            Main.mapFullscreenPos,
+            Main.mapFullscreenScale,
+            playerCenterTiles,
+            Main.screenWidth,
+            Main.screenHeight,
+            Main.miniMapWidth,
+            Main.miniMapHeight,
+            Main.MapScale,
+            overlayScale,
+            Main.textureMaxWidth,
+            Main.textureMaxHeight,
+            countX,
+            countY);
+    }
+
+    internal static int TrimOffscreenMapTargets()
+    {
+        if (Main.dedServ || !Program.IsMainThread || !HasMapTargetLayout)
+        {
+            return 0;
+        }
+
+        Main? main = Main.instance;
+        if (main is null || (!Main.gameMenu && (Main.clearMap || Main.loadMap)))
+        {
+            return 0;
+        }
+
+        RenderTarget2D[,]? mapTargets = MapTargetRef(main);
+        bool[,]? initMaps = InitMapRef(null);
+        if (mapTargets is null || initMaps is null)
+        {
+            return 0;
+        }
+
+        int countX = Math.Min(mapTargets.GetLength(0), initMaps.GetLength(0));
+        int countY = Math.Min(mapTargets.GetLength(1), initMaps.GetLength(1));
+        if (countX <= 0 || countY <= 0)
+        {
+            return 0;
+        }
+
+        MinimapExportFastPathPatch.UnbindBatchedMapTarget();
+        bool[,]? mapWasContentLost = MapWasContentLostField?.GetValue(null) as bool[,];
+        MapTargetKeepBounds keep = ComputeCurrentVisibleMapTargetBounds(countX, countY);
+        bool trackForRestore = !Main.gameMenu;
+        int trimmed = TrimOffscreenMapTargetsCore(
+            mapTargets,
+            initMaps,
+            mapWasContentLost,
+            ref _trimmedMapTargets,
+            keep,
+            trackForRestore,
+            out long freedBytes);
+
+        if (trimmed > 0)
+        {
+            if (trackForRestore)
+            {
+                _hasTrimmedMapTargets = true;
+            }
+            else
+            {
+                ClearTrimmedMapTargetTracking();
+            }
+
+            Console.WriteLine(
+                $"[MobilePerfGC] Trimmed {trimmed} offscreen Main.mapTarget tile(s) (~{freedBytes / (1024L * 1024L)} MiB).");
+        }
+
+        return trimmed;
+    }
+
+    private static void MaybeRestoreVisibleTrimmedMapTargets()
+    {
+        if (Main.gameMenu)
+        {
+            ClearTrimmedMapTargetTracking();
+            return;
+        }
+
+        if (Main.refreshMap || Main.loadMap || Main.clearMap)
+        {
+            ClearTrimmedMapTargetTracking();
+            return;
+        }
+
+        if (!Main.mapEnabled || (!Main.mapFullscreen && Main.mapStyle == 0))
+        {
+            return;
+        }
+
+        if (!Main.mapFullscreen && (_pressureCheckTicks & 0x7) != 0)
+        {
+            return;
+        }
+
+        bool[,]? trimmedFlags = _trimmedMapTargets;
+        if (trimmedFlags is null)
+        {
+            _hasTrimmedMapTargets = false;
+            return;
+        }
+
+        MapTargetKeepBounds visible = ComputeCurrentVisibleMapTargetBounds(
+            trimmedFlags.GetLength(0),
+            trimmedFlags.GetLength(1));
+        if (!HasTrimmedMapTargetInBounds(trimmedFlags, visible))
+        {
+            return;
+        }
+
+        if (MapWasContentLostField?.GetValue(null) is bool[,] mapWasContentLost)
+        {
+            int limX = Math.Min(trimmedFlags.GetLength(0), mapWasContentLost.GetLength(0));
+            int limY = Math.Min(trimmedFlags.GetLength(1), mapWasContentLost.GetLength(1));
+            for (int tx = 0; tx < limX; tx++)
+            {
+                for (int ty = 0; ty < limY; ty++)
+                {
+                    if (trimmedFlags[tx, ty])
+                    {
+                        mapWasContentLost[tx, ty] = true;
+                    }
+                }
+            }
+        }
+
+        Main.refreshMap = true;
+        ClearTrimmedMapTargetTracking();
+        Console.WriteLine("[MobilePerfGC] Restoring trimmed Main.mapTarget tile(s) entering view.");
     }
 
     private static void RequestSafeBoundaryCollect(string reason, bool force, bool compact = false, bool trimPools = true)
