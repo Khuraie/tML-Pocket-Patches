@@ -763,32 +763,8 @@ internal static class ModPackFixesCalamity
                     config: order);
                 if (drawRes.Hook is not null) created.Add(drawRes.Hook);
             }
-
-            // Skip FancyTileMergeGlobalTile.PostDraw per-tile checks when _TileBlendingRefs is empty.
-            Type? nestedGlobal = target.DeclaringType!.GetNestedType("FancyTileMergeGlobalTile", BindingFlags.NonPublic | BindingFlags.Public);
-            MethodInfo? postDraw = nestedGlobal?.GetMethod("PostDraw",
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-                null,
-                new[] { typeof(int), typeof(int), typeof(int), typeof(SpriteBatch) },
-                null);
-            if (postDraw is not null)
-            {
-                GuardedHookResult postRes = IlConflictGuard.TryInstallILHook(
-                    "PerfFixes.Calamity.TileBlendEmptyPostDraw",
-                    postDraw,
-                    il =>
-                    {
-                        var c = new ILCursor(il);
-                        ILLabel proceed = c.DefineLabel();
-                        c.Emit(CecilOpCodes.Call, il.Import(isEmptyHelper));
-                        c.Emit(CecilOpCodes.Brfalse, proceed);
-                        c.Emit(CecilOpCodes.Ret);
-                        c.MarkLabel(proceed);
-                        return true;
-                    },
-                    config: order);
-                if (postRes.Hook is not null) created.Add(postRes.Hook);
-            }
+            // Do not guard FancyTileMergeGlobalTile.PostDraw with ConcurrentDictionary.IsEmpty:
+            // IsEmpty calls AcquireAllLocks() when empty, causing 6-18ms RenderTiles stalls across thousands of tiles.
         }
 
         return true;

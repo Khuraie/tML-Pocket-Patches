@@ -649,7 +649,7 @@ internal static class ModLoadFastPathPatch
         bool inGameMenu,
         bool isModLoaderLoading,
         bool isGamePaused,
-        bool allowInWorldThrottle = true)
+        bool allowInWorldThrottle = false)
     {
         if (isModLoaderLoading)
         {
@@ -661,8 +661,8 @@ internal static class ModLoadFastPathPatch
             return DeferredJitPace.Full;
         }
 
-        // Only worker 0 gently finishes leftover combat methods in-world at Lowest priority;
-        // helper workers and cold methods pause during active unpaused gameplay.
+        // Active unpaused gameplay pauses deferred JIT by default so CoreCLR JIT locks and
+        // background CPU bursts don't regress frame pacing; menu and pause screens warm at Full pace.
         if (allowInWorldThrottle && methodIndex < combatCount)
         {
             return DeferredJitPace.Throttle;
@@ -733,13 +733,12 @@ internal static class ModLoadFastPathPatch
                 return false;
             }
 
-            // Pause only during ModLoader reload/load; keep running during single-threaded world load
-            // while Main.gameMenu is true so parallel menu workers finish combat JIT before world entry.
+            // Pause during ModLoader load and world load so menu JIT workers don't contend with loading.
             pace = ComputeDeferredJitPace(
                 methodIndex,
                 combatCount,
                 Main.gameMenu,
-                IsModLoaderLoading(),
+                IsModLoaderLoading() || AdpfPatch.IsLoading,
                 Main.gamePaused,
                 allowInWorldThrottle);
             if (pace != DeferredJitPace.Pause)
@@ -836,7 +835,7 @@ internal static class ModLoadFastPathPatch
                             if (!WaitWhileDeferredJitPaused(
                                 0,
                                 clampedCombatCount,
-                                allowInWorldThrottle: isPrimaryWorker,
+                                allowInWorldThrottle: false,
                                 ref nextCombatIndex,
                                 stopWhenCombatIndexReached: isPrimaryWorker ? 0 : clampedCombatCount,
                                 ct,

@@ -562,10 +562,13 @@ internal static class Program
 
     private static void TestDeferredCombatJitPacing()
     {
-        // Primary worker gently throttles leftover combat methods in-world; helper workers and cold methods pause.
+        // Active unpaused gameplay pauses deferred JIT by default; explicit opt-in throttle still works.
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false)
+               == ModLoadFastPathPatch.DeferredJitPace.Pause,
+            "Active unpaused gameplay must pause deferred combat JIT by default.");
         Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false, allowInWorldThrottle: true)
                == ModLoadFastPathPatch.DeferredJitPace.Throttle,
-            "Primary worker must gently throttle leftover combat methods during active gameplay.");
+            "Explicit in-world throttle opt-in must still return Throttle for combat methods.");
         Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false, allowInWorldThrottle: false)
                == ModLoadFastPathPatch.DeferredJitPace.Pause,
             "Helper combat workers must pause during active unpaused gameplay.");
