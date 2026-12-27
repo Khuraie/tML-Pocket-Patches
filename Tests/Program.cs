@@ -2176,6 +2176,73 @@ internal static class Program
             "RenderTiles nested-black IL patch must match tModLoader Main.RenderTiles.");
         Assert(ProbeIlHookMatch(renderBlack, RenderTargetCachePatch.TryPatchRenderBlackSkipNestedUnbind),
             "RenderBlack nested-unbind IL patch must match tModLoader Main.RenderBlack.");
+
+        RenderTargetCachePatch.ComputePaddedViewportTileBounds(
+            screenPosition: new Vector2(1600f, 1600f),
+            screenWidth: 1600,
+            screenHeight: 800,
+            offScreenRange: 192,
+            zoom: Vector2.One,
+            maxTilesX: 4200,
+            maxTilesY: 1200,
+            out int vpMinX,
+            out int vpMaxX,
+            out int vpMinY,
+            out int vpMaxY);
+        Assert(vpMinX == 84 && vpMaxX == 217 && vpMinY == 84 && vpMaxY == 167,
+            $"Expected 1x padded viewport bounds [84..217, 84..167], got [{vpMinX}..{vpMaxX}, {vpMinY}..{vpMaxY}].");
+        Assert(RenderTargetCachePatch.DoesTileRectOverlapBounds(100, 100, 100, 100, vpMinX, vpMinY, vpMaxX, vpMaxY),
+            "In-viewport tile must trigger RT dirtying.");
+        Assert(!RenderTargetCachePatch.DoesTileRectOverlapBounds(2000, 600, 2000, 600, vpMinX, vpMinY, vpMaxX, vpMaxY),
+            "Distant off-viewport tile must not dirty visible RT cadence.");
+        Assert(RenderTargetCachePatch.DoesTileRectOverlapBounds(50, 50, 100, 100, vpMinX, vpMinY, vpMaxX, vpMaxY),
+            "Section overlapping padded viewport must dirty visible RT cadence.");
+        Assert(!RenderTargetCachePatch.DoesTileRectOverlapBounds(300, 300, 500, 450, vpMinX, vpMinY, vpMaxX, vpMaxY),
+            "Off-viewport section must not dirty visible RT cadence.");
+
+        RenderTargetCachePatch.ComputePaddedViewportTileBounds(
+            screenPosition: new Vector2(1600f, 1600f),
+            screenWidth: 1600,
+            screenHeight: 800,
+            offScreenRange: 192,
+            zoom: new Vector2(0.5f, 0.5f),
+            maxTilesX: 4200,
+            maxTilesY: 1200,
+            out int zMinX,
+            out int zMaxX,
+            out int zMinY,
+            out int zMaxY);
+        Assert(zMinX < vpMinX && zMaxX > vpMaxX && zMinY < vpMinY && zMaxY > vpMaxY,
+            "Zoomed-out (<1x) viewport bounds must expand beyond 1x bounds.");
+
+        Assert(!RenderTargetCachePatch.IsAnyTargetApproachingEdgeWithBackWater(
+                screenPosition: new Vector2(588f, 500f),
+                offScreenRange: 192,
+                sceneTilePos: new Vector2(308f, 308f),
+                sceneTile2Pos: new Vector2(308f, 308f),
+                sceneWallPos: new Vector2(308f, 308f),
+                wallCleanEmpty: false,
+                sceneBackgroundPos: new Vector2(308f, 308f),
+                bgCleanEmpty: false,
+                backWaterCleanEmpty: false,
+                sceneWaterPos: new Vector2(308f, 308f),
+                waterCleanEmpty: false,
+                thresholdFraction: RenderTargetCachePatch.DefaultApproachingEdgeFraction),
+            "DefaultApproachingEdgeFraction must keep cadence=2 parked at 88px drift inside 192px offScreenRange.");
+        Assert(RenderTargetCachePatch.IsAnyTargetApproachingEdgeWithBackWater(
+                screenPosition: new Vector2(626f, 500f),
+                offScreenRange: 192,
+                sceneTilePos: new Vector2(308f, 308f),
+                sceneTile2Pos: new Vector2(308f, 308f),
+                sceneWallPos: new Vector2(308f, 308f),
+                wallCleanEmpty: false,
+                sceneBackgroundPos: new Vector2(308f, 308f),
+                bgCleanEmpty: false,
+                backWaterCleanEmpty: false,
+                sceneWaterPos: new Vector2(308f, 308f),
+                waterCleanEmpty: false,
+                thresholdFraction: RenderTargetCachePatch.DefaultApproachingEdgeFraction),
+            "DefaultApproachingEdgeFraction must unpark before camera approaches 192px offScreenRange overflow.");
     }
 
     private static void TestEmptyDrawBatchGuardsMatchGameIl()

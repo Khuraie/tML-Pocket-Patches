@@ -32,6 +32,7 @@ public static class RenderTargetCachePatch
     private const int EmptyRecheckFrameInterval = 4;
     private const float EmptyRecheckMovePixelsSq = 64f * 64f;
     private const int StationaryTargetMaxHits = 15;
+    internal const float DefaultApproachingEdgeFraction = 0.65f;
     internal const int PhaseTilesMask = 1 << 0;
     internal const int PhaseWallsMask = 1 << 1;
     internal const int PhaseBgWaterMask = 1 << 2;
@@ -127,6 +128,11 @@ public static class RenderTargetCachePatch
     private static int _cachedLastY;
     private static bool _cachedShimmerActive;
     private static ViewportScan _cachedScan;
+    private static bool _hasViewportTileBounds;
+    private static int _vpMinTileX;
+    private static int _vpMaxTileX;
+    private static int _vpMinTileY;
+    private static int _vpMaxTileY;
     private static int _forcedRenderNowCount;
     private static int _backbufferRestoreMatches;
     internal static string BackBufferRestoreStatus => _backbufferRestoreMatches > 0 ? "on" : "off";
@@ -889,6 +895,7 @@ public static class RenderTargetCachePatch
 
         Vector2 currentZoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
         int currentOffScreenRange = Main.offScreenRange;
+        UpdateViewportTileBounds(Main.screenPosition, Main.screenWidth, Main.screenHeight, currentOffScreenRange, currentZoom);
 
         if (Main.renderNow)
         {
@@ -968,6 +975,7 @@ public static class RenderTargetCachePatch
                     _backWaterCleanEmpty,
                     Main.sceneWaterPos,
                     _waterCleanEmpty,
+                    thresholdFraction: DefaultApproachingEdgeFraction,
                     zoomX: currentZoom.X,
                     zoomY: currentZoom.Y,
                     screenWidth: Main.screenWidth,
@@ -1503,9 +1511,80 @@ public static class RenderTargetCachePatch
         orig(main, width, height);
     }
 
+    internal static void ComputePaddedViewportTileBounds(
+        Vector2 screenPosition,
+        int screenWidth,
+        int screenHeight,
+        int offScreenRange,
+        Vector2 zoom,
+        int maxTilesX,
+        int maxTilesY,
+        out int minTileX,
+        out int maxTileX,
+        out int minTileY,
+        out int maxTileY)
+    {
+        int padPx = Math.Max(0, offScreenRange) + ExtraScanMarginPixels;
+        float viewLeft = screenPosition.X;
+        float viewTop = screenPosition.Y;
+        float viewRight = viewLeft + screenWidth;
+        float viewBottom = viewTop + screenHeight;
+        if (zoom.X > 0.05f && zoom.X < 1f)
+        {
+            float extraX = screenWidth * (1f / zoom.X - 1f) * 0.5f;
+            viewLeft -= extraX;
+            viewRight += extraX;
+        }
+        if (zoom.Y > 0.05f && zoom.Y < 1f)
+        {
+            float extraY = screenHeight * (1f / zoom.Y - 1f) * 0.5f;
+            viewTop -= extraY;
+            viewBottom += extraY;
+        }
+
+        int lastTileX = Math.Max(0, maxTilesX - 1);
+        int lastTileY = Math.Max(0, maxTilesY - 1);
+        minTileX = Math.Clamp((int)((viewLeft - padPx) / 16f), 0, lastTileX);
+        maxTileX = Math.Clamp((int)((viewRight + padPx) / 16f) + 1, minTileX, lastTileX);
+        minTileY = Math.Clamp((int)((viewTop - padPx) / 16f), 0, lastTileY);
+        maxTileY = Math.Clamp((int)((viewBottom + padPx) / 16f) + 1, minTileY, lastTileY);
+    }
+
+    internal static bool DoesTileRectOverlapBounds(
+        int minX, int minY, int maxX, int maxY,
+        int boundMinX, int boundMinY, int boundMaxX, int boundMaxY) =>
+        maxX >= boundMinX && minX <= boundMaxX && maxY >= boundMinY && minY <= boundMaxY;
+
+    internal static bool IsTileRectNearViewport(int minX, int minY, int maxX, int maxY)
+    {
+        if (!_hasViewportTileBounds || Main.gameMenu || Main.dedServ)
+        {
+            return true;
+        }
+
+        return DoesTileRectOverlapBounds(minX, minY, maxX, maxY, _vpMinTileX, _vpMinTileY, _vpMaxTileX, _vpMaxTileY);
+    }
+
+    private static void UpdateViewportTileBounds(Vector2 screenPosition, int screenWidth, int screenHeight, int offScreenRange, Vector2 zoom)
+    {
+        int maxW = Math.Min(Main.maxTilesX, Main.tile.Width);
+        int maxH = Math.Min(Main.maxTilesY, Main.tile.Height);
+        if (maxW <= 0 || maxH <= 0 || screenWidth <= 0 || screenHeight <= 0)
+        {
+            _hasViewportTileBounds = false;
+            return;
+        }
+
+        ComputePaddedViewportTileBounds(
+            screenPosition, screenWidth, screenHeight, offScreenRange, zoom, maxW, maxH,
+            out _vpMinTileX, out _vpMaxTileX, out _vpMinTileY, out _vpMaxTileY);
+        _hasViewportTileBounds = true;
+    }
+
     private static void OnSquareFrame(SquareFrameOrig orig, int i, int j, bool resetFrame)
     {
-        if (!SuppressOffscreenFrameDirty)
+        // Ignore off-viewport world ticks (grass/vines/spread) so random distant tile framing does not unpark RT cadence.
+        if (!SuppressOffscreenFrameDirty && IsTileRectNearViewport(i, j, i, j))
         {
             Interlocked.Increment(ref _worldTileMutationEpoch);
             _dirtyPhaseMask |= AllPhasesMask;
@@ -1737,6 +1816,7 @@ public static class RenderTargetCachePatch
         _lastEmptyRecheckFrame = -EmptyRecheckFrameInterval;
         _lastEmptyRecheckPos = Vector2.Zero;
         _hasTileRectCache = false;
+        _hasViewportTileBounds = false;
         SuppressOffscreenFrameDirty = false;
         ClearEmptyFlags();
     }
