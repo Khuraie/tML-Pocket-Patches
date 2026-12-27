@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -52,7 +53,14 @@ internal static class AssetMemoryPatch
     private static bool _poolShapeReported;
 
     // ---- HookMemory ----
+    internal const int IncrementalHookTrimStateThreshold = 24;
+
+    private delegate void LoadModContentOrig(CancellationToken token, Action<Mod> loadAction);
+    private delegate void LoadModContentHook(LoadModContentOrig orig, CancellationToken token, Action<Mod> loadAction);
+
     private static readonly object HookMemGate = new();
+    private static readonly ConcurrentDictionary<MethodBase, byte> HmRebuiltDuringLoad = new();
+    private static MethodInfo? _hmUpdateMethod;
     private static FieldInfo? _hmSourceField;
     private static FieldInfo? _hmCloneIlField;
     private static FieldInfo? _hmNoConfigField;
@@ -63,6 +71,8 @@ internal static class AssetMemoryPatch
     private static FieldInfo? _hmSyncDetourField;
     private static IDictionary? _hmStates;
     private static ILHook? _hmRebuildHook;
+    private static volatile bool _hmLoadInProgress;
+    private static int _hmLastTrimmedStateCount;
     private static int _hmDropped;
     private static int _hookCloneFailureLogged;
 
@@ -104,6 +114,11 @@ internal static class AssetMemoryPatch
             InstallXnbBufferHook(created);
         }
 
+        if (config.TrimHookMemory)
+        {
+            InstallIncrementalHookMemoryTrim(created);
+        }
+
         return created;
     }
 
@@ -135,6 +150,8 @@ internal static class AssetMemoryPatch
 
     internal static void AfterModUnload(PerfConfig config)
     {
+        _hmLoadInProgress = false;
+        HmRebuiltDuringLoad.Clear();
         TrimXnbPool();
         if (config.CompactMemory)
         {
@@ -679,81 +696,179 @@ internal static class AssetMemoryPatch
     // 6. HookMemory: drop MonoMod DynamicMethodDefinition IL clones safely
     // =========================================================================
 
+    private static bool EnsureHookMemoryInitializedLocked()
+    {
+        if (_hmRebuildHook is not null &&
+            _hmUpdateMethod is not null &&
+            _hmStates is not null &&
+            _hmSourceField is not null &&
+            _hmCloneIlField is not null &&
+            _hmNoConfigField is not null &&
+            _hmGraphField is not null &&
+            _hmGraphHeadField is not null &&
+            _hmRootField is not null &&
+            _hmRootCloneIlField is not null)
+        {
+            return true;
+        }
+
+        Type? managerType = typeof(ILHook).Assembly.GetType("MonoMod.RuntimeDetour.DetourManager");
+        Type? stateType = managerType?.GetNestedType("ManagedDetourState", AnyFlags);
+        Type? rootType = managerType?.GetNestedType("RootManagedChainNode", AnyFlags);
+        MethodInfo? update = stateType?.GetMethod("UpdateEndOfChain", AnyFlags);
+        _hmUpdateMethod = update;
+        _hmStates = managerType?.GetField("detourStates", AnyFlags)?.GetValue(null) as IDictionary;
+        _hmSourceField = stateType?.GetField("Source", AnyFlags);
+        _hmCloneIlField = stateType?.GetField("SourceCloneIl", AnyFlags);
+        _hmNoConfigField = stateType?.GetField("noConfigIlhooks", AnyFlags);
+        _hmGraphField = stateType?.GetField("ilhookGraph", AnyFlags);
+        _hmGraphHeadField = _hmGraphField?.FieldType.GetField("ListHead", AnyFlags);
+        _hmRootField = stateType?.GetField("detourList", AnyFlags);
+        _hmRootCloneIlField = rootType?.GetField("sourceCloneIl", AnyFlags);
+        _hmSyncDetourField = rootType?.GetField("syncDetour", AnyFlags);
+
+        if (update is null || _hmStates is null || _hmSourceField is null || _hmCloneIlField is null ||
+            _hmNoConfigField is null || _hmGraphField is null || _hmGraphHeadField is null ||
+            _hmRootField is null || _hmRootCloneIlField is null)
+        {
+            return false;
+        }
+
+        if (_hmRebuildHook is null)
+        {
+            _hmRebuildHook = new ILHook(update, il =>
+            {
+                var cursor = new ILCursor(il);
+                cursor.Emit(CecilOpCodes.Ldarg_0);
+                cursor.Emit(CecilOpCodes.Call, il.Import(typeof(AssetMemoryPatch).GetMethod(nameof(EnsureHookClone), AnyFlags)!));
+            }, new DetourConfig("app.com.tmlpocket.perf.hookmemory", priority: 990));
+        }
+
+        return true;
+    }
+
+    private static void InstallIncrementalHookMemoryTrim(List<IDisposable> created)
+    {
+        lock (HookMemGate)
+        {
+            try
+            {
+                if (!EnsureHookMemoryInitializedLocked())
+                {
+                    return;
+                }
+
+                HmRebuiltDuringLoad.Clear();
+                _hmLoadInProgress = true;
+                _hmLastTrimmedStateCount = _hmStates?.Count ?? 0;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[MobilePerfMemory] Incremental HookMemory setup skipped: {ex.Message}");
+                return;
+            }
+        }
+
+        created.Add(new CallbackDisposable(() =>
+        {
+            _hmLoadInProgress = false;
+            HmRebuiltDuringLoad.Clear();
+        }));
+
+        try
+        {
+            MethodInfo? loadModContent = typeof(ModContent).GetMethod(
+                "LoadModContent",
+                AnyFlags,
+                null,
+                new[] { typeof(CancellationToken), typeof(Action<Mod>) },
+                null);
+            if (loadModContent is not null)
+            {
+                created.Add(new Hook(
+                    loadModContent,
+                    (LoadModContentHook)OnLoadModContentIncrementalHookTrim,
+                    new DetourConfig("app.com.tmlpocket.perf.hookmemory.incremental", priority: 910)));
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfMemory] Incremental HookMemory LoadModContent hook skipped: {ex.Message}");
+        }
+    }
+
+    private static void OnLoadModContentIncrementalHookTrim(
+        LoadModContentOrig orig,
+        CancellationToken token,
+        Action<Mod> loadAction)
+    {
+        if (loadAction is null)
+        {
+            orig(token, loadAction!);
+            return;
+        }
+
+        orig(token, mod =>
+        {
+            loadAction(mod);
+            TrimHookMemoryIncremental(force: false);
+        });
+        TrimHookMemoryIncremental(force: true);
+    }
+
+    internal static int TrimHookMemoryIncremental(bool force = false)
+    {
+        lock (HookMemGate)
+        {
+            try
+            {
+                // Never install _hmRebuildHook from a background loader thread; rely on InstallPreLoad
+                // or ApplyPostLoad having already initialized it on the main thread.
+                if (_hmRebuildHook is null || _hmStates is null || _hmUpdateMethod is null ||
+                    _hmSourceField is null || _hmCloneIlField is null || _hmRootField is null ||
+                    _hmRootCloneIlField is null)
+                {
+                    return 0;
+                }
+
+                int currentStates = _hmStates.Count;
+                if (!force && currentStates - _hmLastTrimmedStateCount < IncrementalHookTrimStateThreshold)
+                {
+                    return 0;
+                }
+
+                int droppedNow = TrimHookMemoryStatesLocked(skipRebuiltDuringLoad: _hmLoadInProgress);
+                _hmLastTrimmedStateCount = _hmStates.Count;
+                if (droppedNow > 0)
+                {
+                    Console.WriteLine($"[MobilePerfMemory] Incrementally trimmed {droppedNow} MonoMod IL clone(s).");
+                }
+
+                return droppedNow;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[MobilePerfMemory] Incremental HookMemory trim skipped: {ex.Message}");
+                return 0;
+            }
+        }
+    }
+
     private static void TrimHookMemory()
     {
         lock (HookMemGate)
         {
             try
             {
-                Type? managerType = typeof(ILHook).Assembly.GetType("MonoMod.RuntimeDetour.DetourManager");
-                Type? stateType = managerType?.GetNestedType("ManagedDetourState", AnyFlags);
-                Type? rootType = managerType?.GetNestedType("RootManagedChainNode", AnyFlags);
-                MethodInfo? update = stateType?.GetMethod("UpdateEndOfChain", AnyFlags);
-                _hmStates = managerType?.GetField("detourStates", AnyFlags)?.GetValue(null) as IDictionary;
-                _hmSourceField = stateType?.GetField("Source", AnyFlags);
-                _hmCloneIlField = stateType?.GetField("SourceCloneIl", AnyFlags);
-                _hmNoConfigField = stateType?.GetField("noConfigIlhooks", AnyFlags);
-                _hmGraphField = stateType?.GetField("ilhookGraph", AnyFlags);
-                _hmGraphHeadField = _hmGraphField?.FieldType.GetField("ListHead", AnyFlags);
-                _hmRootField = stateType?.GetField("detourList", AnyFlags);
-                _hmRootCloneIlField = rootType?.GetField("sourceCloneIl", AnyFlags);
-                _hmSyncDetourField = rootType?.GetField("syncDetour", AnyFlags);
-
-                if (update is null || _hmStates is null || _hmSourceField is null || _hmCloneIlField is null ||
-                    _hmNoConfigField is null || _hmGraphHeadField is null || _hmRootField is null || _hmRootCloneIlField is null)
+                if (!EnsureHookMemoryInitializedLocked())
                 {
                     return;
                 }
 
-                if (_hmRebuildHook is null)
-                {
-                    _hmRebuildHook = new ILHook(update, il =>
-                    {
-                        var cursor = new ILCursor(il);
-                        cursor.Emit(CecilOpCodes.Ldarg_0);
-                        cursor.Emit(CecilOpCodes.Call, il.Import(typeof(AssetMemoryPatch).GetMethod(nameof(EnsureHookClone), AnyFlags)!));
-                    }, new DetourConfig("app.com.tmlpocket.perf.hookmemory", priority: 990));
-                }
-
-                int droppedNow = 0;
-                foreach (DictionaryEntry entry in _hmStates)
-                {
-                    object? state = entry.Value;
-                    if (state is null)
-                    {
-                        continue;
-                    }
-
-                    if (_hmSourceField.GetValue(state) is not MethodBase source ||
-                        source.Equals(update) ||
-                        !CanRebuildFromMetadata(source))
-                    {
-                        continue;
-                    }
-
-                    MethodDetourInfo info = DetourManager.GetDetourInfo(source);
-                    using (info.WithLock())
-                    {
-                        object? chain = _hmRootField.GetValue(state);
-                        bool hadStateClone = _hmCloneIlField.GetValue(state) is not null;
-                        bool hadRootClone = chain is not null && _hmRootCloneIlField.GetValue(chain) is not null;
-                        if (hadStateClone || hadRootClone)
-                        {
-                            if (hadStateClone)
-                            {
-                                _hmCloneIlField.SetValue(state, null);
-                            }
-
-                            if (hadRootClone)
-                            {
-                                _hmRootCloneIlField.SetValue(chain, null);
-                            }
-
-                            _hmDropped++;
-                            droppedNow++;
-                        }
-                    }
-                }
+                _hmLoadInProgress = false;
+                HmRebuiltDuringLoad.Clear();
+                int droppedNow = TrimHookMemoryStatesLocked(skipRebuiltDuringLoad: false);
+                _hmLastTrimmedStateCount = _hmStates!.Count;
 
                 if (droppedNow > 0)
                 {
@@ -765,6 +880,66 @@ internal static class AssetMemoryPatch
                 Console.WriteLine($"[MobilePerfMemory] HookMemory trim skipped: {ex.Message}");
             }
         }
+    }
+
+    private static int TrimHookMemoryStatesLocked(bool skipRebuiltDuringLoad)
+    {
+        if (_hmStates is null || _hmSourceField is null || _hmCloneIlField is null ||
+            _hmRootField is null || _hmRootCloneIlField is null)
+        {
+            return 0;
+        }
+
+        int droppedNow = 0;
+        foreach (DictionaryEntry entry in _hmStates)
+        {
+            object? state = entry.Value;
+            if (state is null)
+            {
+                continue;
+            }
+
+            // Fast lock-free pre-check skips already-trimmed entries without allocating GetMethodBody().
+            object? preChain = _hmRootField.GetValue(state);
+            if (_hmCloneIlField.GetValue(state) is null &&
+                (preChain is null || _hmRootCloneIlField.GetValue(preChain) is null))
+            {
+                continue;
+            }
+
+            if (_hmSourceField.GetValue(state) is not MethodBase source ||
+                source.Equals(_hmUpdateMethod) ||
+                (skipRebuiltDuringLoad && HmRebuiltDuringLoad.ContainsKey(source)) ||
+                !CanRebuildFromMetadata(source))
+            {
+                continue;
+            }
+
+            MethodDetourInfo info = DetourManager.GetDetourInfo(source);
+            using (info.WithLock())
+            {
+                object? chain = _hmRootField.GetValue(state);
+                bool hadStateClone = _hmCloneIlField.GetValue(state) is not null;
+                bool hadRootClone = chain is not null && _hmRootCloneIlField.GetValue(chain) is not null;
+                if (hadStateClone || hadRootClone)
+                {
+                    if (hadStateClone)
+                    {
+                        _hmCloneIlField.SetValue(state, null);
+                    }
+
+                    if (hadRootClone)
+                    {
+                        _hmRootCloneIlField.SetValue(chain, null);
+                    }
+
+                    _hmDropped++;
+                    droppedNow++;
+                }
+            }
+        }
+
+        return droppedNow;
     }
 
     private static bool CanRebuildFromMetadata(MethodBase source)
@@ -855,8 +1030,12 @@ internal static class AssetMemoryPatch
             {
                 Interlocked.Exchange(ref _hookCloneFailureLogged, 0);
                 _hmRebuildHook = null;
+                _hmUpdateMethod = null;
                 _hmStates = null;
+                _hmLoadInProgress = false;
+                _hmLastTrimmedStateCount = 0;
                 _hmDropped = 0;
+                HmRebuiltDuringLoad.Clear();
             }
         }
     }
@@ -903,6 +1082,10 @@ internal static class AssetMemoryPatch
             }
 
             copy = new DynamicMethodDefinition(source);
+            if (_hmLoadInProgress)
+            {
+                HmRebuiltDuringLoad.TryAdd(source, 0);
+            }
         }
 
         _hmCloneIlField.SetValue(state, copy);

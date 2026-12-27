@@ -89,6 +89,11 @@ internal static class Program
         TestPortedExperimentalLiquidAndReplay();
         TestWave0AndWorldPerfOptimizations();
         TestHookMemoryReloadAndRestore();
+        TestGcTuningAlwaysActiveWithoutSustainedLowLatency();
+        TestIncrementalHookMemoryTrim();
+        TestPooledRawImgInFlightLohLimiter();
+        TestLowRamModPdbSkipRules();
+        TestOffscreenMapTargetTrimBoundsAndCore();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -2748,6 +2753,229 @@ internal static class Program
         {
             AssetMemoryPatch.Shutdown();
         }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int IncrementalHookMemoryTarget(int value) => value + 2;
+
+    private static void TestGcTuningAlwaysActiveWithoutSustainedLowLatency()
+    {
+        Assert(!GcTuningPatch.ResolveEffectiveSustainedLowLatency(
+                configEnabled: false,
+                isServerGc: false,
+                performanceProfile: "balanced",
+                conserveMemoryEnv: "0",
+                is64BitProcess: true,
+                totalAvailableMemoryBytes: 8L * 1024 * 1024 * 1024),
+            "configEnabled=false must disable SustainedLowLatency even on 8 GiB workstation GC.");
+        Assert(GcTuningPatch.ResolveEffectiveSustainedLowLatency(
+                configEnabled: true,
+                isServerGc: false,
+                performanceProfile: "balanced",
+                conserveMemoryEnv: "0",
+                is64BitProcess: true,
+                totalAvailableMemoryBytes: 3600L * 1024 * 1024),
+            "configEnabled=true on 6 GiB 64-bit workstation GC must allow SustainedLowLatency.");
+
+        GcTuningPatch.Shutdown();
+        try
+        {
+            Assert(GcTuningPatch.Initialize(null, allowSustainedLowLatency: false) == 0,
+                "GcTuningPatch.Initialize with allowSustainedLowLatency=false must succeed.");
+            Assert(GcTuningPatch.IsInitialized,
+                "GcTuningPatch hooks must stay initialized when GcSustainedLowLatency is false.");
+            Assert(!GcTuningPatch.IsSustainedLowLatencyEnabled,
+                "SustainedLowLatency must remain disabled when allowSustainedLowLatency is false.");
+
+            GcTuningPatch.ConfigureSustainedLowLatency(false);
+            Assert(GcTuningPatch.IsInitialized && !GcTuningPatch.IsSustainedLowLatencyEnabled,
+                "Disabling SustainedLowLatency must keep onTrimMemory and boundary compaction hooks alive.");
+        }
+        finally
+        {
+            GcTuningPatch.Shutdown();
+        }
+    }
+
+    private static void TestIncrementalHookMemoryTrim()
+    {
+        MethodInfo target = typeof(Program).GetMethod(nameof(IncrementalHookMemoryTarget), BindingFlags.Static | BindingFlags.NonPublic)!;
+        PerfConfig trimConfig = new PerfConfig { CompactMemory = false, PoolAssetBuffers = false, TrimHookMemory = true };
+
+        IReadOnlyList<IDisposable> preLoadHooks = AssetMemoryPatch.InstallPreLoad(trimConfig);
+        using var persistentDetour = new Hook(target, (Func<Func<int, int>, int, int>)((orig, x) => orig(x) + 10));
+        try
+        {
+            Assert(IncrementalHookMemoryTarget(5) == 17, "Baseline detour must run before incremental HookMemory trim.");
+
+            int trimmedMidLoad = AssetMemoryPatch.TrimHookMemoryIncremental(force: true);
+            Assert(trimmedMidLoad >= 1, $"Incremental HookMemory trim must drop newly created IL clones mid-load (got {trimmedMidLoad}).");
+
+            // Adding an ILHook mid-load rebuilds the clone and marks the method contended for the active load pass.
+            using (var modIlHook = new ILHook(target, il =>
+            {
+                var c = new ILCursor(il);
+                Assert(c.TryGotoNext(i => i.MatchLdcI4(2)), "Expected ldc.i4.2 in IncrementalHookMemoryTarget.");
+                c.Next!.OpCode = OpCodes.Ldc_I4_3;
+            }))
+            {
+                Assert(IncrementalHookMemoryTarget(5) == 18, "ILHook added after incremental trim must rebuild SourceCloneIl.");
+
+                // Re-running incremental trim while load is still active should not thrash-trim the contended method.
+                int retrimmed = AssetMemoryPatch.TrimHookMemoryIncremental(force: true);
+                Assert(retrimmed == 0, $"Contended method rebuilt mid-load must not be re-trimmed until post-load (got {retrimmed}).");
+            }
+
+            // Post-load final pass clears contended tracking and trims remaining clones cleanly.
+            AssetMemoryPatch.ApplyPostLoad(trimConfig);
+        }
+        finally
+        {
+            for (int i = preLoadHooks.Count - 1; i >= 0; i--)
+            {
+                preLoadHooks[i].Dispose();
+            }
+            AssetMemoryPatch.Shutdown();
+        }
+    }
+
+    private static void TestPooledRawImgInFlightLohLimiter()
+    {
+        Assert(IoAndAssetLoadFastPathPatch.EstimateRawImgLohBytes(16 * 16 * 4) == 0L,
+            "Small SOH texture (< 85,000 bytes) must not consume LOH budget.");
+        Assert(IoAndAssetLoadFastPathPatch.EstimateRawImgLohBytes(100_000) == 131_072L,
+            "100 KB texture inside SharedArrayPool max bucket must charge 128 KiB power-of-two bucket.");
+        Assert(IoAndAssetLoadFastPathPatch.EstimateRawImgLohBytes(1024 * 1024) == 1024 * 1024L,
+            "1 MiB texture must charge 1 MiB.");
+        Assert(IoAndAssetLoadFastPathPatch.EstimateRawImgLohBytes(4 * 1024 * 1024) == 4L * 1024 * 1024,
+            "4 MiB texture above SharedArrayPool max bucket must charge exact byte count.");
+
+        Assert(IoAndAssetLoadFastPathPatch.ResolveInFlightLohBudgetBytes(isLowRam: true, envOverride: null) == 16L * 1024 * 1024,
+            "Low-RAM default in-flight LOH budget must be 16 MiB.");
+        Assert(IoAndAssetLoadFastPathPatch.ResolveInFlightLohBudgetBytes(isLowRam: false, envOverride: null) == 32L * 1024 * 1024,
+            "Default (>4 GB) in-flight LOH budget must be 32 MiB.");
+        Assert(IoAndAssetLoadFastPathPatch.ResolveInFlightLohBudgetBytes(isLowRam: true, envOverride: "2") == 4L * 1024 * 1024,
+            "Env override must clamp below 4 MiB up to 4 MiB.");
+        Assert(IoAndAssetLoadFastPathPatch.ResolveInFlightLohBudgetBytes(isLowRam: false, envOverride: "256") == 128L * 1024 * 1024,
+            "Env override must clamp above 128 MiB down to 128 MiB.");
+
+        var limiter = new IoAndAssetLoadFastPathPatch.InFlightLohByteLimiter(16L * 1024 * 1024);
+        ValueTask t1 = limiter.AcquireAsync(10L * 1024 * 1024);
+        Assert(t1.IsCompletedSuccessfully && limiter.InFlightBytes == 10L * 1024 * 1024,
+            "First 10 MiB acquisition must complete synchronously.");
+
+        ValueTask t2 = limiter.AcquireAsync(10L * 1024 * 1024);
+        Assert(!t2.IsCompleted, "Second 10 MiB acquisition exceeding 16 MiB cap must wait asynchronously.");
+
+        limiter.Release(10L * 1024 * 1024);
+        Assert(t2.AsTask().Wait(TimeSpan.FromSeconds(2)) && limiter.InFlightBytes == 10L * 1024 * 1024,
+            "Releasing first 10 MiB must wake queued second 10 MiB waiter.");
+
+        // Oversized single texture (24 MiB > 16 MiB cap) waits until in-flight drains to 0, then proceeds without deadlock.
+        ValueTask tOversized = limiter.AcquireAsync(24L * 1024 * 1024);
+        Assert(!tOversized.IsCompleted, "Oversized 24 MiB request must wait while 10 MiB is in flight.");
+        limiter.Release(10L * 1024 * 1024);
+        Assert(tOversized.AsTask().Wait(TimeSpan.FromSeconds(2)) && limiter.InFlightBytes == 24L * 1024 * 1024,
+            "Oversized request must proceed once in-flight usage drains to 0.");
+
+        // While oversized texture is in flight, smaller requests wait until it releases.
+        ValueTask tSmall = limiter.AcquireAsync(1024 * 1024);
+        Assert(!tSmall.IsCompleted, "Request arriving during oversized texture must wait.");
+        limiter.Release(24L * 1024 * 1024);
+        Assert(tSmall.AsTask().Wait(TimeSpan.FromSeconds(2)) && limiter.InFlightBytes == 1024 * 1024,
+            "Releasing oversized texture must wake queued waiter.");
+        limiter.Release(1024 * 1024);
+        Assert(limiter.InFlightBytes == 0L, "Limiter must return cleanly to 0 in-flight bytes.");
+    }
+
+    private static void TestLowRamModPdbSkipRules()
+    {
+        const long MiB = 1024L * 1024L;
+        Assert(IoAndAssetLoadFastPathPatch.ParseLinuxMemTotalBytes("MemTotal:        3800000 kB\nMemFree: 100 kB\n") == 3_800_000L * 1024L,
+            "ParseLinuxMemTotalBytes must parse kB MemTotal line.");
+        Assert(IoAndAssetLoadFastPathPatch.ParseLinuxMemTotalBytes("MemFree: 100 kB\n") == 0L,
+            "ParseLinuxMemTotalBytes must return 0 when MemTotal is missing.");
+
+        Assert(IoAndAssetLoadFastPathPatch.ShouldSkipModPdb(null, is64BitProcess: false, physicalMemoryBytes: 8L * 1024 * MiB, hasHeapHardLimitEnv: false, gcTotalAvailableMemoryBytes: 8L * 1024 * MiB),
+            "32-bit process must skip mod .pdb.");
+        Assert(IoAndAssetLoadFastPathPatch.ShouldSkipModPdb(null, is64BitProcess: true, physicalMemoryBytes: 3800L * MiB, hasHeapHardLimitEnv: true, gcTotalAvailableMemoryBytes: 1024L * MiB),
+            "4 GB phone (~3800 MiB physical RAM) must skip mod .pdb.");
+        Assert(IoAndAssetLoadFastPathPatch.ShouldSkipModPdb(null, is64BitProcess: true, physicalMemoryBytes: 3800L * MiB, hasHeapHardLimitEnv: true, gcTotalAvailableMemoryBytes: 2048L * MiB),
+            "4 GB phone with raised custom heap limit must still skip mod .pdb based on physical RAM.");
+        Assert(!IoAndAssetLoadFastPathPatch.ShouldSkipModPdb(null, is64BitProcess: true, physicalMemoryBytes: 5700L * MiB, hasHeapHardLimitEnv: true, gcTotalAvailableMemoryBytes: 3328L * MiB),
+            "6 GB phone (~5700 MiB physical RAM, 3328 MiB heap hard limit) must keep mod .pdb.");
+        Assert(IoAndAssetLoadFastPathPatch.ShouldSkipModPdb(null, is64BitProcess: true, physicalMemoryBytes: 0L, hasHeapHardLimitEnv: true, gcTotalAvailableMemoryBytes: 1280L * MiB),
+            "Fallback <=1280 MiB heap cap without /proc/meminfo must skip mod .pdb.");
+        Assert(!IoAndAssetLoadFastPathPatch.ShouldSkipModPdb(null, is64BitProcess: true, physicalMemoryBytes: 0L, hasHeapHardLimitEnv: true, gcTotalAvailableMemoryBytes: 3600L * MiB),
+            "Fallback 3600 MiB heap cap without /proc/meminfo must keep mod .pdb.");
+        Assert(IoAndAssetLoadFastPathPatch.ShouldSkipModPdb("1", is64BitProcess: true, physicalMemoryBytes: 12L * 1024 * MiB, hasHeapHardLimitEnv: false, gcTotalAvailableMemoryBytes: 12L * 1024 * MiB),
+            "Explicit TML_SKIP_MOD_PDB=1 must force skipping .pdb.");
+        Assert(!IoAndAssetLoadFastPathPatch.ShouldSkipModPdb("0", is64BitProcess: true, physicalMemoryBytes: 3800L * MiB, hasHeapHardLimitEnv: true, gcTotalAvailableMemoryBytes: 1024L * MiB),
+            "Explicit TML_SKIP_MOD_PDB=0 must preserve .pdb even on <=4 GB RAM.");
+
+        Assert(IoAndAssetLoadFastPathPatch.IsPdbEntryName("CalamityMod.pdb"), "Mod .pdb entry must match.");
+        Assert(IoAndAssetLoadFastPathPatch.IsPdbEntryName("lib/SubLib.PDB"), "Nested uppercase .PDB entry must match.");
+        Assert(!IoAndAssetLoadFastPathPatch.IsPdbEntryName("CalamityMod.dll"), ".dll entry must not match .pdb filter.");
+        Assert(!IoAndAssetLoadFastPathPatch.IsPdbEntryName(null), "null entry must not match .pdb filter.");
+    }
+
+    private static void TestOffscreenMapTargetTrimBoundsAndCore()
+    {
+        GcTuningPatch.MapTargetKeepBounds menuBounds = GcTuningPatch.ComputeVisibleMapTargetBounds(
+            inGameMenu: true, mapEnabled: true, mapStyle: 1, mapFullscreen: false,
+            mapFullscreenPos: Vector2.Zero, mapFullscreenScale: 1f, playerCenterTiles: new Vector2(500f, 500f),
+            screenWidth: 1280, screenHeight: 720, miniMapWidth: 240, miniMapHeight: 240,
+            miniMapScale: 1f, overlayScale: 1f, texMaxWidth: 1000, texMaxHeight: 1000, targetCountX: 9, targetCountY: 3);
+        Assert(!menuBounds.Contains(0, 0), "Menu state must keep no mapTarget tiles.");
+
+        GcTuningPatch.MapTargetKeepBounds hiddenBounds = GcTuningPatch.ComputeVisibleMapTargetBounds(
+            inGameMenu: false, mapEnabled: true, mapStyle: 0, mapFullscreen: false,
+            mapFullscreenPos: Vector2.Zero, mapFullscreenScale: 1f, playerCenterTiles: new Vector2(500f, 500f),
+            screenWidth: 1280, screenHeight: 720, miniMapWidth: 240, miniMapHeight: 240,
+            miniMapScale: 1f, overlayScale: 1f, texMaxWidth: 1000, texMaxHeight: 1000, targetCountX: 9, targetCountY: 3);
+        Assert(!hiddenBounds.Contains(0, 0), "Hidden mapStyle=0 must keep no mapTarget tiles.");
+
+        GcTuningPatch.MapTargetKeepBounds minimapBounds = GcTuningPatch.ComputeVisibleMapTargetBounds(
+            inGameMenu: false, mapEnabled: true, mapStyle: 1, mapFullscreen: false,
+            mapFullscreenPos: Vector2.Zero, mapFullscreenScale: 1f, playerCenterTiles: new Vector2(500f, 500f),
+            screenWidth: 1280, screenHeight: 720, miniMapWidth: 240, miniMapHeight: 240,
+            miniMapScale: 1f, overlayScale: 1f, texMaxWidth: 1000, texMaxHeight: 1000, targetCountX: 9, targetCountY: 3);
+        Assert(minimapBounds.Contains(0, 0) && !minimapBounds.Contains(3, 0) && !minimapBounds.Contains(0, 2),
+            "Minimap at (500,500) must keep tile (0,0) and mark distant tiles offscreen.");
+
+        var mapTargets = new RenderTarget2D[4, 2];
+        var initMaps = new bool[4, 2];
+        var contentLost = new bool[4, 2];
+        for (int x = 0; x < 4; x++)
+        {
+            for (int y = 0; y < 2; y++)
+            {
+                mapTargets[x, y] = (RenderTarget2D)RuntimeHelpers.GetUninitializedObject(typeof(RenderTarget2D));
+                initMaps[x, y] = true;
+            }
+        }
+
+        int disposedCalls = 0;
+        bool[,]? trimmedFlags = null;
+        int trimmed = GcTuningPatch.TrimOffscreenMapTargetsCore(
+            mapTargets,
+            initMaps,
+            contentLost,
+            ref trimmedFlags,
+            new GcTuningPatch.MapTargetKeepBounds(0, 0, 0, 0),
+            trackForRestore: true,
+            out _,
+            disposeTarget: _ => disposedCalls++);
+
+        Assert(trimmed == 7 && disposedCalls == 7, $"Expected 7 offscreen mapTarget tiles trimmed (got {trimmed}/{disposedCalls}).");
+        Assert(mapTargets[0, 0] is not null && initMaps[0, 0] && !contentLost[0, 0],
+            "Onscreen mapTarget (0,0) must stay alive and initialized.");
+        Assert(mapTargets[3, 1] is null && !initMaps[3, 1] && contentLost[3, 1],
+            "Offscreen mapTarget (3,1) must be nulled, marked uninitialized, and flagged content-lost.");
+        Assert(!GcTuningPatch.HasTrimmedMapTargetInBounds(trimmedFlags, new GcTuningPatch.MapTargetKeepBounds(0, 0, 0, 0)),
+            "Staying inside kept bounds must not trigger map restore.");
+        Assert(GcTuningPatch.HasTrimmedMapTargetInBounds(trimmedFlags, new GcTuningPatch.MapTargetKeepBounds(1, 2, 0, 1)),
+            "Entering a previously trimmed mapTarget tile must trigger lazy restore.");
     }
 
     private static void Assert(bool condition, string message)

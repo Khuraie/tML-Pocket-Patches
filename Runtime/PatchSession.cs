@@ -74,7 +74,9 @@ public sealed class PatchSession : IDisposable
             if (frameCap != 60 && FrameRate.Patcher.Initialize(IntPtr.Zero, 0) != 0)
                 bridge.ShowToast("高帧率补丁安装失败，已回退为原生帧率");
             bool enableGcTuning = enabled.Contains("mobile-perf-gc") || IsTruthyEnv("TML_PERF_GC_TUNING");
-            if (enableGcTuning && Performance.GcTuningPatch.Initialize(bridge) != 0)
+            // Always keep GcTuningPatch active for Android onTrimMemory + boundary compaction;
+            // SustainedLowLatency remains gated by enableGcTuning / PerfConfig.GcSustainedLowLatency.
+            if (Performance.GcTuningPatch.Initialize(bridge, allowSustainedLowLatency: enableGcTuning) != 0)
                 Console.WriteLine("[MobilePatches] GC tuning patch initialization failed; continuing with default GC behavior.");
             bool enablePerfSuite = enabled.Contains("mobile-perf") || IsTruthyEnv("TML_PERF_SUITE");
             if (Performance.PerfPatchManager.Initialize(bridge, enablePerfSuite) != 0)

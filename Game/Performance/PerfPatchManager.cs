@@ -383,38 +383,27 @@ public static class PerfPatchManager
 
     private static void SyncGcTuning(PerfConfig config)
     {
-        if (config.GcSustainedLowLatency)
+        // Always keep GcTuningPatch hooks active for Android onTrimMemory handling and
+        // loading/exit boundary compaction; GcSustainedLowLatency only gates latency-mode switching.
+        IAndroidBridge? bridge;
+        lock (SyncLock)
         {
-            IAndroidBridge? bridge;
-            lock (SyncLock)
-            {
-                bridge = _bridge;
-            }
-            if (!GcTuningPatch.IsInitialized && GcTuningPatch.Initialize(bridge) == 0)
+            bridge = _bridge;
+        }
+
+        if (!GcTuningPatch.IsInitialized)
+        {
+            if (GcTuningPatch.Initialize(bridge, allowSustainedLowLatency: config.GcSustainedLowLatency) == 0)
             {
                 lock (SyncLock)
                 {
                     _gcTuningOwnedBySuite = true;
                 }
             }
-            else if (bridge is not null)
-            {
-                GcTuningPatch.Initialize(bridge);
-            }
         }
         else
         {
-            bool shouldShutdown;
-            lock (SyncLock)
-            {
-                shouldShutdown = _gcTuningOwnedBySuite;
-                _gcTuningOwnedBySuite = false;
-            }
-
-            if (shouldShutdown)
-            {
-                GcTuningPatch.Shutdown();
-            }
+            GcTuningPatch.Initialize(bridge, allowSustainedLowLatency: config.GcSustainedLowLatency);
         }
     }
 
