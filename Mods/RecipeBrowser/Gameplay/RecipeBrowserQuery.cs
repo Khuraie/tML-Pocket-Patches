@@ -11,9 +11,9 @@ namespace MobileJoystick;
 // Recipe Browser's query slot is a ghost reference, not a destination container.
 public sealed partial class MobileExternalUiSystem
 {
-	private static FieldInfo recipeBrowserInstance;
-	private static Type querySlotType;
-	private static MethodInfo replaceQuery;
+	private static FieldInfo recipeBrowserInstance, craftUiInstance;
+	private static Type querySlotType, craftQuerySlotType;
+	private static MethodInfo replaceQuery, craftSetItem;
 	private static PropertyInfo browserVisible;
 	private static UIElement RecipeBrowserRoot => recipeBrowserInstance?.GetValue(null) as UIElement;
 	internal static bool HasVisibleBrowser => RecipeBrowserRoot is UIElement root && browserVisible?.GetValue(root) is true;
@@ -24,7 +24,12 @@ public sealed partial class MobileExternalUiSystem
 		recipeBrowserInstance = browser.Code.GetType("RecipeBrowser.RecipeBrowserUI")?.GetField("instance", Flags);
 		browserVisible = browser.Code.GetType("RecipeBrowser.RecipeBrowserUI")?.GetProperty("ShowRecipeBrowser", Flags);
 		querySlotType = browser.Code.GetType("RecipeBrowser.UIElements.UIQueryItemSlot");
-		replaceQuery = querySlotType?.GetMethod("ReplaceWithFake", Flags);
+		craftQuerySlotType = browser.Code.GetType("RecipeBrowser.UIElements.UICraftQueryItemSlot");
+		replaceQuery = querySlotType?.GetMethod("ReplaceWithFake", Flags, null, new[] { typeof(int) }, null)
+			?? querySlotType?.GetMethod("ReplaceWithFake", Flags);
+		var craftUiType = browser.Code.GetType("RecipeBrowser.CraftUI");
+		craftUiInstance = craftUiType?.GetField("instance", Flags);
+		craftSetItem = craftUiType?.GetMethod("SetItem", Flags, null, new[] { typeof(int) }, null);
 		FindBrowserLayout(browser.Code);
 		var player = browser.Code.GetType("RecipeBrowser.RecipeBrowserPlayer");
 		var triggers = player?.GetMethod(nameof(ModPlayer.ProcessTriggers), new[] { typeof(Terraria.GameInput.TriggersSet) });
@@ -96,9 +101,16 @@ public sealed partial class MobileExternalUiSystem
 		if (item == null || item.IsAir) return false;
 		UIElement target = FindQueryDropTarget(point);
 		if (target == null) return false;
-		// The browser returns any previous real item and updates its own recipe
-		// filters/history. The dragged stack stays in its original inventory slot.
-		replaceQuery.Invoke(target, new object[] { item.type });
+		// CraftUI leaves OnItemChanged unsubscribed to avoid recursion, so dropping onto
+		// UICraftQueryItemSlot must go through CraftUI.SetItem to rebuild the craft tree.
+		if (craftQuerySlotType?.IsInstanceOfType(target) == true && craftSetItem != null
+			&& craftUiInstance?.GetValue(null) is { } craftUi) {
+			craftSetItem.Invoke(craftUi, new object[] { item.type });
+		} else {
+			// The browser returns any previous real item and updates its own recipe
+			// filters/history. The dragged stack stays in its original inventory slot.
+			replaceQuery.Invoke(target, new object[] { item.type });
+		}
 		Main.LocalPlayer.mouseInterface = true;
 		return true;
 	}
@@ -149,7 +161,8 @@ public sealed partial class MobileExternalUiSystem
 	private static void UnloadRecipeBrowser() {
 		queryTriggers?.Dispose(); queryTriggers = null;
 		UnloadBrowserLayout();
-		recipeBrowserInstance = null; querySlotType = null; replaceQuery = null; browserVisible = null;
+		recipeBrowserInstance = null; craftUiInstance = null; querySlotType = null; craftQuerySlotType = null;
+		replaceQuery = null; craftSetItem = null; browserVisible = null;
 	}
 }
 
