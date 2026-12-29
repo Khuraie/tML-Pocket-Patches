@@ -220,7 +220,8 @@ internal static class EntityReplayPatch
         }
 
         string? capEnv = Environment.GetEnvironmentVariable("TML_GAME_FRAME_RATE_CAP");
-        return capEnv is "0" or "120" || Terraria.ModLoader.ModLoader.HasMod("HighFPSSupport");
+        int cap = FrameRate.Patcher.ParseFrameCap(capEnv, legacyHighFpsEnabled: false);
+        return FrameRate.Patcher.IsHighFpsCap(cap) || Terraria.ModLoader.ModLoader.HasMod("HighFPSSupport");
     }
 
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)

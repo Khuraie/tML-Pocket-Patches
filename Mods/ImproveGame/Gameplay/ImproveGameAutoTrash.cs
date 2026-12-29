@@ -165,7 +165,6 @@ public partial class MobileInventorySystem
 		Recipe.FindRecipes();
 	}
 
-	[DropTarget("ImproveGame", 60, clearSplit: false)]
 	private bool TryTrashDrop(Vector2 position)
 	{
 		Point point = position.ToPoint();

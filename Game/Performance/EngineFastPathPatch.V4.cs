@@ -21,6 +21,7 @@ using Terraria.Graphics.Renderers;
 using Terraria.ID;
 using Terraria.ModLoader;
 using Terraria.ObjectData;
+using Terraria.Utilities;
 
 namespace MobileLauncher.Patches.Performance;
 
@@ -242,9 +243,14 @@ internal static partial class EngineFastPathPatch
     private static bool _sceneLastBossActive;
     private static bool _sceneValid;
 
-    // V6.3: LiquidRenderer dry-viewport + per-type (normal/shimmer) skip + same-tick dedup
+    // V6.3: LiquidRenderer dry-viewport + per-type (normal/shimmer) skip + same-tick dedup + ABI v3 Rust wet-pass kernel
     private static Func<LiquidRenderer, Delegate?>? _liquidGetWaveFilters;
     private static Action<LiquidRenderer, Rectangle>? _liquidSetDrawArea;
+    private static Action? _liquidFinishEdgeData;
+    private static bool _liquidNativePrepareEnabled;
+    private static NativeRenderKernels.LiquidWorkCell[] _liquidWorkCells = Array.Empty<NativeRenderKernels.LiquidWorkCell>();
+    private static uint[] _liquidEdgeCandidates = Array.Empty<uint>();
+    private static uint[] _liquidLavaCoords = Array.Empty<uint>();
     private static bool _liquidPrepareHookActive;
     private static long _liquidPrepareRunCount;
     private static int _liquidMutationEpoch;
@@ -281,6 +287,33 @@ internal static partial class EngineFastPathPatch
     // Batch 1 (#63): TimeLogger idle syscall gate
     private static Func<bool>? _getTimeLoggerCurrentlyLogging;
     private static Func<bool>? _getTimeLoggerStartNext;
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_cache")]
+    private static extern ref LiquidRenderer.LiquidCache[] LiquidCacheRef(LiquidRenderer renderer);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_drawCache")]
+    private static extern ref LiquidRenderer.LiquidDrawCache[] LiquidDrawCacheRef(LiquidRenderer renderer);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_waveMask")]
+    private static extern ref Color[] LiquidWaveMaskRef(LiquidRenderer renderer);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_drawArea")]
+    private static extern ref Rectangle LiquidDrawAreaRef(LiquidRenderer renderer);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_random")]
+    private static extern ref UnifiedRandom LiquidRandomRef(LiquidRenderer renderer);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "WaveFilters")]
+    private static extern ref Action<Color[], Rectangle>? LiquidWaveFiltersRef(LiquidRenderer renderer);
+
+    [UnsafeAccessor(UnsafeAccessorKind.StaticField, Name = "WATERFALL_LENGTH")]
+    private static extern ref int[] LiquidWaterfallLengthRef(LiquidRenderer unused);
+
+    [UnsafeAccessor(UnsafeAccessorKind.StaticField, Name = "WAVE_MASK_STRENGTH")]
+    private static extern ref byte[] LiquidWaveMaskStrengthRef(LiquidRenderer unused);
+
+    [UnsafeAccessor(UnsafeAccessorKind.StaticField, Name = "VISCOSITY_MASK")]
+    private static extern ref byte[] LiquidViscosityMaskRef(LiquidRenderer unused);
 
     private static void InstallV4Wave2FastPaths(List<IDisposable> created, DetourConfig order, out bool mapHeadOk, out bool waterSkipOk)
     {
@@ -1234,6 +1267,28 @@ internal static partial class EngineFastPathPatch
             ? EmitFieldSetter<LiquidRenderer, Rectangle>(drawAreaField)
             : null;
         ClearLiquidCaches();
+        _liquidFinishEdgeData = null;
+        _liquidNativePrepareEnabled = false;
+        if (NativeRenderKernels.IsLiquidV3Available)
+        {
+            IlInspectionResult prepareInspect = IlConflictGuard.Inspect(internalPrepare);
+            MethodInfo? collectEdge = typeof(LiquidEdgeRenderer).GetMethod("CollectEdgeData", AnyMember);
+            MethodInfo? finishEdge = typeof(LiquidEdgeRenderer).GetMethod("FinishEdgeData", AnyMember, null, Type.EmptyTypes, null);
+            bool collectUnhooked = collectEdge is null ||
+                (!IlConflictGuard.Inspect(collectEdge).HasExternalILHooks && !IlConflictGuard.Inspect(collectEdge).HasExternalDetours);
+            if (!prepareInspect.HasExternalILHooks &&
+                !prepareInspect.HasExternalDetours &&
+                collectUnhooked &&
+                finishEdge is not null &&
+                lrType.GetField("_cache", AnyMember)?.FieldType == typeof(LiquidRenderer.LiquidCache[]) &&
+                lrType.GetField("_drawCache", AnyMember)?.FieldType == typeof(LiquidRenderer.LiquidDrawCache[]) &&
+                lrType.GetField("_waveMask", AnyMember)?.FieldType == typeof(Color[]) &&
+                lrType.GetField("_random", AnyMember)?.FieldType == typeof(UnifiedRandom))
+            {
+                _liquidFinishEdgeData = finishEdge.CreateDelegate<Action>();
+                _liquidNativePrepareEnabled = true;
+            }
+        }
 
         group.Add(new Hook(internalPrepare, (LiquidPrepareHook)OnLiquidInternalPrepareDraw, order));
         group.Add(new Hook(drawNormal, (LiquidDrawNormalHook)OnLiquidDrawNormal, order));
@@ -1385,6 +1440,11 @@ internal static partial class EngineFastPathPatch
         {
             if (self is not null) LiquidStates.Remove(self);
             unchecked { _waveFilterEpoch++; }
+            if (self is not null && _liquidNativePrepareEnabled && TryPrepareLiquidNative(self, drawArea))
+            {
+                _liquidPrepareRunCount++;
+                return;
+            }
             orig(self!, drawArea);
             _liquidPrepareRunCount++;
             return;
@@ -1409,7 +1469,10 @@ internal static partial class EngineFastPathPatch
         {
             // Retry even a dry transition if the original fails partway through a rebuild.
             state.WasActive = true;
-            orig(self, drawArea);
+            if (!_liquidNativePrepareEnabled || !TryPrepareLiquidNative(self, drawArea))
+            {
+                orig(self, drawArea);
+            }
             _liquidPrepareRunCount++;
             state.WasActive = hasLiquid;
             state.Prepared = key;
@@ -1420,6 +1483,264 @@ internal static partial class EngineFastPathPatch
         {
             _liquidSetDrawArea(self, drawArea);
         }
+    }
+
+    private static bool TryPrepareLiquidNative(LiquidRenderer self, Rectangle drawArea)
+    {
+        if (drawArea.Width <= 0 || drawArea.Height <= 0)
+        {
+            return false;
+        }
+
+        Rectangle rect = new Rectangle(drawArea.X - 2, drawArea.Y - 2, drawArea.Width + 4, drawArea.Height + 4);
+        if (rect.Width <= 4 || rect.Height <= 4 || rect.Width > 65536 || rect.Height > 65536)
+        {
+            return false;
+        }
+
+        Tilemap tiles = Main.tile;
+        int worldW = Math.Min(Main.maxTilesX, tiles.Width);
+        int worldH = Math.Min(Main.maxTilesY, tiles.Height);
+        bool[]? tileSolid = Main.tileSolid;
+        bool[]? tileSolidTop = Main.tileSolidTop;
+        bool[]? tilePlatforms = TileID.Sets.Platforms;
+        int[]? wfLengths = LiquidWaterfallLengthRef(self);
+        byte[]? waveStrength = LiquidWaveMaskStrengthRef(self);
+        byte[]? viscMask = LiquidViscosityMaskRef(self);
+
+        if (worldW <= 0 || worldH <= 0 ||
+            tileSolid is null || tileSolidTop is null || tilePlatforms is null ||
+            wfLengths is null || wfLengths.Length < 4 ||
+            waveStrength is null || waveStrength.Length < 5 ||
+            viscMask is null || viscMask.Length < 5 ||
+            !NativeRenderKernels.TryGetTileDataPointers(tiles.Width, tiles.Height, out NativeRenderKernels.TileDataPointers td))
+        {
+            return false;
+        }
+
+        int rectCells = rect.Width * rect.Height;
+        int drawCells = drawArea.Width * drawArea.Height;
+
+        LiquidEdgeRenderer.Clear();
+        bool edgeActive = LiquidEdgeRenderer.Active;
+        LiquidDrawAreaRef(self) = drawArea;
+
+        ref LiquidRenderer.LiquidCache[] cacheArr = ref LiquidCacheRef(self);
+        if (cacheArr is null || cacheArr.Length < rectCells + 1)
+        {
+            cacheArr = new LiquidRenderer.LiquidCache[rectCells + 1];
+        }
+
+        ref LiquidRenderer.LiquidDrawCache[] drawCacheArr = ref LiquidDrawCacheRef(self);
+        if (drawCacheArr is null || drawCacheArr.Length < drawCells + 1)
+        {
+            drawCacheArr = new LiquidRenderer.LiquidDrawCache[drawCells + 1];
+        }
+
+        ref Color[] waveMaskArr = ref LiquidWaveMaskRef(self);
+        if (waveMaskArr is null || waveMaskArr.Length < drawCells)
+        {
+            waveMaskArr = new Color[drawCells];
+        }
+
+        if (_liquidWorkCells.Length < rectCells)
+        {
+            _liquidWorkCells = new NativeRenderKernels.LiquidWorkCell[rectCells];
+        }
+        if (edgeActive && _liquidEdgeCandidates.Length < rectCells)
+        {
+            _liquidEdgeCandidates = new uint[rectCells];
+        }
+        bool collectLava = Dust.lavaBubbles < 200;
+        if (collectLava && _liquidLavaCoords.Length < rectCells)
+        {
+            _liquidLavaCoords = new uint[rectCells];
+        }
+
+        int edgeCount;
+        unsafe
+        {
+            fixed (bool* pSolid = tileSolid)
+            fixed (bool* pSolidTop = tileSolidTop)
+            fixed (bool* pPlatforms = tilePlatforms)
+            fixed (NativeRenderKernels.LiquidWorkCell* pCells = _liquidWorkCells)
+            fixed (uint* pEdgeCands = _liquidEdgeCandidates)
+            {
+                var p1 = new NativeRenderKernels.LiquidPass1Params
+                {
+                    TileStates = td.TileStates,
+                    TileTypes = td.TileTypes,
+                    WallTypes = td.WallTypes,
+                    Liquids = td.Liquids,
+                    TileSolid = (byte*)pSolid,
+                    TileSolidTop = (byte*)pSolidTop,
+                    TilePlatforms = (byte*)pPlatforms,
+                    OutCells = pCells,
+                    TileSolidLen = tileSolid.Length,
+                    TileSolidTopLen = tileSolidTop.Length,
+                    TilePlatformsLen = tilePlatforms.Length,
+                    WorldWidth = worldW,
+                    WorldHeight = worldH,
+                    TileStrideY = tiles.Height,
+                    RectX = rect.X,
+                    RectY = rect.Y,
+                    RectW = rect.Width,
+                    RectH = rect.Height,
+                    EdgeRendererActive = edgeActive ? 1 : 0,
+                };
+
+                edgeCount = NativeRenderKernels.LiquidPreparePass1(
+                    &p1,
+                    pEdgeCands,
+                    edgeActive ? _liquidEdgeCandidates.Length : 0);
+            }
+        }
+
+        if (edgeCount < 0)
+        {
+            return false;
+        }
+
+        if (edgeActive)
+        {
+            int rh = rect.Height;
+            int rx = rect.X;
+            int ry = rect.Y;
+            NativeRenderKernels.LiquidWorkCell[] workCells = _liquidWorkCells;
+            uint[] edgeCands = _liquidEdgeCandidates;
+            unsafe
+            {
+                for (int i = 0; i < edgeCount; i++)
+                {
+                    uint packed = edgeCands[i];
+                    int cx = (int)(packed & 0xFFFFu);
+                    int cy = (int)(packed >> 16);
+                    int cellIdx = cx * rh + cy;
+                    ref NativeRenderKernels.LiquidWorkCell wc = ref workCells[cellIdx];
+
+                    LiquidRenderer.LiquidCache temp = default;
+                    temp.LiquidLevel = wc.LiquidLevel;
+                    temp.IsHalfBrick = (wc.Flags & NativeRenderKernels.LiquidCellIsHalfBrick) != 0;
+                    temp.IsSolid = (wc.Flags & NativeRenderKernels.LiquidCellIsSolid) != 0;
+                    temp.HasLiquid = (wc.Flags & NativeRenderKernels.LiquidCellHasLiquid) != 0;
+                    temp.HasWall = (wc.Flags & NativeRenderKernels.LiquidCellHasWall) != 0;
+                    temp.Type = wc.LiqType;
+
+                    int wx = rx + cx;
+                    int wy = ry + cy;
+                    LiquidEdgeRenderer.CollectEdgeData(&temp, tiles[wx, wy], wx, wy);
+
+                    if (temp.EdgeData.HasValue)
+                    {
+                        LiquidRenderer.LiquidEdgeData ed = temp.EdgeData.Value;
+                        wc.EdgeSrcX = ed.SourceRectangle.X;
+                        wc.EdgeSrcY = ed.SourceRectangle.Y;
+                        wc.EdgeSrcW = ed.SourceRectangle.Width;
+                        wc.EdgeSrcH = ed.SourceRectangle.Height;
+                        wc.EdgeOffX = ed.LiquidOffset.X;
+                        wc.EdgeOffY = ed.LiquidOffset.Y;
+                        wc.LiquidLevel = temp.LiquidLevel;
+                        wc.LiqType = temp.Type;
+                        wc.Flags |= NativeRenderKernels.LiquidCellHasEdgeData;
+                    }
+                }
+            }
+
+            _liquidFinishEdgeData?.Invoke();
+        }
+
+        uint finFlags = 0u;
+        if (edgeActive)
+        {
+            finFlags |= NativeRenderKernels.LiquidFinishFlagEdgeActive;
+        }
+        if (collectLava)
+        {
+            finFlags |= NativeRenderKernels.LiquidFinishFlagCollectLava;
+        }
+
+        int lavaCount;
+        unsafe
+        {
+            fixed (NativeRenderKernels.LiquidWorkCell* pCells = _liquidWorkCells)
+            fixed (LiquidRenderer.LiquidDrawCache* pDraw = drawCacheArr)
+            fixed (Color* pWave = waveMaskArr)
+            fixed (LiquidRenderer.LiquidCache* pCache = cacheArr)
+            fixed (int* pWf = wfLengths)
+            fixed (byte* pWs = waveStrength)
+            fixed (byte* pVm = viscMask)
+            fixed (uint* pLava = _liquidLavaCoords)
+            {
+                var fin = new NativeRenderKernels.LiquidFinishParams
+                {
+                    Cells = pCells,
+                    OutDrawCache = pDraw,
+                    OutWaveMask = (uint*)pWave,
+                    OutCacheBase = (byte*)pCache + NativeRenderKernels.LiquidCacheStrideBytes,
+                    WaterfallLengths = pWf,
+                    WaveMaskStrength = pWs,
+                    ViscosityMask = pVm,
+                    WorldSurface = Main.worldSurface,
+                    RectX = rect.X,
+                    RectY = rect.Y,
+                    RectW = rect.Width,
+                    RectH = rect.Height,
+                    WaterfallLengthsLen = wfLengths.Length,
+                    WaveMaskLen = Math.Min(waveStrength.Length, viscMask.Length),
+                    CacheStrideBytes = NativeRenderKernels.LiquidCacheStrideBytes,
+                    CacheOffHasVis = NativeRenderKernels.LiquidCacheOffHasVis,
+                    CacheOffVisLevel = NativeRenderKernels.LiquidCacheOffVisLevel,
+                    Flags = finFlags,
+                };
+
+                lavaCount = NativeRenderKernels.LiquidPrepareFinish(
+                    &fin,
+                    pLava,
+                    collectLava ? _liquidLavaCoords.Length : 0);
+            }
+        }
+
+        if (lavaCount < 0)
+        {
+            return false;
+        }
+
+        if (lavaCount > 0)
+        {
+            UnifiedRandom rng = LiquidRandomRef(self);
+            uint[] lavaCoords = _liquidLavaCoords;
+            for (int i = 0; i < lavaCount; i++)
+            {
+                if (Dust.lavaBubbles >= 200)
+                {
+                    break;
+                }
+
+                uint packed = lavaCoords[i];
+                int lx = (int)(packed & 0xFFFFu);
+                int ly = (int)(packed >> 16);
+                if (rng.Next(700) == 0)
+                {
+                    Dust.NewDust(new Vector2(lx * 16, ly * 16), 16, 16, 35, 0f, 0f, 0, Color.White, 1f);
+                }
+                if (rng.Next(350) == 0)
+                {
+                    int dustIdx = Dust.NewDust(new Vector2(lx * 16, ly * 16), 16, 8, 35, 0f, 0f, 50, Color.White, 1.5f);
+                    Dust d = Main.dust[dustIdx];
+                    d.velocity *= 0.8f;
+                    d.velocity.X *= 2f;
+                    d.velocity.Y -= rng.Next(1, 7) * 0.1f;
+                    if (rng.Next(10) == 0)
+                    {
+                        d.velocity.Y *= rng.Next(2, 5);
+                    }
+                    d.noGravity = true;
+                }
+            }
+        }
+
+        LiquidWaveFiltersRef(self)?.Invoke(waveMaskArr, self.GetCachedDrawArea());
+        return true;
     }
 
     private static bool ViewportHasAnyLiquid(Rectangle drawArea, out bool hasNormal, out bool hasShimmer)
@@ -1536,6 +1857,11 @@ internal static partial class EngineFastPathPatch
         _liquidSetDrawArea = null;
         _liquidPrepareHookActive = false;
         ClearLiquidCaches();
+        _liquidFinishEdgeData = null;
+        _liquidNativePrepareEnabled = false;
+        _liquidWorkCells = Array.Empty<NativeRenderKernels.LiquidWorkCell>();
+        _liquidEdgeCandidates = Array.Empty<uint>();
+        _liquidLavaCoords = Array.Empty<uint>();
         _liquidMutationEpoch = 0;
         _waveFilterEpoch = 0;
     }

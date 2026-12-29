@@ -8,6 +8,8 @@ Android game and mod patches for [tML Pocket Launcher](https://github.com/Firewo
 | Try a C# patch | Download the [single-file example](https://raw.githubusercontent.com/FireworkSky/tML-Pocket-Patches/main/Examples/Lifecycle.cs) and use **Import patch** in the launcher's patch library. |
 | Package or maintain a patch | Follow the [author guide](docs/patch-authoring.md) for the package layout, version matching, settings and build commands. |
 
+For source changes, see the [assembly and folder guide](skills/patch-source-placement/SKILL.md).
+
 ## Game patches
 
 The base adapters cover Android platform services, touch input, fullscreen presentation and desktop console compatibility. Frame-rate controls adjust foreground rendering while keeping game simulation at 60 Hz. The optional performance suite reads `userdata/PerfConfig.json`. Experimental lightweight hosting runs the server in the game process when enabled. The default uses a dedicated server process. See the [game catalog](Game/manifest.json) for settings, versions and availability.

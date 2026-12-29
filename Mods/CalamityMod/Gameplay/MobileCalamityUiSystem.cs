@@ -6,7 +6,6 @@ using System.Reflection;
 using System.Reflection.Emit;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
-using Microsoft.Xna.Framework.Input.Touch;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.GameInput;
@@ -15,14 +14,12 @@ using Terraria.UI;
 
 namespace MobileJoystick;
 
-// Optional adapter: Calamity owns appearance and saved positions; touch owns its
-// pointer capture so a second joystick finger cannot steal a meter drag.
 public sealed partial class MobileCalamityUiSystem : MobileSystem
 {
 	internal const string DifficultyAdapterId = "CalamityMod.Difficulty";
 	private const MobileInterfaceRegion DifficultyRegion = MobileInterfaceRegion.CalamityDifficulty;
 	private const BindingFlags Flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance;
-	private sealed record Meter(Type Ui, string Prefix, string Texture, int Frames, Func<bool> Visible, int TouchPadding,
+	private sealed record Meter(Type Ui, string Prefix, int Frames, Func<bool> Visible,
 		Func<Texture2D> GetTexture, Func<float> GetPosX, Func<float> GetPosY, Action<float> SetPosX, Action<float> SetPosY,
 		Func<float> GetScale, Action<float> SetScale);
 	private static readonly List<Meter> meters = new();
@@ -44,10 +41,7 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 	private static Rectangle difficultyHitPixels;
 	private static readonly HashSet<Type> drawnMeters = new();
 	private Action<SpriteBatch, Player> drawStealth;
-	private static Meter captured;
-	private static int finger = -1, contactThisFrame = -1;
-	private static bool layoutEditing, moved;
-	private static Vector2 offset, lastPosition;
+	private static bool layoutEditing;
 	internal static bool Available => config != null;
 	// Both Blessing name effects restart SpriteBatch without the tooltip's scissor and
 	// place their particles using desktop text metrics, even when the line is wrapped.
@@ -61,14 +55,10 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		PlayerInput.RealScreenHeight, MobileUiScale.EffectiveModScale, DifficultyProfile?.Get(DifficultyRegion));
 	internal static bool HitsDifficulty(Vector2 point) => Main.playerInventory && UseMobileDifficulty && !Main.ingameOptionsWindow
 		&& !Main.gameMenu && !Main.mapFullscreen && !Main.hideUI && difficultyHitPixels.Contains(point.ToPoint());
-	internal static bool OwnsContact(int id) => id >= 0 && (id == finger || id == contactThisFrame);
-	internal static bool Dragging => finger >= 0;
 	internal static bool Locked {
 		get => !Available || getMeterPosLock == null || getMeterPosLock();
 		set { if (Available) { setMeterPosLock?.Invoke(value); Save(); } }
 	}
-	private static object Member(object instance, string name) => instance?.GetType().GetProperty(name, Flags)?.GetValue(instance)
-		?? instance?.GetType().GetField(name, Flags)?.GetValue(instance);
 	private static object CalamityPlayer { get {
 		if (calamityPlayerType == null) return null;
 		var players = Main.LocalPlayer.ModPlayers;
@@ -172,11 +162,8 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 			RegisterOmnidirectionalDash(calamity.Code);
 			RegisterGodSlayerDash(calamity.Code);
 		}
-		RegisterCharger(calamity);
-		RegisterSummonLayout(calamity);
 		RegisterEnchantLayout(calamity);
 		RegisterDifficultyLayout(calamity.Code);
-		RegisterWorldUis(calamity);
 		configType = calamity.Code.GetType("CalamityMod.CalamityClientConfig");
 		config = configType?.GetProperty("Instance", Flags)?.GetValue(null) ?? configType?.GetField("Instance", Flags)?.GetValue(null);
 		if (config == null || configType.GetProperty("MeterPosLock") == null) { config = null; return; }
@@ -196,13 +183,13 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		visGauntletType = calamity.TryFind<ModItem>("UnstableCastersGauntlet", out var visGauntlet) ? visGauntlet.Type : 0;
 		save = calamity.Code.GetType("CalamityMod.CalamityMod")?.GetMethods(Flags).FirstOrDefault(m => m.Name == "SaveConfig" && m.GetParameters().Length == 1)
 			?? typeof(Terraria.ModLoader.Config.ConfigManager).GetMethod("Save", Flags, null, new[] { typeof(Terraria.ModLoader.Config.ModConfig) }, null);
-		void Add(string typeName, string prefix, string texture, int frames, Func<bool> visible, int touchPadding = 0) {
+		void Add(string typeName, string prefix, string texture, int frames, Func<bool> visible) {
 			Type type = calamity.Code.GetType(typeName);
 			PropertyInfo posX = configType.GetProperty(prefix + "PosX"), posY = configType.GetProperty(prefix + "PosY");
 			if (type?.GetMethod("Draw", Flags, null, new[] { typeof(SpriteBatch), typeof(Player) }, null) is { IsStatic: true }
 				&& type.GetField(texture, Flags) is FieldInfo textureField && posX != null && posY != null) {
 				PropertyInfo scale = FindScaleProperty(prefix);
-				meters.Add(new(type, prefix, texture, frames, visible, touchPadding, StaticTextureGetter(textureField),
+				meters.Add(new(type, prefix, frames, visible, StaticTextureGetter(textureField),
 					ConfigFloat(posX), ConfigFloat(posY), ConfigFloatSetter(posX), ConfigFloatSetter(posY),
 					ConfigFloat(scale), ConfigFloatSetter(scale)));
 			}
@@ -217,7 +204,7 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		Add("CalamityMod.UI.SulphurousWaterMeter.SulphurousWaterMeterUI", "SulphuricWaterMeter", "edgeTexture", 1,
 			() => getSulphWaterOpacity != null && CalamityPlayer is object player && getSulphWaterOpacity(player) > 0f
 				&& (PlayerFlag(getZoneSulphur) || PlayerFlag(getZoneAbyssLayer1)));
-		Add("CalamityMod.UI.FlightBar", "FlightBar", "borderTexture", 1, FlightBarVisible, touchPadding: 12);
+		Add("CalamityMod.UI.FlightBar", "FlightBar", "borderTexture", 1, FlightBarVisible);
 		RegisterLayoutAdapters();
 		foreach (Type type in meters.Select(m => m.Ui).Distinct()) {
 			MethodInfo draw = type.GetMethod("Draw", Flags, null, new[] { typeof(SpriteBatch), typeof(Player) }, null);
@@ -360,7 +347,6 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 			CenterX = center.X / PlayerInput.RealScreenWidth, CenterY = center.Y / PlayerInput.RealScreenHeight, Scale = scale
 		});
 	}
-	internal static bool HitsInteractivePanel(Vector2 point) => HitsSummonPanel(point) || HitsEnchantPanel(point);
 
 	private static Func<Rectangle> RegisterPanelLayout(string id, string nameKey, Func<Rectangle> defaultBounds, Action<SpriteBatch, Rectangle> preview)
 	{
@@ -406,10 +392,7 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 	}
 	private static void DrawMeter(Action<SpriteBatch, Player> orig, SpriteBatch batch, Player player)
 	{
-		bool locked = Locked;
-		bool overrideLock = !locked && ((MobileTouchInput.UsingTouch && Available) || layoutEditing);
-		// Suppress Calamity's independent Mouse.GetState drag while our captured
-		// touch updates the same saved config. Desktop mouse behavior stays native.
+		bool overrideLock = layoutEditing && !Locked;
 		if (overrideLock) setMeterPosLock?.Invoke(true);
 		try { orig(batch, player); }
 		finally { if (overrideLock) setMeterPosLock?.Invoke(false); }
@@ -422,65 +405,23 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		Vector2 size = new Vector2(texture.Width, texture.Height / meter.Frames) * (Main.UIScale * scale);
 		return Utils.CenteredRectangle(center, size);
 	}
-	internal static void ReadInput(IReadOnlyList<MobileTouchContact> contacts)
-	{
-		contactThisFrame = -1;
-		if (!Available || Locked || Main.gameMenu || !Main.hasFocus || Main.ingameOptionsWindow || Main.inFancyUI || MobileChatSystem.IsOpen || Main.mapFullscreen) { Reset(); return; }
-		if (finger >= 0) {
-			foreach (var contact in contacts) if (contact.Id == finger) {
-				contactThisFrame = finger;
-				if (contact.State != TouchLocationState.Invalid && contact.Position != lastPosition) {
-					Vector2 half = Bounds(captured).Size() / 2;
-					Vector2 position = Vector2.Clamp(contact.Position - offset, half, new Vector2(PlayerInput.RealScreenWidth, PlayerInput.RealScreenHeight) - half);
-					SetCenter(captured, position);
-					lastPosition = contact.Position;
-					moved = true;
-				}
-				if (contact.IsReleased) { Reset(); return; }
-				Main.LocalPlayer.mouseInterface = true;
-				return;
-			}
-			Reset();
-		}
-		foreach (var contact in contacts) {
-			if (contact.Id < 0 || MobileJoystickInput.ButtonOwnsContact(contact.Id) || contact.State != TouchLocationState.Pressed || MobileInventorySystem.BlocksControl(contact.Position)) continue;
-			foreach (Meter meter in meters) {
-				if (!meter.Visible()) continue;
-				Rectangle bounds = Bounds(meter);
-				if (bounds.IsEmpty) continue;
-				Rectangle hit = bounds;
-				hit.Inflate(meter.TouchPadding, meter.TouchPadding);
-				if (!hit.Contains(contact.Position.ToPoint())) continue;
-				captured = meter; finger = contactThisFrame = contact.Id;
-				lastPosition = contact.Position;
-				offset = lastPosition - bounds.Center.ToVector2();
-				Main.LocalPlayer.mouseInterface = true;
-				return;
-			}
-		}
-	}
 	private static void Save()
 	{
 		if (!Available || save == null) return;
 		try { save.Invoke(null, new[] { config }); }
 		catch (Exception ex) { MobileControlsSession.Logger.Warn("Could not save Calamity client config", ex); }
 	}
-	private static void Reset() {
-		bool savePosition = moved;
-		captured = null; finger = -1; moved = false;
-		if (savePosition) Save();
-	}
-	public override void OnWorldUnload() { Reset(); ResetWorldUis(); ResetCodebreakerScroll(); contactThisFrame = -1; consumedComputerClick = consumedEnchantClick = false; machineClick = null; difficultyHitPixels = Rectangle.Empty; }
+	public override void OnWorldUnload() => difficultyHitPixels = Rectangle.Empty;
 	public override void Unload() {
-		Reset(); UnloadWorldUis(); ResetCodebreakerScroll(); foreach (var hook in hooks) hook.Dispose(); hooks.Clear(); meters.Clear();
+		foreach (var hook in hooks) hook.Dispose(); hooks.Clear(); meters.Clear();
 		DifficultyAvailable = drewDifficulty = false;
 		isCalamityEnchanted = null;
 		drawStealth = null;
 		getStealthAlpha = null;
 		setStealthAlpha = null;
-		charger = factory = null; machineClick = null; cellTexture = weaponTexture = null;
-		computerApi = null; enchantPanelHit = null; enchantSlotApi = null; powerCellType = visGauntletType = 0; consumedComputerClick = consumedEnchantClick = false;
-		config = null; configType = null; save = null; contactThisFrame = -1; layoutEditing = false;
+		enchantPanelHit = null;
+		visGauntletType = 0;
+		config = null; configType = null; save = null; layoutEditing = false;
 		calamityPlayerType = calamityGlobalItemType = null; calamityPlayerIndex = calamityGlobalItemIndex = -1;
 		getMeterPosLock = getConfigStealthMeter = getConfigChargeMeter = getConfigFlightBar = null; setMeterPosLock = null;
 		getRageEnabled = getAdrenalineEnabled = getWearingRogueArmor = getUsesCharge = getZoneSulphur = getZoneAbyssLayer1 = null;

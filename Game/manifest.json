@@ -2,14 +2,14 @@
   {
     "id": "mobile-base",
     "scope": "game",
-    "name": "资源与平台兼容",
-    "description": "资源校验、离线创意工坊、日志与 Android 系统服务。复用启动器兼容层。",
+    "name": "Asset and platform compatibility",
+    "description": "Uses the launcher’s compatibility layer for asset verification, offline Workshop access, logging, and Android system services.",
     "version": "1.2.0",
     "required": true,
     "settings": [
       {
         "key": "logPlatform",
-        "label": "启动时记录平台与目录信息",
+        "label": "Log platform and paths at startup",
         "type": "boolean",
         "default": true
       }
@@ -18,22 +18,22 @@
   {
     "id": "mobile-touch",
     "scope": "game",
-    "name": "MobileJoystick 触摸适配",
-    "description": "连接 FNA 原生多点触摸，并加载双摇杆、触屏背包、菜单和自定义界面布局。",
+    "name": "MobileJoystick touch support",
+    "description": "Connects native FNA multitouch to dual joysticks, touch inventory, menus, and custom layouts.",
     "version": "1.0.14",
     "required": true
   },
   {
     "id": "mobile-fullscreen",
     "scope": "game",
-    "name": "全屏显示",
-    "description": "按实际 Surface 同步显示与全屏呈现，适配系统栏和窗口重建。",
+    "name": "Fullscreen display",
+    "description": "Syncs fullscreen rendering with the Android Surface and handles system bars and window recreation.",
     "version": "1.1.2",
     "required": true,
     "settings": [
       {
         "key": "sampleMs",
-        "label": "帧统计采样周期（毫秒）",
+        "label": "Frame statistics sampling interval (ms)",
         "type": "integer",
         "default": 1000,
         "min": 250,
@@ -44,14 +44,14 @@
   {
     "id": "mobile-console",
     "scope": "game",
-    "name": "控制台兼容",
-    "description": "适配 Android 不支持的桌面控制台操作；日志由启动器管理。",
+    "name": "Console compatibility",
+    "description": "Adapts desktop console operations for Android. The launcher manages logs.",
     "version": "1.0.3",
     "required": true,
     "settings": [
       {
         "key": "readKey",
-        "label": "控制台读取按键时返回",
+        "label": "Simulated console key",
         "type": "choice",
         "default": "Enter",
         "choices": [
@@ -65,16 +65,16 @@
   {
     "id": "mobile-framerate",
     "scope": "game",
-    "name": "游戏帧率上限",
-    "description": "保持 60 Hz 游戏逻辑，提高前台绘制上限；不支持的时序会自动回退。",
+    "name": "Game frame rate cap",
+    "description": "Raises the rendering cap in the foreground while keeping game logic at 60 Hz, with automatic fallback when needed.",
     "version": "0.2.0",
     "required": true
   },
   {
     "id": "mobile-perf",
     "scope": "game",
-    "name": "性能优化套件",
-    "description": "启用后自动应用已验证的移动端优化预设（低延迟 GC、内存与资源池精简、音乐按需解码、全字库绘制快路径、区块预构建、合批优化、大型模组包专项修复、联机优化、屏外粒子剔除与温控预算），可在 userdata/PerfConfig.json 中按项微调。",
+    "name": "Performance optimization suite",
+    "description": "Applies the verified mobile optimization preset on launch (low-latency GC, memory & pool trimming, lazy music decoding, full-Unicode font fast path, section pre-framing, draw batching, heavy modpack fixes, multiplayer tuning, off-screen particle culling, and thermal budgets). Individual flags can be tuned in userdata/PerfConfig.json.",
     "version": "0.3.0",
     "required": false,
     "defaultEnabled": true,
@@ -83,8 +83,8 @@
   {
     "id": "mobile-hosting",
     "scope": "game",
-    "name": "轻量联机（实验性）",
-    "description": "开启后默认使用轻量联机，关闭后默认使用 PC 版独立服务器。可在游戏内的开服配置之后为本次房间选择方式。轻量模式节省内存，部分模组可能卡死。",
+    "name": "Lightweight hosting (experimental)",
+    "description": "Sets lightweight hosting as the default. Turn it off to default to the dedicated server. You can choose either mode after configuring a room. Lightweight hosting saves memory, but some mods may freeze.",
     "version": "0.1.0",
     "required": false
   }

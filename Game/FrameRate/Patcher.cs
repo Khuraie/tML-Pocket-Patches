@@ -20,9 +20,42 @@ namespace MobileLauncher.Patches.FrameRate;
 public static class Patcher
 {
     internal const int UnlimitedNativeTargetFps = 240;
+    internal const int MinCustomFrameCap = 30;
+    internal const int MaxCustomFrameCap = 240;
     internal const int MaxFixedStepUpdatesPerDraw = 5;
     private const double OneSixtiethSeconds = 1.0 / 60.0;
     private const long DefaultFixedStepTicks = 166667L;
+
+    internal static int ParseFrameCap(string? rawEnv, bool legacyHighFpsEnabled)
+    {
+        if (string.IsNullOrWhiteSpace(rawEnv))
+        {
+            return legacyHighFpsEnabled ? 120 : 60;
+        }
+
+        if (!int.TryParse(
+            rawEnv.Trim(),
+            System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out int parsed))
+        {
+            return 60;
+        }
+
+        if (parsed <= 0)
+        {
+            return 0;
+        }
+
+        return Math.Clamp(parsed, MinCustomFrameCap, MaxCustomFrameCap);
+    }
+
+    internal static bool IsHighFpsCap(int frameCap) => frameCap == 0 || frameCap > 60;
+
+    internal static bool IsSubSixtyCap(int frameCap) => frameCap > 0 && frameCap < 60;
+
+    internal static FrameSkipMode ResolveForegroundFrameSkipMode(int frameCap) =>
+        IsSubSixtyCap(frameCap) ? FrameSkipMode.On : FrameSkipMode.Off;
 
     internal static bool ShouldCapFixedStepCatchUp(
         int updatesSinceLastPresent,
@@ -86,7 +119,8 @@ public static class Patcher
     private delegate bool UnloadHook(UnloadOrig orig);
     private static readonly List<IDisposable> hooks = new();
     private static FramePacer pacer = new(120);
-    private static readonly FramePacer stockPacer = new(60);
+    // Match FNA's 166,667-tick (16.6667 ms) fixed step so Game.Tick never re-enters Thread.Sleep(1).
+    private static readonly FramePacer stockPacer = new(DefaultFixedStepTicks * 100L);
     private static ThirtyFpsSpiralBreaker spiralBreaker;
     private static int updatesSinceLastPresent;
     private static bool breakThirtyFpsLockNextUpdate;
@@ -94,6 +128,8 @@ public static class Patcher
     private static ILHook? timingHook;
     private static IAndroidBridge? bridge;
     private static int lastNativeTargetFps;
+    private static bool runtimeVsyncSynced;
+    private static int foregroundFramesSinceReady;
     internal static string? LastError { get; private set; }
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "accumulatedElapsedTime")]
@@ -140,9 +176,11 @@ public static class Patcher
         updatesSinceLastPresent = 0;
         breakThirtyFpsLockNextUpdate = false;
         lastNativeTargetFps = 0;
+        runtimeVsyncSynced = false;
+        foregroundFramesSinceReady = 0;
     }
 
-    internal static void InstallStockSixtyFpsGuard(List<IDisposable> sessionHooks)
+    internal static void InstallFixedStepCatchUpGuard(List<IDisposable> sessionHooks)
     {
         try
         {
@@ -152,18 +190,39 @@ public static class Patcher
         }
         catch (Exception ex)
         {
+            Console.WriteLine($"[TModLoaderFrameRatePatch] Fixed-step catch-up guard skipped: {ex.Message}");
+        }
+    }
+
+    internal static void InstallStockSixtyFpsGuard(List<IDisposable> sessionHooks)
+    {
+        try
+        {
+            InstallFixedStepCatchUpGuard(sessionHooks);
+            sessionHooks.Add(new Hook(
+                Method(typeof(GraphicsDeviceManager), "OnPreparingDeviceSettings", typeof(object), typeof(PreparingDeviceSettingsEventArgs)),
+                (PrepareHook)Prepare));
+            string mode = IsSwappyEnabledByEnv() ? "swappy" : FramePacer.IsNativeHighResTimerAvailable ? "native-rtss" : "cpu-rtss";
+            Console.WriteLine($"[TModLoaderFrameRatePatch] Stock 60 FPS pacing: mode={mode}, vsync={(WantPresentationVsync ? "on" : "off")}.");
+        }
+        catch (Exception ex)
+        {
             Console.WriteLine($"[TModLoaderFrameRatePatch] 60 FPS spiral-breaker hook skipped: {ex.Message}");
         }
     }
 
     private static void OnStockSixtyFpsDoUpdate(DoUpdateOrig orig, Main main, ref GameTime gameTime)
     {
-        if (timingHook == null && foregroundFrameCap == 60 && !Main.dedServ)
+        bool guardActive = (timingHook == null || IsSubSixtyCap(foregroundFrameCap)) && !Main.dedServ;
+        if (guardActive)
         {
             // Only count fixed-timestep catch-up ticks (FrameSkipMode.On); under Subtle/Off,
             // spin-wait ticks return via SuppressDraw() before accumulating 1/60s and must never
             // zero Main.UpdateTimeAccumulator (causes a permanent 0 FPS livelock).
-            bool fixedStepOn = main.IsFixedTimeStep && Main.FrameSkipMode == FrameSkipMode.On;
+            bool effectiveFrameSkipOn = timingHook != null
+                ? IsSubSixtyCap(foregroundFrameCap)
+                : Main.FrameSkipMode == FrameSkipMode.On;
+            bool fixedStepOn = main.IsFixedTimeStep && effectiveFrameSkipOn;
             if (fixedStepOn)
             {
                 updatesSinceLastPresent++;
@@ -179,7 +238,7 @@ public static class Patcher
                 !Main.gameMenu &&
                 !Main.gamePaused &&
                 !Performance.ModLoadFastPathPatch.IsLoadingOrSplash &&
-                ShouldCapFixedStepCatchUp(updatesSinceLastPresent, main.IsFixedTimeStep, Main.FrameSkipMode);
+                ShouldCapFixedStepCatchUp(updatesSinceLastPresent, main.IsFixedTimeStep, FrameSkipMode.On);
             if (fixedStepOn && (breakThirtyFpsLockNextUpdate || capCatchUp))
             {
                 bool forceFullClear = breakThirtyFpsLockNextUpdate;
@@ -231,7 +290,7 @@ public static class Patcher
 
     private static bool IsForeground => !Main.dedServ && Main.instance?.IsActive == true;
 
-    internal static int ActiveTargetFps => timingHook != null && IsForeground ? foregroundFrameCap : 60;
+    internal static int ActiveTargetFps => IsForeground ? foregroundFrameCap : 60;
 
     internal static void PaceStockFrames(IAndroidBridge androidBridge, double frameMs = 0.0, double presentMs = 0.0)
     {
@@ -304,7 +363,15 @@ public static class Patcher
     private static bool IsNativeFramePacingActive() => bridge?.IsFramePacingActive == true;
     private static bool UseNativePacing => foregroundFrameCap != 0 && IsNativeFramePacingActive();
     private static bool WantPresentationVsync =>
-        ShouldUseVsyncForPresentation(foregroundFrameCap, IsNativeFramePacingActive(), IsSwappyEnabledByEnv());
+        runtimeVsyncSynced
+            ? UseNativePacing
+            : ShouldUseVsyncForPresentation(foregroundFrameCap, IsNativeFramePacingActive(), IsSwappyEnabledByEnv());
+
+    internal static void ApplyPresentationInterval(PresentationParameters parameters)
+    {
+        parameters.PresentationInterval =
+            WantPresentationVsync ? PresentInterval.One : PresentInterval.Immediate;
+    }
 
     private static void SyncNativeTargetFps(int fps)
     {
@@ -325,15 +392,24 @@ public static class Patcher
         try
         {
             timingHook = new ILHook(Method(typeof(Main), "DoUpdate", typeof(GameTime).MakeByRefType()), UseNativeAccumulator);
+            runtimeVsyncSynced = false;
+            foregroundFramesSinceReady = 0;
             SyncNativeTargetFps(ActiveTargetFps);
             string cap = foregroundFrameCap == 0 ? "unlimited" : $"{foregroundFrameCap} FPS";
-            string pacing = foregroundFrameCap == 0 ? "uncapped" : UseNativePacing ? "swappy" : "cpu-fallback";
-            Console.WriteLine($"[TModLoaderFrameRatePatch] Ready: foreground render cap={cap}, native simulation=60 Hz, pacing={pacing}; tML MVID={typeof(Main).Module.ModuleVersionId}.");
+            string pacing = foregroundFrameCap == 0
+                ? "uncapped"
+                : UseNativePacing
+                    ? "swappy"
+                    : FramePacer.IsNativeHighResTimerAvailable ? "native-rtss" : "cpu-rtss";
+            string simMode = IsSubSixtyCap(foregroundFrameCap) ? "fixed-step-60hz" : "60hz-accumulator";
+            Console.WriteLine($"[TModLoaderFrameRatePatch] Ready: foreground render cap={cap}, native simulation={simMode}, pacing={pacing}; tML MVID={typeof(Main).Module.ModuleVersionId}.");
             Main.QueueMainThreadAction(() =>
             {
                 if (timingHook == null || Main.graphics == null) return;
                 bool wantVsync = WantPresentationVsync;
-                if (Main.graphics.SynchronizeWithVerticalRetrace == wantVsync) return;
+                PresentInterval desired = wantVsync ? PresentInterval.One : PresentInterval.Immediate;
+                PresentInterval? current = Main.graphics.GraphicsDevice?.PresentationParameters.PresentationInterval;
+                if (Main.graphics.SynchronizeWithVerticalRetrace == wantVsync && current == desired) return;
                 Main.graphics.SynchronizeWithVerticalRetrace = wantVsync;
                 Main.graphics.ApplyChanges();
             });
@@ -381,16 +457,35 @@ public static class Patcher
         }
     }
 
-    private static FrameSkipMode ReadFrameSkip() => IsForeground ? FrameSkipMode.Off : Main.FrameSkipMode;
+    private static FrameSkipMode ReadFrameSkip() =>
+        IsForeground ? ResolveForegroundFrameSkipMode(foregroundFrameCap) : Main.FrameSkipMode;
 
     private static void Tick(TickOrig orig, Game game)
     {
         SyncNativeTargetFps(ActiveTargetFps);
         if (timingHook != null && game is Main && IsForeground)
         {
+            if (!runtimeVsyncSynced && !Performance.ModLoadFastPathPatch.IsLoadingOrSplash)
+            {
+                if (++foregroundFramesSinceReady >= 2)
+                {
+                    runtimeVsyncSynced = true;
+                    // If Swappy auto-bypassed at runtime (e.g. non-divisor cap on an OEM that ignored
+                    // setFrameRate), switch PresentInterval to Immediate once so RTSS is the sole pacer.
+                    if (foregroundFrameCap != 0 && !IsNativeFramePacingActive() && Main.graphics != null)
+                    {
+                        PresentInterval? current = Main.graphics.GraphicsDevice?.PresentationParameters.PresentationInterval;
+                        if (current != PresentInterval.Immediate)
+                        {
+                            Main.graphics.SynchronizeWithVerticalRetrace = false;
+                            Main.graphics.ApplyChanges();
+                        }
+                    }
+                }
+            }
             if (foregroundFrameCap != 0)
                 pacer.WaitForNextFrame(IsNativeFramePacingActive());
-            game.IsFixedTimeStep = false;
+            game.IsFixedTimeStep = IsSubSixtyCap(foregroundFrameCap);
         }
         else pacer.Reset();
         orig(game);
@@ -399,16 +494,14 @@ public static class Patcher
     private static void Prepare(PrepareOrig orig, GraphicsDeviceManager manager, object sender, PreparingDeviceSettingsEventArgs args)
     {
         orig(manager, sender, args);
-        if (timingHook != null && !Main.dedServ)
-            args.GraphicsDeviceInformation.PresentationParameters.PresentationInterval =
-                WantPresentationVsync ? PresentInterval.One : PresentInterval.Immediate;
+        if (!Main.dedServ)
+            ApplyPresentationInterval(args.GraphicsDeviceInformation.PresentationParameters);
     }
 
     private static void Reset(ResetOrig orig, GraphicsDevice device, PresentationParameters parameters, GraphicsAdapter adapter)
     {
-        if (timingHook != null && !Main.dedServ)
-            parameters.PresentationInterval =
-                WantPresentationVsync ? PresentInterval.One : PresentInterval.Immediate;
+        if (!Main.dedServ)
+            ApplyPresentationInterval(parameters);
         orig(device, parameters, adapter);
     }
 
@@ -424,5 +517,7 @@ public static class Patcher
         breakThirtyFpsLockNextUpdate = false;
         bridge = null;
         lastNativeTargetFps = 0;
+        runtimeVsyncSynced = false;
+        foregroundFramesSinceReady = 0;
     }
 }

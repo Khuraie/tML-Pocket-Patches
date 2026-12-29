@@ -1,5 +1,3 @@
-using System;
-using System.Collections.Generic;
 using System.Text.Json;
 using Terraria.Localization;
 
@@ -10,7 +8,7 @@ internal static class PatchText
     private static readonly Lazy<Dictionary<string, Dictionary<string, string>>> Messages = new(() =>
     {
         using var stream = typeof(PatchText).Assembly.GetManifestResourceStream("MobileLauncher.Patches.Messages");
-        return JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, string>>>(stream!)!;
+        return JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, string>>>(stream!);
     });
 
     internal static string Get(string key, params object[] arguments) =>

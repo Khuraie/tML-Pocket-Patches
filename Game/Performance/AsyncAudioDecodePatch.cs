@@ -118,8 +118,11 @@ internal static class AsyncAudioDecodePatch
             created.Add(new Hook(PerfPatchManager.Method(typeof(OGGAudioTrack), nameof(OGGAudioTrack.Reuse)), (OggVoidHook)OnReuse, order));
             created.Add(new Hook(PerfPatchManager.Method(typeof(OGGAudioTrack), nameof(OGGAudioTrack.Dispose)), (OggVoidHook)OnDispose, order));
             created.Insert(0, new ShutdownDisposable());
+            NativeVorbisAudioPatch.SyncHooks(config);
 
-            Console.WriteLine("[MobilePerfAudio] Async OGG music prefetch enabled (ring=10x4KB, lowWater=6).");
+            Console.WriteLine(
+                $"[MobilePerfAudio] Async OGG music prefetch enabled (ring=10x4KB, lowWater=6, " +
+                $"decoder={(NativeVorbisAudioPatch.IsActive ? "rust-vorbisfile" : "nvorbis")}).");
             return created;
         }
         catch (Exception ex)
@@ -306,6 +309,7 @@ internal static class AsyncAudioDecodePatch
                 }
 
                 int generation;
+                int writeIdx;
                 lock (state.RingLock)
                 {
                     if (state.Count >= RingCapacity)
@@ -314,10 +318,27 @@ internal static class AsyncAudioDecodePatch
                     }
 
                     generation = state.Generation;
+                    writeIdx = state.WriteIdx;
                 }
 
                 try
                 {
+                    byte[] dstSlot = state.Ring[writeIdx];
+                    if (NativeVorbisAudioPatch.TryDecodeIntoBuffer(state.Track, dstSlot, ChunkSize))
+                    {
+                        lock (state.RingLock)
+                        {
+                            if (!state.Active || state.Disposed || state.Count >= RingCapacity || state.Generation != generation)
+                            {
+                                break;
+                            }
+
+                            state.WriteIdx = (writeIdx + 1) % RingCapacity;
+                            state.Count++;
+                        }
+                        continue;
+                    }
+
                     prepare(state.Track);
                     byte[]? src = getBuf(state.Track);
                     if (src is null || src.Length < ChunkSize)

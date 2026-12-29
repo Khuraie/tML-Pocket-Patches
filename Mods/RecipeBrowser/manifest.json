@@ -3,14 +3,14 @@
     "id": "touch-recipebrowser",
     "scope": "mod",
     "name": "RecipeBrowser",
-    "description": "配方查询和界面布局",
+    "description": "Recipe search and interface layout",
     "version": "1",
     "targetMod": "RecipeBrowser",
     "required": true,
     "settings": [
       {
         "key": "queryRadius",
-        "label": "拖放查询的吸附范围",
+        "label": "Query drop snap radius",
         "type": "integer",
         "default": 16,
         "min": 0,

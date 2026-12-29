@@ -548,7 +548,7 @@ public sealed partial class MobileExternalUiSystem
 				mouseInfo = PlayerInput.MouseInfo; mouseInfoOld = PlayerInput.MouseInfoOld;
 				float ui = Main.UIScale;
 				if (MobileMouseButtons.ScopedUiMouse.HasValue) {
-					layerCoords = new MobileModPopupTouch.PointerScope.LayerCoordinates(offset, scale, ui);
+					layerCoords = new MobileModPopupTouch.PointerScope.LayerCoordinates(new ExternalUiTransform(scale, offset), ui);
 				} else {
 					Vector2 shift = offset / ui;
 					Main.mouseX = (int)MathF.Round((x - shift.X) / scale);

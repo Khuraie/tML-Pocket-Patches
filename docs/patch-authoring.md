@@ -36,14 +36,16 @@ Use relative payload paths with forward slashes and ASCII letters, digits, under
 
 A feature can declare up to 32 settings. Each has a unique `key`, a display `label`, a `type` and a typed `default`. Use `boolean` for switches, `integer` with inclusive `min` and `max`, or `choice` with a list of distinct strings in `choices`. A standalone source file declares the same array on a single `// pocket-settings: [...]` line. Read validated values from `context.Settings`, for example `context.Settings.GetProperty("logLoad").GetBoolean()`.
 
-The first source compilation needs the launcher's downloadable .NET reference pack. The compiler can reference tModLoader, FNA, ReLogic, RuntimeDetour, the SDK and the target mod. Successful compilations are cached per instance. Check the feature's last-run status for a missing mod or version mismatch and the game log for compiler messages with file names and line numbers. [Compiler](../Runtime/SourceCompiler.cs) · [Load and unload lifecycle](../Runtime/ExternalPatches.cs)
+The first source compilation needs the launcher's downloadable .NET reference pack. The compiler can reference tModLoader, FNA, ReLogic, RuntimeDetour, the SDK and the target mod. Successful compilations are cached per instance. Check the feature's last-run status for a missing mod or version mismatch and the game log for compiler messages with file names and line numbers. [Compiler](../Runtime/ModTargets/SourceCompiler.cs) · [Load and unload lifecycle](../Runtime/ModTargets/ExternalPatches.cs)
 
 ## Maintain bundled patches
+
+Use the [source placement guide](../skills/patch-source-placement/SKILL.md) before adding files. Put single-mod performance work under the target mod's `Runtime/Performance/` folder. Shared coordination belongs in `Game/Performance/`. The game performance manager also owns internal optimizations that have no separate catalog switch. Keep their existing runtime namespace and activation rules.
 
 - Put game-wide code under `Game/` and update the [game manifest](../Game/manifest.json).
 - Put mod-specific adapters in `Mods/<internal mod name>/` and update that mod's manifest. The Android catalog reads these manifests. A bundled catalog manifest is an array of entries. The importable package manifest above is an object.
 - Place adapters that use the launcher's shared HUD, inventory and input types under `Gameplay/`. A switchable system declares its fully qualified `gameplaySystem`, `required: false` and an explicit `defaultEnabled`. [Calamity example](../Mods/CalamityMod)
-- Put managed hooks under `Runtime/` inside the mod directory. A bundled optional hook declares an `entryPoint` and exact `targetModVersion`. Its static `Install(Mod)` returns a disposable handle. Built-in settings use the catalog feature ID. [NoxusBoss example](../Mods/NoxusBoss) · [Target matching](../Runtime/TargetedPatches.cs)
+- Put managed hooks under `Runtime/` inside the mod directory. A bundled optional hook declares an `entryPoint` and exact `targetModVersion`. Its static `Install(Mod)` returns a disposable handle. Built-in settings use the catalog feature ID. [NoxusBoss example](../Mods/NoxusBoss) · [Target matching](../Runtime/ModTargets/TargetedPatches.cs)
 
 ### Build against an installed game
 

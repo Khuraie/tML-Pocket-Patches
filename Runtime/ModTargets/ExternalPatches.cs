@@ -13,7 +13,7 @@ internal static class ExternalPatches
 {
     private static readonly JsonElement EmptySettings = JsonSerializer.SerializeToElement(new Dictionary<string, object>());
     private static string? Plan => Environment.GetEnvironmentVariable("TML_EXTERNAL_PATCH_PLAN");
-    internal static bool HasSelection => !string.IsNullOrEmpty(Plan) && File.Exists(Plan);
+    private static bool HasSelection => !string.IsNullOrEmpty(Plan) && File.Exists(Plan);
 
     internal static void Load(List<IDisposable> applied)
     {

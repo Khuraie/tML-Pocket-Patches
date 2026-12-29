@@ -60,19 +60,21 @@ public sealed class PatchSession : IDisposable
             AppContext.SetData("tMLPocket.StartDedicatedHost", (Action)Hosting.DedicatedServer.StartRoom);
             AppContext.SetData("tMLPocket.StartIntegratedHost", (Action)Hosting.Patcher.StartIntegrated);
             AppContext.SetData("tMLPocket.CanStartIntegratedHost", (Func<bool>)Hosting.Patcher.CanStartIntegrated);
-            int frameCap = Environment.GetEnvironmentVariable("TML_GAME_FRAME_RATE_CAP") switch
-            {
-                "0" => 0,
-                "120" => 120,
-                null when enabled.Contains("mobile-framerate") => 120,
-                _ => 60
-            };
-            bridge.SetTargetFrameRate(FrameRate.Patcher.ResolveNativeTargetFps(frameCap == 0 ? 0 : 60));
+            int frameCap = FrameRate.Patcher.ParseFrameCap(
+                Environment.GetEnvironmentVariable("TML_GAME_FRAME_RATE_CAP"),
+                enabled.Contains("mobile-framerate"));
+            bridge.SetTargetFrameRate(FrameRate.Patcher.ResolveNativeTargetFps(frameCap));
             FrameRate.Patcher.AttachBridge(bridge, frameCap);
-            if (frameCap == 60)
+            if (FrameRate.Patcher.Initialize(IntPtr.Zero, 0) != 0)
+            {
                 FrameRate.Patcher.InstallStockSixtyFpsGuard(session.hooks);
-            if (frameCap != 60 && FrameRate.Patcher.Initialize(IntPtr.Zero, 0) != 0)
-                bridge.ShowToast("高帧率补丁安装失败，已回退为原生帧率");
+                if (frameCap != 60)
+                    bridge.ShowToast(PatchText.Get("FrameRateFallback"));
+            }
+            else
+            {
+                FrameRate.Patcher.InstallFixedStepCatchUpGuard(session.hooks);
+            }
             bool enableGcTuning = enabled.Contains("mobile-perf-gc") || IsTruthyEnv("TML_PERF_GC_TUNING");
             if (enableGcTuning && Performance.GcTuningPatch.Initialize(bridge) != 0)
                 Console.WriteLine("[MobilePatches] GC tuning patch initialization failed; continuing with default GC behavior.");

@@ -1,0 +1,13 @@
+[
+  {
+    "id": "touch-autoreroll",
+    "scope": "mod",
+    "name": "Reforge",
+    "description": "Panel layout and touch input",
+    "version": "1",
+    "targetMod": "AutoReroll",
+    "required": false,
+    "defaultEnabled": true,
+    "gameplaySystem": "MobileJoystick.AutoRerollLayout"
+  }
+]

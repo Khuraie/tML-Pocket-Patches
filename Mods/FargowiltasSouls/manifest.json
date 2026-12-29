@@ -3,14 +3,14 @@
     "id": "touch-fargowiltassouls",
     "scope": "mod",
     "name": "FargowiltasSouls",
-    "description": "饰品栏与技能布局",
+    "description": "Accessory slots and skill layout",
     "version": "1",
     "targetMod": "FargowiltasSouls",
     "required": true,
     "settings": [
       {
         "key": "skillButton",
-        "label": "显示背包技能按钮",
+        "label": "Show inventory skill button",
         "type": "boolean",
         "default": true
       }

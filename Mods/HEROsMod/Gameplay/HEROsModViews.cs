@@ -14,7 +14,8 @@ public sealed partial class MobileExternalUiSystem
 			LoadHeroHotbar(hero);
 			Type master = hero.Code.GetType("HEROsMod.UIKit.MasterView");
 			FieldInfo root = master?.GetField("masterView", Flags);
-			RegisterLegacyView(hero, "HEROsMod.UIKit.UIView", "HerosMod: UI", () => new[] { ("masterView", root?.GetValue(null)) }, containerRoot: "masterView");
+			var api = RegisterLegacyView(hero, "HEROsMod.UIKit.UIView", "HerosMod: UI", () => new[] { ("masterView", root?.GetValue(null)) }, containerRoot: "masterView");
+			LoadHeroPrefix(api, hero.Code.GetType("HEROsMod.HEROsModServices.PrefixWindow"));
 		}
 	}
 }

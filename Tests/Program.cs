@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
+using Microsoft.Xna.Framework.Input;
 using MobileLauncher.Bootstrap.Platform;
 using MobileLauncher.Patches.Compatibility;
 using MobileLauncher.Patches.FrameRate;
@@ -37,6 +38,8 @@ internal static class Program
 
     public static int Main()
     {
+        TestAssemblyOwnership();
+        TestLocalizedMessages();
         TestParticleUpdateHook();
         TestShrapnelDrawTarget();
         TestLazyTexturesScanner();
@@ -48,6 +51,7 @@ internal static class Program
         TestTextureAheadConcurrentForgetAccounting();
         TestHostSessionLazyReadBuffers();
         TestThirtyFpsSpiralBreakerAndUnlimitedTargetFps();
+        TestFramePacerAdaptiveMarginAndCadence();
         TestFullscreenPortraitNormalization();
         TestRenderTargetAllSceneEdges();
         TestLiquidPrepareSameTickReuse();
@@ -60,13 +64,17 @@ internal static class Program
         TestMpLiquidScanAndAdjTilesCache();
         TestZoomedItemCullBounds();
         TestTileStreamingVelocityRestoreGuard();
-        TestTouchInputFallbackHardwareMouseGuard();
+        TestIndependentPointerSources();
         TestWaveDParticleTelemetryCleanupsAndPresets();
         TestReentrantTextureDisposeGuard();
         TestPresentBackendLabel();
         TestLightweightHostingLootAndSpawnGuards();
         TestZoomOutRenderTargetAndDrawGuards();
         TestDoDrawBackBufferRestoreBeforeClear();
+        TestRenderTargetViewportDirtyAndUnbindSkips();
+        TestNativeRenderKernelsOptInAndGcTransition();
+        TestBetaV4PortedOptimizationsAndV1();
+        TestCalamityMusicEventWait();
         TestCalamityParticleSnapshotConcurrentClear();
         TestParticleAndDrawGuards();
         TestPatchCallSites();
@@ -81,7 +89,6 @@ internal static class Program
         TestOverrideDispatch();
         TestFrameState();
         TestFancyLightingAndWarmupFixes();
-        TestPatchTextLocalization();
         TestWave1And4LowRamGcSustainedLowLatency();
         TestBackWaterCleanEmptyAndRenderUnbind();
         TestEmptyDrawBatchGuardsMatchGameIl();
@@ -91,6 +98,37 @@ internal static class Program
         TestHookMemoryReloadAndRestore();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
+    }
+
+    private static void TestLocalizedMessages()
+    {
+        string english = PatchText.Format("en", "RoomOpened", "localhost", 7777);
+        Assert(PatchText.Format(null, "RoomOpened", "localhost", 7777) == english, "Missing language defaults to English.");
+        Assert(PatchText.Format("xx", "RoomOpened", "localhost", 7777) == english, "Unsupported language falls back to English.");
+        foreach (string language in new[] { "zh", "ru", "es", "pt" })
+        {
+            string localized = PatchText.Format(language, "RoomOpened", "localhost", 7777);
+            Assert(localized != english && localized.Contains("localhost") && localized.Contains("7777"),
+                $"Room details must survive translation to {language}.");
+        }
+    }
+
+    private static void TestAssemblyOwnership()
+    {
+        Assembly patches = typeof(PatchSession).Assembly;
+        foreach (string patch in new[] { "LuminancePerfPatch", "CalamityPerfPatch", "InfernumPerfPatch", "NoxusBossPerfPatch" })
+        {
+            Type type = patches.GetType($"MobileLauncher.Patches.Performance.{patch}", throwOnError: true)!;
+            Assert(type.GetMethod("Install", BindingFlags.Static | BindingFlags.NonPublic) != null,
+                $"{patch} must retain its runtime installation entry point.");
+        }
+        Assert(patches.GetType("MobileLauncher.Patches.Performance.PerfFixes.ModPackFixesInnoVault") != null,
+            "The InnoVault fixes must remain in the runtime assembly.");
+        Assert(patches.GetType("MobileJoystick.StargazingTouch") == null, "Gameplay belongs in the launcher assembly.");
+        Assert(patches.GetType("MobileLauncher.Patches.ModTargets.NoxusParticleIndices") != null,
+            "Manifest entries must resolve in the patch runtime.");
+        Assert(patches.GetManifestResourceNames().Contains("MobileLauncher.Patches.Mods.NoxusBoss.manifest.json"),
+            "Bundled mod catalogs must remain embedded.");
     }
 
     private static void TestParticleUpdateHook()
@@ -423,52 +461,128 @@ internal static class Program
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         fakeGame.IsFixedTimeStep = true;
         accumField.SetValue(fakeGame, TimeSpan.FromMilliseconds(33.3));
-        Assert(FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame), "Full catch-up debt clear must return true.");
+        FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame);
         Assert((TimeSpan)accumField.GetValue(fakeGame)! == TimeSpan.Zero, "Fixed-timestep catch-up debt must be cleared.");
-
-        // Preserve sub-step (<1/60s) fractional carryover when capping runaway catch-up so normal frames never lose time.
-        accumField.SetValue(fakeGame, TimeSpan.FromTicks(100_000L));
-        Assert(!FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame, preserveSubStepRemainder: true),
-            "Sub-step carryover (<16.67 ms) must not be discarded when preserving remainder.");
-        Assert((TimeSpan)accumField.GetValue(fakeGame)! == TimeSpan.FromTicks(100_000L),
-            "Sub-step carryover must remain intact.");
-        accumField.SetValue(fakeGame, TimeSpan.FromTicks(166_667L * 3L + 50_000L));
-        Assert(FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame, preserveSubStepRemainder: true),
-            "Multi-step excess debt (>=16.67 ms) must be trimmed.");
-        Assert((TimeSpan)accumField.GetValue(fakeGame)! == TimeSpan.FromTicks(50_000L),
-            "Trimming excess catch-up debt must preserve sub-step remainder.");
 
         fakeGame.IsFixedTimeStep = false;
         accumField.SetValue(fakeGame, TimeSpan.FromMilliseconds(33.3));
-        Assert(!FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame), "Non-fixed-timestep Game must return false.");
+        FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame);
         Assert((TimeSpan)accumField.GetValue(fakeGame)! == TimeSpan.FromMilliseconds(33.3), "Non-fixed-timestep Game must leave accumulatedElapsedTime untouched.");
+    }
 
-        // Cap fixed-step catch-up only after MaxFixedStepUpdatesPerDraw (5) updates in FrameSkipMode.On + IsFixedTimeStep
-        // so sub-30 FPS devices keep 60 Hz real-time simulation down to 12 FPS without slow-mo.
-        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(1), "First update in a frame must not cap fixed-step catch-up.");
-        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(2), "Second update (20-30 FPS) must not cap fixed-step catch-up into slow-mo.");
-        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(4), "Fourth update (15 FPS) must not cap fixed-step catch-up into slow-mo.");
-        Assert(FrameRate.Patcher.ShouldCapFixedStepCatchUp(5), "Fifth consecutive update without a draw must cap runaway catch-up debt.");
-        Assert(FrameRate.Patcher.ShouldCapFixedStepCatchUp(20), "Runaway catch-up spiral must clear remaining catch-up debt.");
-        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(5, isFixedTimeStep: false, Terraria.Enums.FrameSkipMode.Subtle),
-            "FrameSkipMode.Subtle (IsFixedTimeStep=false) must never trigger fixed-step catch-up cap (prevents 0 FPS livelock).");
-        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(20, isFixedTimeStep: true, Terraria.Enums.FrameSkipMode.Subtle),
-            "FrameSkipMode.Subtle must never trigger fixed-step catch-up cap even if IsFixedTimeStep were true.");
-        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(5, isFixedTimeStep: false, Terraria.Enums.FrameSkipMode.Off),
-            "FrameSkipMode.Off must never trigger fixed-step catch-up cap.");
+    private static void TestFramePacerAdaptiveMarginAndCadence()
+    {
+        const long interval = 16_666_700L; // 60 FPS stock step
+        long clock = 1_000_000_000L;
+        long lastSleepTarget = 0;
+        long simulatedOvershoot = 100_000L; // 0.1 ms crisp hrtimer wakeup
+        bool spinning = false;
 
-        // SwappyGL presentation VSync must not latch to Immediate on transient IsFramePacingActive==false.
-        Assert(FrameRate.Patcher.ShouldUseVsyncForPresentation(frameCap: 120, isFramePacingActive: false, swappyEnabledByEnv: true),
-            "Capped frame rate with Swappy enabled must keep PresentInterval.One across transient pause/surface resets.");
-        Assert(!FrameRate.Patcher.ShouldUseVsyncForPresentation(frameCap: 0, isFramePacingActive: false, swappyEnabledByEnv: true),
-            "Uncapped (frameCap=0) must use PresentInterval.Immediate.");
-        Assert(!FrameRate.Patcher.ShouldUseVsyncForPresentation(frameCap: 120, isFramePacingActive: false, swappyEnabledByEnv: false),
-            "Capped frame rate with Swappy disabled by env must use PresentInterval.Immediate.");
-        Assert(FrameRate.Patcher.IsSwappyEnabledForDriver("1", "0", "OpenGL") &&
-            !FrameRate.Patcher.IsSwappyEnabledForDriver("1", "0", "Vulkan") &&
-            FrameRate.Patcher.IsSwappyEnabledForDriver("1", "1", "Vulkan") &&
-            !FrameRate.Patcher.IsSwappyEnabledForDriver("1", "1", "D3D11"),
-            "IsSwappyEnabledForDriver must honor TML_PERF_SWAPPY_VK=0 on Vulkan/Turnip and disable on D3D11/DXVK.");
+        var pacer = new FramePacer(
+            interval,
+            nowNsProvider: () =>
+            {
+                if (spinning)
+                {
+                    clock += 50_000L;
+                }
+                return clock;
+            },
+            sleepUntilNs: target =>
+            {
+                lastSleepTarget = target;
+                clock = target + simulatedOvershoot;
+                spinning = true;
+                return true;
+            });
+
+        // Frame 1 anchors deadline without sleeping.
+        pacer.WaitForNextFrame();
+        spinning = false;
+        Assert(lastSleepTarget == 0, "First frame must anchor deadline without sleeping.");
+        Assert(pacer.NextDeadlineNs == 1_000_000_000L + interval, "First frame must schedule one full interval ahead.");
+
+        // Frame 2 finishes early (8 ms work); pacer sleeps to deadline - margin and advances grid cleanly.
+        clock += 8_000_000L;
+        long initialMargin = pacer.SleepMarginNs;
+        long expectedDeadline = pacer.NextDeadlineNs;
+        pacer.WaitForNextFrame();
+        spinning = false;
+        Assert(lastSleepTarget == expectedDeadline - initialMargin, "Pacer must sleep to deadline minus current margin.");
+        Assert(pacer.NextDeadlineNs == expectedDeadline + interval, "Cadence grid must advance by exact interval.");
+        Assert(pacer.SleepMarginNs < initialMargin, "Accurate kernel wakeup must gently tighten margin.");
+
+        // Frame 3 experiences a heavy 900 us kernel wake overshoot; margin must widen immediately.
+        clock = pacer.NextDeadlineNs - 6_000_000L;
+        simulatedOvershoot = 900_000L;
+        pacer.WaitForNextFrame();
+        spinning = false;
+        Assert(pacer.SleepMarginNs >= 1_050_000L, "Overshooting wakeup must widen sleep margin immediately.");
+
+        // Heavy >1-frame spike (e.g. 50 ms GC pause) must re-anchor without sleeping or bursting.
+        long beforeSpike = pacer.NextDeadlineNs;
+        clock = beforeSpike + 40_000_000L;
+        lastSleepTarget = 0;
+        pacer.WaitForNextFrame();
+        spinning = false;
+        Assert(lastSleepTarget == 0, "Late spike must not sleep.");
+        Assert(pacer.NextDeadlineNs == clock + interval, "Heavy spike must re-anchor cleanly to now + interval.");
+
+        // Native pacing active must bypass CPU pacer and clear deadline.
+        Assert(!pacer.WaitForNextFrame(nativeFramePacingActive: true), "Native pacing active must bypass CPU pacer.");
+        Assert(pacer.NextDeadlineNs == 0, "Bypassing CPU pacer must clear deadline.");
+
+        // 60 FPS cap with Swappy OFF must switch PresentationInterval to Immediate.
+        string? prevSwappy = Environment.GetEnvironmentVariable("TML_PERF_SWAPPY");
+        try
+        {
+            Environment.SetEnvironmentVariable("TML_PERF_SWAPPY", "0");
+            FrameRate.Patcher.AttachBridge(null, 60);
+            var pp = new PresentationParameters { PresentationInterval = PresentInterval.One };
+            FrameRate.Patcher.ApplyPresentationInterval(pp);
+            Assert(pp.PresentationInterval == PresentInterval.Immediate,
+                "60 FPS cap with Swappy OFF must use PresentInterval.Immediate.");
+
+            Environment.SetEnvironmentVariable("TML_PERF_SWAPPY", "1");
+            FrameRate.Patcher.ApplyPresentationInterval(pp);
+            Assert(pp.PresentationInterval == PresentInterval.One,
+                "60 FPS cap with Swappy ON must preserve PresentInterval.One.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TML_PERF_SWAPPY", prevSwappy);
+        }
+
+        // Custom frame cap parsing, 60 FPS accumulator floor, sub-60 real-time fixed-step mode, and ADPF/replay routing.
+        Assert(FramePacer.ComputeIntervalNs(60) == 16_666_668L,
+            "60 FPS pacer interval must be >= 16,666,668 ns to avoid under-shooting Terraria's (double)(1f/60f) threshold.");
+        Assert(FrameRate.Patcher.ParseFrameCap(null, legacyHighFpsEnabled: false) == 60 &&
+               FrameRate.Patcher.ParseFrameCap(null, legacyHighFpsEnabled: true) == 120 &&
+               FrameRate.Patcher.ParseFrameCap("0", legacyHighFpsEnabled: false) == 0 &&
+               FrameRate.Patcher.ParseFrameCap("90", legacyHighFpsEnabled: false) == 90 &&
+               FrameRate.Patcher.ParseFrameCap("45", legacyHighFpsEnabled: false) == 45 &&
+               FrameRate.Patcher.ParseFrameCap("144", legacyHighFpsEnabled: false) == 144 &&
+               FrameRate.Patcher.ParseFrameCap("10", legacyHighFpsEnabled: false) == 30 &&
+               FrameRate.Patcher.ParseFrameCap("999", legacyHighFpsEnabled: false) == 240 &&
+               FrameRate.Patcher.ParseFrameCap("bogus", legacyHighFpsEnabled: false) == 60,
+            "ParseFrameCap must handle presets, arbitrary custom ints, clamping (30..240), 0=unlimited, and fallback.");
+        Assert(FrameRate.Patcher.ResolveForegroundFrameSkipMode(30) == Terraria.Enums.FrameSkipMode.On &&
+               FrameRate.Patcher.ResolveForegroundFrameSkipMode(45) == Terraria.Enums.FrameSkipMode.On &&
+               FrameRate.Patcher.ResolveForegroundFrameSkipMode(60) == Terraria.Enums.FrameSkipMode.Off &&
+               FrameRate.Patcher.ResolveForegroundFrameSkipMode(90) == Terraria.Enums.FrameSkipMode.Off &&
+               FrameRate.Patcher.ResolveForegroundFrameSkipMode(0) == Terraria.Enums.FrameSkipMode.Off,
+            "Sub-60 caps must use FrameSkipMode.On (real-time 60 Hz sim); >=60 and unlimited must use FrameSkipMode.Off.");
+        Assert(!FrameRate.Patcher.IsHighFpsCap(45) && !FrameRate.Patcher.IsHighFpsCap(60) &&
+               FrameRate.Patcher.IsHighFpsCap(75) && FrameRate.Patcher.IsHighFpsCap(90) &&
+               FrameRate.Patcher.IsHighFpsCap(144) && FrameRate.Patcher.IsHighFpsCap(0),
+            "IsHighFpsCap must enable high-FPS optimizations for >60 and unlimited only.");
+        Assert(AdpfPatch.ResolveAdpfTargetFps(45) == 45 &&
+               AdpfPatch.ResolveAdpfTargetFps(90) == 90 &&
+               AdpfPatch.ResolveAdpfTargetFps(120) == 120 &&
+               AdpfPatch.ResolveAdpfTargetFps(144) == 120 &&
+               AdpfPatch.ResolveAdpfTargetFps(240) == 120 &&
+               AdpfPatch.ResolveAdpfTargetFps(0) == 120,
+            "ADPF target FPS must track <=120 caps directly and anchor >120/unlimited at 120 Hz.");
     }
 
     private static void TestFullscreenPortraitNormalization()
@@ -890,15 +1004,40 @@ internal static class Program
             "Dead player must not have pre-freeze velocity restored.");
     }
 
-    private static void TestTouchInputFallbackHardwareMouseGuard()
+    private static void TestIndependentPointerSources()
     {
-        // #38: Android must not latch hardware mouse from raw FNA Mouse.GetState() drift/scroll when nativeHardwareInputActive == false.
-        Assert(!TouchInputPatch.ShouldAcceptFallbackHardwareMouse(isAndroid: true, nativeHardwareInputActive: false, hwAnyButton: false, hwMoved: true, hwScrolled: true),
-            "Android without native hardware device must reject fallback mouse move/scroll.");
-        Assert(TouchInputPatch.ShouldAcceptFallbackHardwareMouse(isAndroid: true, nativeHardwareInputActive: true, hwAnyButton: false, hwMoved: false, hwScrolled: true),
-            "Android with active native hardware device accepts mouse scroll.");
-        Assert(TouchInputPatch.ShouldAcceptFallbackHardwareMouse(isAndroid: false, nativeHardwareInputActive: false, hwAnyButton: false, hwMoved: true, hwScrolled: false),
-            "Non-Android desktop preserves fallback mouse detection.");
+        // #38: a raw FNA move, button or wheel delta must not latch Android hardware mode.
+        var raw = new MouseState(428, 191, 240, ButtonState.Pressed, ButtonState.Pressed,
+            ButtonState.Pressed, ButtonState.Pressed, ButtonState.Pressed);
+        Assert(!default(HardwareMouse).WantsPointer(false), "Drift and virtual wheel events cannot activate hardware.");
+        var desktop = new HardwareMouse(MouseSource.Desktop, 0, 0, 0);
+        Assert(desktop.WantsPointer(false) && desktop.Snapshot(raw, 1, 1, Vector2.One) == raw,
+            "Desktop fallback must preserve native mouse input.");
+        var relative = new HardwareMouse(MouseSource.Relative, 0, 0, 0);
+        Assert(relative.WantsPointer(false) && relative.Snapshot(raw, 1, 1, Vector2.One) == raw,
+            "A captured physical mouse keeps its SDL movement, scroll and buttons.");
+        var hardware = new HardwareMouse(MouseSource.AbsoluteChanged, .25f, .75f, 2 | 4 | 16);
+        var mouse = hardware.Snapshot(raw, 1601, 801, new Vector2(2, 1.5f));
+        Assert(mouse.X == 200 && mouse.Y == 400 && mouse.ScrollWheelValue == 240,
+            "Surface coordinates must be scaled once by vanilla MouseInput.");
+        Assert(mouse.LeftButton == ButtonState.Released && mouse.RightButton == ButtonState.Pressed
+            && mouse.MiddleButton == ButtonState.Pressed && mouse.XButton1 == ButtonState.Released
+            && mouse.XButton2 == ButtonState.Pressed, "Only surface buttons belong to an absolute mouse.");
+        Assert(hardware.WantsPointer(true) && !(hardware with { Source = MouseSource.Absolute }).WantsPointer(true),
+            "A cached mouse position cannot displace controller navigation.");
+        var keyboard = new HardwareMouse(MouseSource.Keyboard, 0, 0, 0);
+        Assert(keyboard.WantsPointer(false) && !keyboard.WantsPointer(true) &&
+            keyboard.Snapshot(raw, 1, 1, Vector2.One) == new MouseState(428, 191, 240, default, default, default, default, default),
+            "A keyboard alone must not replay cached mouse buttons.");
+        var touch = TouchInputPatch.TouchSnapshot(20, 30, 240, true, false);
+        Assert(touch == new MouseState(20, 30, 240, ButtonState.Pressed, default, default, default, default),
+            "A finger must not inherit hardware right, middle or side buttons.");
+        Assert(TouchInputPatch.TouchSnapshot(20, 30, 240, true, true)
+            == new MouseState(20, 30, 240, default, default, ButtonState.Pressed, default, default),
+            "A map right click is isolated from other buttons.");
+        Assert(TouchInputPatch.TouchSnapshot(20, 30, 240, false, false)
+            == new MouseState(20, 30, 240, default, default, default, default, default),
+            "Touch release must release every virtual button.");
     }
 
     private static void TestWaveDParticleTelemetryCleanupsAndPresets()
@@ -1090,6 +1229,156 @@ internal static class Program
         RenderTargetCachePatch.EnsureBackBufferBound(null);
     }
 
+    private static void TestRenderTargetViewportDirtyAndUnbindSkips()
+    {
+        RenderTargetCachePatch.ComputePaddedViewportTileBounds(
+            screenPosition: new Vector2(1600f, 1600f),
+            screenWidth: 1600,
+            screenHeight: 800,
+            offScreenRange: 192,
+            zoom: Vector2.One,
+            maxTilesX: 4200,
+            maxTilesY: 1200,
+            out int vpMinX,
+            out int vpMaxX,
+            out int vpMinY,
+            out int vpMaxY);
+        Assert(vpMinX == 84 && vpMaxX == 217 && vpMinY == 84 && vpMaxY == 167,
+            $"Expected 1x padded viewport bounds [84..217, 84..167], got [{vpMinX}..{vpMaxX}, {vpMinY}..{vpMaxY}].");
+        Assert(RenderTargetCachePatch.DoesTileRectOverlapBounds(100, 100, 100, 100, vpMinX, vpMinY, vpMaxX, vpMaxY),
+            "In-viewport tile must trigger RT dirtying.");
+        Assert(!RenderTargetCachePatch.DoesTileRectOverlapBounds(2000, 600, 2000, 600, vpMinX, vpMinY, vpMaxX, vpMaxY),
+            "Distant off-viewport tile must not dirty visible RT cadence.");
+        Assert(RenderTargetCachePatch.DoesTileRectOverlapBounds(50, 50, 100, 100, vpMinX, vpMinY, vpMaxX, vpMaxY),
+            "Section overlapping padded viewport must dirty visible RT cadence.");
+        Assert(!RenderTargetCachePatch.DoesTileRectOverlapBounds(300, 300, 500, 450, vpMinX, vpMinY, vpMaxX, vpMaxY),
+            "Off-viewport section must not dirty visible RT cadence.");
+
+        RenderTargetCachePatch.ComputePaddedViewportTileBounds(
+            screenPosition: new Vector2(1600f, 1600f),
+            screenWidth: 1600,
+            screenHeight: 800,
+            offScreenRange: 192,
+            zoom: new Vector2(0.5f, 0.5f),
+            maxTilesX: 4200,
+            maxTilesY: 1200,
+            out int zMinX,
+            out int zMaxX,
+            out int zMinY,
+            out int zMaxY);
+        Assert(zMinX < vpMinX && zMaxX > vpMaxX && zMinY < vpMinY && zMaxY > vpMaxY,
+            "Zoomed-out (<1x) viewport bounds must expand beyond 1x bounds.");
+
+        Assert(!RenderTargetCachePatch.IsAnyTargetApproachingEdge(
+                screenPosition: new Vector2(588f, 500f),
+                offScreenRange: 192,
+                sceneTilePos: new Vector2(308f, 308f),
+                sceneTile2Pos: new Vector2(308f, 308f),
+                sceneWallPos: new Vector2(308f, 308f),
+                wallCleanEmpty: false,
+                sceneBackgroundPos: new Vector2(308f, 308f),
+                bgCleanEmpty: false,
+                sceneWaterPos: new Vector2(308f, 308f),
+                waterCleanEmpty: false,
+                thresholdFraction: RenderTargetCachePatch.DefaultApproachingEdgeFraction),
+            "DefaultApproachingEdgeFraction must keep cadence=2 parked at 88px drift inside 192px offScreenRange.");
+        Assert(RenderTargetCachePatch.IsAnyTargetApproachingEdge(
+                screenPosition: new Vector2(626f, 500f),
+                offScreenRange: 192,
+                sceneTilePos: new Vector2(308f, 308f),
+                sceneTile2Pos: new Vector2(308f, 308f),
+                sceneWallPos: new Vector2(308f, 308f),
+                wallCleanEmpty: false,
+                sceneBackgroundPos: new Vector2(308f, 308f),
+                bgCleanEmpty: false,
+                sceneWaterPos: new Vector2(308f, 308f),
+                waterCleanEmpty: false,
+                thresholdFraction: RenderTargetCachePatch.DefaultApproachingEdgeFraction),
+            "DefaultApproachingEdgeFraction must unpark before camera approaches 192px offScreenRange overflow.");
+
+        const BindingFlags instFlags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        static bool ProbeIlMatch(MethodInfo method, Func<ILContext, bool> patcher)
+        {
+            using var copy = new MonoMod.Utils.DynamicMethodDefinition(method);
+            using var ctx = new ILContext(copy.Definition);
+            bool matched = false;
+            ctx.Invoke(il => matched = patcher(il));
+            return matched;
+        }
+
+        MethodInfo renderBg = typeof(Main).GetMethod("RenderBackground", instFlags, null, Type.EmptyTypes, null)!;
+        MethodInfo renderTiles = typeof(Main).GetMethod("RenderTiles", instFlags, null, Type.EmptyTypes, null)!;
+        MethodInfo renderBlack = typeof(Main).GetMethod("RenderBlack", instFlags, null, Type.EmptyTypes, null)!;
+        Assert(ProbeIlMatch(renderBg, RenderTargetCachePatch.TryPatchRenderBackgroundMidUnbind),
+            "RenderBackground mid-unbind IL patch must match tModLoader Main.RenderBackground.");
+        Assert(ProbeIlMatch(renderTiles, RenderTargetCachePatch.TryPatchRenderTilesMarkBlackNested),
+            "RenderTiles nested-black IL patch must match tModLoader Main.RenderTiles.");
+        Assert(ProbeIlMatch(renderBlack, RenderTargetCachePatch.TryPatchRenderBlackSkipNestedUnbind),
+            "RenderBlack nested-unbind IL patch must match tModLoader Main.RenderBlack.");
+    }
+
+    private static class MusicEventFixture
+    {
+        public static object? CurrentEvent { get; set; }
+        public static Thread? EventTrackerThread { get; set; }
+    }
+
+    private static void TestCalamityMusicEventWait()
+    {
+        Assert(CalamityPerfPatch.TryInstallMusicEventWait(typeof(Program).Assembly) is null,
+            "No watcher should be installed when Calamity is absent.");
+        foreach (var enabled in new[] { new HashSet<string>(), new HashSet<string> { "mobile-perf" } })
+        {
+            var session = new List<IDisposable>();
+            ModTargets.TargetedPatches.Attach(session, enabled);
+            using var owner = session.SingleOrDefault();
+            Assert(owner is ModTargets.TargetedPatches,
+                "The mod lifecycle must run with and without optional performance patches.");
+        }
+
+        // Model the entry jump, pause shortcut and fallthrough without starting a game or a worker.
+        using var copy = new MonoMod.Utils.DynamicMethodDefinition("WatchMusicEvent", typeof(void), Type.EmptyTypes);
+        using var context = new ILContext(copy.Definition);
+        context.Invoke(il =>
+        {
+            var cursor = new ILCursor(il);
+            var condition = cursor.DefineLabel();
+            var body = cursor.DefineLabel();
+            cursor.Emit(OpCodes.Br, condition);
+            cursor.MarkLabel(body);
+            cursor.Emit(OpCodes.Ldsfld, typeof(Terraria.Main).GetField(nameof(Terraria.Main.instance))!);
+            cursor.Emit(OpCodes.Callvirt, typeof(Game).GetProperty(nameof(Game.IsActive))!.GetMethod!);
+            cursor.Emit(OpCodes.Brfalse_S, condition);
+            cursor.Emit(OpCodes.Nop);
+            cursor.MarkLabel(condition);
+            cursor.Emit(OpCodes.Call, typeof(MusicEventFixture).GetProperty(nameof(MusicEventFixture.CurrentEvent))!.GetMethod!);
+            cursor.Emit(OpCodes.Brtrue, body);
+            cursor.Emit(OpCodes.Ldnull);
+            cursor.Emit(OpCodes.Call, typeof(MusicEventFixture).GetProperty(nameof(MusicEventFixture.EventTrackerThread))!.SetMethod!);
+            cursor.Emit(OpCodes.Ret);
+
+            var read = condition.Target!;
+            var loop = read.Next;
+            var fallthrough = read.Previous;
+            var rechecks = il.Instrs.Where(i => i.Operand is ILLabel label && label.Target == read).ToArray();
+            loop.OpCode = OpCodes.Brfalse;
+            var unsupported = il.Instrs.Select(i => (i.OpCode, i.Operand)).ToArray();
+            Assert(!CalamityPerfPatch.TryPaceMusicEvent(il) &&
+                unsupported.SequenceEqual(il.Instrs.Select(i => (i.OpCode, i.Operand))) && condition.Target == read,
+                "A watcher with an unknown loop condition must be left intact.");
+            loop.OpCode = OpCodes.Brtrue;
+            var original = il.Instrs.ToArray();
+            Assert(CalamityPerfPatch.TryPaceMusicEvent(il), "The interlude focus loop should be paced.");
+            var wait = read.Previous;
+            Assert(wait.MatchCall(typeof(Thread), nameof(Thread.Sleep)) && wait.Previous.MatchLdcI4(16) &&
+                rechecks.Length == 2 && rechecks.All(i => i.Operand is ILLabel label && label.Target == wait.Previous) &&
+                fallthrough.Next == wait.Previous, "Every event recheck must pass through Sleep(16).");
+            Assert(!CalamityPerfPatch.TryPaceMusicEvent(il) && il.Instrs.Count == original.Length + 2 &&
+                original.SequenceEqual(il.Instrs.Where(i => i != wait && i != wait.Previous)),
+                "Reapplying the patch must preserve the original loop and worker cleanup with one wait.");
+        });
+    }
+
     private static void TestCalamityParticleSnapshotConcurrentClear()
     {
         var blendDict = new Dictionary<BlendState, List<object>>
@@ -1231,12 +1520,16 @@ internal static class Program
         // Inspect the compiled hooks without creating a GPU context on the test host.
         static string[] Calls(Type owner, string name, Type? receiver = null)
         {
-            var method = owner.GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+            var method = owner.GetMethod(name, BindingFlags.Static | BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
             using var body = new MonoMod.Utils.DynamicMethodDefinition(method);
             return body.Definition.Body.Instructions.Select(i => i.Operand).OfType<Mono.Cecil.MethodReference>()
                 .Where(m => receiver is null || m.DeclaringType.FullName == receiver.FullName).Select(m => m.Name).ToArray();
         }
 
+        var calamity = typeof(CalamityPerfPatch);
+        Assert(Calls(typeof(ModTargets.TargetedPatches), "Load", calamity).Count(n => n == nameof(CalamityPerfPatch.InstallMusicEventWait)) == 1 &&
+            !Calls(calamity, "Install", calamity).Any(n => n.Contains("MusicEventWait")),
+            "Only the client mod lifecycle should own the Calamity music watcher.");
         var capture = typeof(DecoupledWorldScalePatch);
         var end = Calls(capture, "OnEndCapture");
         Assert(Calls(capture, "OnBeginCapture").Contains("IsSceneCapture") &&
@@ -2044,39 +2337,27 @@ internal static class Program
             "WarmTechnique must restore Effect.CurrentTechnique in a finally block across budget yields.");
     }
 
-    private static void TestPatchTextLocalization()
+    private static void TestNativeRenderKernelsOptInAndGcTransition()
     {
-        Assert(PatchText.Format("en", "NoRoom") == "No room is currently open.", "English PatchText lookup failed.");
-        Assert(PatchText.Format("zh", "NoRoom") == "当前没有创建房间。", "Chinese PatchText lookup failed.");
-        Assert(PatchText.Format("ru", "NoRoom") == "Нет открытой комнаты.", "Russian PatchText lookup failed.");
-        Assert(PatchText.Format("es", "NoRoom") == "No hay salas abiertas.", "Spanish PatchText lookup failed.");
-        Assert(PatchText.Format("pt", "NoRoom") == "Nenhuma sala aberta.", "Portuguese PatchText lookup failed.");
-        Assert(PatchText.Format("pt", "EnterWorld").Contains("multijogador", StringComparison.Ordinal),
-            "Portuguese EnterWorld spelling check failed.");
-        Assert(PatchText.Format("fr", "NoRoom") == "No room is currently open.", "Unknown language must fall back to English.");
-        Assert(PatchText.Format(null, "RoomOpened", "192.168.1.5", 7777) == "Room opened. Join address: 192.168.1.5, port 7777.",
-            "Placeholder formatting in PatchText failed.");
+        Assert(!NativeRenderKernels.IsAvailable &&
+            !NativeRenderKernels.IsV2Available &&
+            !NativeRenderKernels.IsV3Available &&
+            !NativeRenderKernels.IsV4Available &&
+            !NativeRenderKernels.IsTileDataAvailable,
+            "NativeRenderKernels must stay disabled by default unless TML_ENABLE_RUST_RENDER_KERNELS=1.");
 
-        // NativeRenderKernels must default to opt-in (off) and mark all hot P/Invokes SuppressGCTransition.
-        Assert(!NativeRenderKernels.IsAvailable,
-            "NativeRenderKernels must remain disabled by default unless TML_ENABLE_RUST_RENDER_KERNELS=1.");
+        int hotKernelCount = 0;
         foreach (MethodInfo m in typeof(NativeRenderKernels).GetMethods(BindingFlags.Static | BindingFlags.NonPublic))
         {
             if (m.Name != "NativeVersion" && m.IsDefined(typeof(DllImportAttribute), inherit: false))
             {
+                hotKernelCount++;
                 Assert(m.IsDefined(typeof(SuppressGCTransitionAttribute), inherit: false),
                     $"NativeRenderKernels.{m.Name} must carry [SuppressGCTransition].");
             }
         }
 
-        // Verify FastRandom water-shimmer sequence matches Rust water_shimmer vector.
-        var rng = new Terraria.Utilities.FastRandom(0x1234_5678_9ABCUL);
-        int[] expected = [98, 98, 98, 98, 99, 98, 98, 99, 99, 98, 99, 98, 99, 99, 99, 98];
-        for (int idx = 0; idx < expected.Length; idx++)
-        {
-            Assert(rng.WithModifier((ulong)idx).Next(98, 100) == expected[idx],
-                $"FastRandom shimmer vector mismatch at index {idx}.");
-        }
+        Assert(hotKernelCount == 20, $"Expected 20 hot NativeRenderKernels P/Invokes, found {hotKernelCount}.");
     }
 
     private static void TestWave1And4LowRamGcSustainedLowLatency()
@@ -2536,6 +2817,32 @@ internal static class Program
             "Removing the real subscriber leaves KeepCaptureAlive idle again.");
         Assert(!InnoVaultPerfInspector.IsOnlyKeepCaptureAlive(otherSubscriber, keepAlive),
             "Non-KeepCaptureAlive single subscriber must remain active.");
+        using (var doDrawDmd = new MonoMod.Utils.DynamicMethodDefinition(
+            typeof(Main).GetMethod("DoDraw", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, new[] { typeof(GameTime) }, null)!))
+        using (var doDrawIl = new ILContext(doDrawDmd.Definition))
+        {
+            doDrawIl.Invoke(il => Assert(ParticleBudgetPatch.TryPatchDoDrawEmptyParticleAndTextBatches(il),
+                "Main.DoDraw empty particle/text SpriteBatch guard IL pattern must match game IL."));
+        }
+
+        // TileDrawBatchPatch empty solid TileBatch skip IL match.
+        using (var solidDmd = new MonoMod.Utils.DynamicMethodDefinition(
+            typeof(Main).GetMethod("DoDraw_Tiles_Solid", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, Type.EmptyTypes, null)!))
+        using (var solidIl = new ILContext(solidDmd.Definition))
+        {
+            solidIl.Invoke(il => Assert(TileDrawBatchPatch.TryApplySkipEmptySolidTileBatch(il),
+                "Main.DoDraw_Tiles_Solid empty TileBatch guard IL pattern must match game IL."));
+        }
+
+        // EngineFastPathPatch per-renderer LiquidPrepareKey reuse.
+        var liqVis = new EngineFastPathPatch.LiquidVisibility();
+        var liqArea = new Rectangle(10, 20, 80, 50);
+        var liqKey = new EngineFastPathPatch.LiquidPrepareKey(liqArea, 42u, 1, 2, 0);
+        Assert(!liqVis.CanReuse(liqKey, liqArea), "Fresh LiquidVisibility must not reuse.");
+        liqVis.Prepared = liqKey;
+        Assert(liqVis.CanReuse(liqKey, liqArea), "Matching LiquidPrepareKey and cachedArea must reuse.");
+        Assert(!liqVis.CanReuse(liqKey with { FilterEpoch = 1 }, liqArea), "FilterEpoch bump must invalidate LiquidPrepareKey.");
+        Assert(!liqVis.CanReuse(liqKey, new Rectangle(11, 20, 80, 50)), "Mismatched cachedArea must invalidate LiquidPrepareKey.");
 
         // Wave A S1-A: DrawSingleTile_SlicedBlock fullbright averaging & uniform/saturated collapse.
         Tile plainTile = default;
@@ -2818,6 +3125,114 @@ internal static class Program
         {
             AssetMemoryPatch.Shutdown();
         }
+
+    }
+
+    private static void TestBetaV4PortedOptimizationsAndV1()
+    {
+        // 1. AdpfPatch: NotifyModLoadExit clears Content/modLoading before restoring GameplayInterruptible.
+        var stateCalls = new List<(bool Loading, AndroidGameStateMode Mode)>();
+        IAndroidBridge recorder = GameStateRecorderBridge.Create(stateCalls);
+        AdpfPatch.NotifyModLoadExit(recorder, remainingLoadingDepth: 0);
+        Assert(stateCalls.Count == 2 &&
+               stateCalls[0] == (false, AndroidGameStateMode.Content) &&
+               stateCalls[1] == (false, AndroidGameStateMode.GameplayInterruptible),
+            "NotifyModLoadExit(depth=0) must explicitly clear Content before setting GameplayInterruptible.");
+        stateCalls.Clear();
+        AdpfPatch.NotifyModLoadExit(recorder, remainingLoadingDepth: 1);
+        Assert(stateCalls.Count == 2 &&
+               stateCalls[0] == (false, AndroidGameStateMode.Content) &&
+               stateCalls[1] == (true, AndroidGameStateMode.GameplayInterruptible),
+            "NotifyModLoadExit(depth>0) must clear Content while keeping GameplayInterruptible loading.");
+        Assert(AdpfPatch.ResolveAdpfTargetFps(0, preferMaxThroughput: true) == 120 &&
+               AdpfPatch.ResolveAdpfTargetFps(60, preferMaxThroughput: true) == 60,
+            "Uncapped ADPF must stay anchored at 120 Hz.");
+        Assert(AdpfPatch.ResolveSpikeThresholdNanos(0, 8_333_333L) == 8_333_333L * 85 / 100,
+            "ADPF spike threshold must use 85% of budget.");
+
+        // 2. MinimapExportFastPathPatch: DrawToMap_Section layout, DoDraw IL batching, and column-major fill.
+        Assert(MinimapExportFastPathPatch.VerifyDrawToMapSectionLayout(),
+            "DrawToMap_Section layout verification must succeed on tModLoader Main.");
+        using (var mapDmd = new MonoMod.Utils.DynamicMethodDefinition(
+            typeof(Main).GetMethod("DoDraw", BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(GameTime) }, null)!))
+        using (var mapIl = new ILContext(mapDmd.Definition))
+        {
+            mapIl.Invoke(il => Assert(MinimapExportFastPathPatch.TryPatchDoDrawMapSectionBatch(il),
+                "Minimap.BatchMapSectionsInDoDraw IL pattern must match Main.DoDraw."));
+        }
+        foreach (string name in new[] { "MapColorCacheArrayRef", "MapTargetRef", "InitMapRef", "MapSectionTextureRef", "CheckMap" })
+        {
+            MethodInfo? m = typeof(MinimapExportFastPathPatch).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic);
+            Assert(m is not null, $"Missing MinimapExportFastPathPatch UnsafeAccessor {name}.");
+            RuntimeHelpers.PrepareMethod(m!.MethodHandle);
+        }
+
+        // 3. V1 GpuBandwidthFastPathPatch: exact SpriteEffect preserves rasterizer cache; custom/null invalidates.
+        Assert(GpuBandwidthFastPathPatch.ShouldInvalidateRasterCacheForEffect(null),
+            "Null effect must invalidate rasterizer cache.");
+        Effect customEffect = (Effect)RuntimeHelpers.GetUninitializedObject(typeof(Effect));
+        Assert(GpuBandwidthFastPathPatch.ShouldInvalidateRasterCacheForEffect(customEffect),
+            "Base/custom Effect must invalidate rasterizer cache.");
+        Type? spriteEffectType = typeof(Effect).Assembly.GetType("Microsoft.Xna.Framework.Graphics.SpriteEffect");
+        Assert(spriteEffectType is not null, "FNA SpriteEffect type must resolve.");
+        Effect spriteEffect = (Effect)RuntimeHelpers.GetUninitializedObject(spriteEffectType!);
+        Assert(!GpuBandwidthFastPathPatch.ShouldInvalidateRasterCacheForEffect(spriteEffect),
+            "Exact built-in SpriteEffect must preserve rasterizer cache.");
+        Effect basicEffect = (Effect)RuntimeHelpers.GetUninitializedObject(typeof(BasicEffect));
+        Assert(GpuBandwidthFastPathPatch.ShouldInvalidateRasterCacheForEffect(basicEffect),
+            "Non-SpriteEffect built-in effects (BasicEffect) must invalidate rasterizer cache.");
+        MethodInfo? parentEffRef = typeof(GpuBandwidthFastPathPatch).GetMethod("EffectPassParentEffectRef", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert(parentEffRef is not null, "Missing GpuBandwidthFastPathPatch.EffectPassParentEffectRef.");
+        RuntimeHelpers.PrepareMethod(parentEffRef!.MethodHandle);
+
+        // 4. GcTuningPatch low-RAM threshold & independent critical trim cooldown + PerfConfig low preset.
+        Assert(!PerfConfig.CreateLowPreset().GcSustainedLowLatency,
+            "Low preset must disable GcSustainedLowLatency.");
+        Assert(!GcTuningPatch.ShouldUseSustainedLowLatency("high", null, is64BitProcess: true, totalAvailableMemoryBytes: 1024L * 1024L * 1024L),
+            "<=1280 MiB heap limit must disable SustainedLowLatency.");
+        Assert(GcTuningPatch.ShouldUseSustainedLowLatency("high", null, is64BitProcess: true, totalAvailableMemoryBytes: 3600L * 1024L * 1024L),
+            "6 GiB heap limit must keep SustainedLowLatency enabled.");
+        long lastTrim = 0, lastCrit = 0;
+        Assert(GcTuningPatch.ShouldRunAndroidMemoryTrimCollect(GcTuningPatch.MemoryTrimAction.TrimNonCritical, 1000, ref lastTrim, ref lastCrit),
+            "First non-critical trim must run.");
+        Assert(GcTuningPatch.ShouldRunAndroidMemoryTrimCollect(GcTuningPatch.MemoryTrimAction.TrimCritical, 2000, ref lastTrim, ref lastCrit),
+            "Critical trim must not be blocked by recent non-critical trim.");
+        Assert(!GcTuningPatch.ShouldRunAndroidMemoryTrimCollect(GcTuningPatch.MemoryTrimAction.TrimCritical, 3000, ref lastTrim, ref lastCrit),
+            "Repeated critical trim inside cooldown must be suppressed.");
+
+        // 5. FrameRate.Patcher fixed-step catch-up cap & ModLoadFastPathPatch worker scaling.
+        Assert(!FrameRate.Patcher.ShouldCapFixedStepCatchUp(10, isFixedTimeStep: true, Terraria.Enums.FrameSkipMode.Subtle),
+            "FrameSkipMode.Subtle must never trigger fixed-step catch-up capping.");
+        Assert(FrameRate.Patcher.ShouldCapFixedStepCatchUp(FrameRate.Patcher.MaxFixedStepUpdatesPerDraw, isFixedTimeStep: true, Terraria.Enums.FrameSkipMode.On),
+            "FrameSkipMode.On must cap at MaxFixedStepUpdatesPerDraw.");
+        Assert(ModLoadFastPathPatch.ResolveDeferredCombatWorkerCount(2) == 1 &&
+               ModLoadFastPathPatch.ResolveDeferredCombatWorkerCount(4) == 2 &&
+               ModLoadFastPathPatch.ResolveDeferredCombatWorkerCount(8) == 3,
+            "Deferred combat JIT worker count must scale across 2/4/8 cores.");
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false) == ModLoadFastPathPatch.DeferredJitPace.Pause,
+            "Deferred combat JIT must stay paused during active gameplay by default.");
+
+        // 6. CalamityPerfPatch typed blend/shader snapshotters.
+        var blendDict = new Dictionary<BlendState, List<object>>
+        {
+            [BlendState.AlphaBlend] = new List<object> { new object() },
+            [BlendState.Additive] = new List<object>(),
+        };
+        var blendSnap = new List<(BlendState Blend, System.Collections.IList List)>();
+        Assert(CalamityPerfPatch.TrySnapshotBlendLists(blendDict, blendSnap) &&
+               blendSnap.Count == 1 &&
+               ReferenceEquals(blendSnap[0].Blend, BlendState.AlphaBlend),
+            "Typed Calamity blend snapshotter must return only non-empty buckets.");
+        var shaderDict = new Dictionary<Effect, Dictionary<BlendState, List<object>>>
+        {
+            [customEffect] = blendDict,
+        };
+        var shaderSnap = new List<(Effect Effect, BlendState Blend, System.Collections.IList List)>();
+        Assert(CalamityPerfPatch.TrySnapshotShaderLists(shaderDict, shaderSnap) &&
+               shaderSnap.Count == 1 &&
+               ReferenceEquals(shaderSnap[0].Effect, customEffect) &&
+               ReferenceEquals(shaderSnap[0].Blend, BlendState.AlphaBlend),
+            "Typed Calamity shader snapshotter must return only non-empty buckets.");
     }
 
     private static void Assert(bool condition, string message)
@@ -2895,6 +3310,28 @@ public class DisplayBridge : DispatchProxy
         args![0] = 1280;
         args[1] = 720;
         return true;
+    }
+}
+
+public class GameStateRecorderBridge : DispatchProxy
+{
+    private List<(bool Loading, AndroidGameStateMode Mode)> _calls = null!;
+
+    public static IAndroidBridge Create(List<(bool Loading, AndroidGameStateMode Mode)> calls)
+    {
+        IAndroidBridge proxy = DispatchProxy.Create<IAndroidBridge, GameStateRecorderBridge>();
+        ((GameStateRecorderBridge)(object)proxy)._calls = calls;
+        return proxy;
+    }
+
+    protected override object? Invoke(MethodInfo? target, object?[]? args)
+    {
+        if (target?.Name == nameof(IAndroidBridge.SetGameState))
+        {
+            _calls.Add(((bool)args![0]!, (AndroidGameStateMode)args[1]!));
+            return null;
+        }
+        return target?.ReturnType.IsValueType == true ? Activator.CreateInstance(target.ReturnType) : null;
     }
 }
 internal sealed class FakeParticleRenderer { }

@@ -1,4 +1,3 @@
-using MobileLauncher.Patches;
 using System;
 using System.Reflection;
 using Microsoft.Xna.Framework;
@@ -12,8 +11,6 @@ namespace MobileJoystick;
 public sealed partial class MobileExternalUiSystem
 {
 	private static FieldInfo recipeBrowserInstance;
-	private static Type querySlotType;
-	private static MethodInfo replaceQuery;
 	private static PropertyInfo browserVisible;
 	private static UIElement RecipeBrowserRoot => recipeBrowserInstance?.GetValue(null) as UIElement;
 	internal static bool HasVisibleBrowser => RecipeBrowserRoot is UIElement root && browserVisible?.GetValue(root) is true;
@@ -23,8 +20,6 @@ public sealed partial class MobileExternalUiSystem
 		if (!ModLoader.TryGetMod("RecipeBrowser", out Mod browser)) return;
 		recipeBrowserInstance = browser.Code.GetType("RecipeBrowser.RecipeBrowserUI")?.GetField("instance", Flags);
 		browserVisible = browser.Code.GetType("RecipeBrowser.RecipeBrowserUI")?.GetProperty("ShowRecipeBrowser", Flags);
-		querySlotType = browser.Code.GetType("RecipeBrowser.UIElements.UIQueryItemSlot");
-		replaceQuery = querySlotType?.GetMethod("ReplaceWithFake", Flags);
 		FindBrowserLayout(browser.Code);
 		var player = browser.Code.GetType("RecipeBrowser.RecipeBrowserPlayer");
 		var triggers = player?.GetMethod(nameof(ModPlayer.ProcessTriggers), new[] { typeof(Terraria.GameInput.TriggersSet) });
@@ -89,72 +84,10 @@ public sealed partial class MobileExternalUiSystem
 		return element == null || element == root || IsViewportContainer(element, root, scale) ? null : element;
 	}
 
-	internal static Rectangle QueryDropBounds(Vector2 point) => PanelBounds(FindQueryDropTarget(point));
-
-	internal static bool TryQueryItem(Vector2 point, Item item)
-	{
-		if (item == null || item.IsAir) return false;
-		UIElement target = FindQueryDropTarget(point);
-		if (target == null) return false;
-		// The browser returns any previous real item and updates its own recipe
-		// filters/history. The dragged stack stays in its original inventory slot.
-		replaceQuery.Invoke(target, new object[] { item.type });
-		Main.LocalPlayer.mouseInterface = true;
-		return true;
-	}
-
-	private static UIElement FindQueryDropTarget(Vector2 screenPoint)
-	{
-		UIElement root = RecipeBrowserRoot;
-		if (root == null || browserVisible?.GetValue(root) is not true || querySlotType == null || replaceQuery == null) return null;
-		Vector2 point = screenPoint / MobileUiScale.EffectiveModScale;
-		UIElement hovered = root.GetElementAt(point);
-		UIElement target = QuerySlotAncestor(hovered);
-		if (target != null) return target;
-
-		int radius = BuiltinPatchSettings.Integer("touch-recipebrowser", "queryRadius", 16);
-		float distanceSquared = radius * radius;
-		FindNearbyQuerySlot(hovered ?? root, root, point, ref target, ref distanceSquared);
-		return target;
-	}
-
-	private static UIElement QuerySlotAncestor(UIElement element)
-	{
-		while (element != null && !querySlotType.IsInstanceOfType(element)) element = element.Parent;
-		return element;
-	}
-
-	private static void FindNearbyQuerySlot(UIElement parent, UIElement root, Vector2 point, ref UIElement target, ref float distanceSquared)
-	{
-		foreach (UIElement child in parent.Children) {
-			if (child.IgnoresMouseInteraction) continue;
-			CalculatedStyle bounds = child.GetDimensions();
-			if (bounds.Width <= 1 || bounds.Height <= 1) continue;
-			Vector2 topLeft = bounds.Position(), bottomRight = topLeft + new Vector2(bounds.Width, bounds.Height);
-			Vector2 nearest = Vector2.Clamp(point, topLeft, bottomRight);
-			float distance = Vector2.DistanceSquared(point, nearest);
-			if (distance > distanceSquared) continue;
-			if (!querySlotType.IsInstanceOfType(child)) {
-				FindNearbyQuerySlot(child, root, point, ref target, ref distanceSquared);
-				continue;
-			}
-			Vector2 inset = new(.5f);
-			Vector2 inside = Vector2.Clamp(point, topLeft + inset, bottomRight - inset);
-			if (QuerySlotAncestor(root.GetElementAt(inside)) != child) continue;
-			target = child;
-			distanceSquared = distance;
-		}
-	}
-
 	private static void UnloadRecipeBrowser() {
 		queryTriggers?.Dispose(); queryTriggers = null;
 		UnloadBrowserLayout();
-		recipeBrowserInstance = null; querySlotType = null; replaceQuery = null; browserVisible = null;
+		recipeBrowserInstance = null;
+		browserVisible = null;
 	}
-}
-
-public partial class MobileInventorySystem
-{
-	[DropTarget("RecipeBrowser", 50, clearSplit: false)]
-	private bool TryDropOnRecipeQuery(Vector2 point) => MobileExternalUiSystem.TryQueryItem(point, dragSource.Value.Item);
 }

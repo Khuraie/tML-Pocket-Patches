@@ -3,14 +3,14 @@
     "id": "touch-bosschecklist",
     "scope": "mod",
     "name": "BossChecklist",
-    "description": "首领日志布局",
+    "description": "Boss Checklist layout",
     "version": "1",
     "targetMod": "BossChecklist",
     "required": true,
     "settings": [
       {
         "key": "layout",
-        "label": "允许调整首领日志按钮布局",
+        "label": "Allow boss log button placement",
         "type": "boolean",
         "default": true
       }

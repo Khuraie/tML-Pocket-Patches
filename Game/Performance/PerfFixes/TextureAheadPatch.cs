@@ -69,6 +69,9 @@ internal static class TextureAheadPatch
     private static Action<object, Stream, int, Stream, int>? _decompressBlock;
     private static bool[] _tileWanted = Array.Empty<bool>();
     private static bool[] _wallWanted = Array.Empty<bool>();
+    private static ulong[] _nativeTileSeenBits = Array.Empty<ulong>();
+    private static ulong[] _nativeWallSeenBits = Array.Empty<ulong>();
+    private static ulong[] _nativePaintedBuffer = Array.Empty<ulong>();
     private static int _tilesRemaining;
     private static int _wallsRemaining;
     private static long _heldBytes;
@@ -262,6 +265,11 @@ internal static class TextureAheadPatch
             return;
         }
 
+        if (TryScanTilesNative(left, right, top, bottom))
+        {
+            return;
+        }
+
         // Column-major traversal matches Main.tile[x, y] backing storage.
         for (int c = 0; c < ColsPerTick; c++)
         {
@@ -296,6 +304,126 @@ internal static class TextureAheadPatch
                 }
             }
         }
+    }
+
+    private static bool TryScanTilesNative(int left, int right, int top, int bottom)
+    {
+        if (!NativeRenderKernels.IsTileDataV3Available)
+        {
+            return false;
+        }
+
+        Tilemap tiles = Main.tile;
+        if (left < 0 ||
+            top < 0 ||
+            right + 1 > tiles.Width ||
+            bottom + 1 > tiles.Height ||
+            right + 1 > 65536 ||
+            bottom + 1 > 65536 ||
+            !NativeRenderKernels.TryGetTileDataPointers(tiles.Width, tiles.Height, out NativeRenderKernels.TileDataPointers td))
+        {
+            return false;
+        }
+
+        int startX = left + _scanCol;
+        if (startX > right)
+        {
+            _scanCol = 0;
+            _windowComplete = true;
+            return true;
+        }
+
+        int endX = Math.Min(startX + ColsPerTick, right + 1);
+        int tileWords = (TileID.Count + 63) >> 6;
+        int wallWords = (WallID.Count + 63) >> 6;
+        if (_nativeTileSeenBits.Length < tileWords)
+        {
+            _nativeTileSeenBits = new ulong[tileWords];
+        }
+        if (_nativeWallSeenBits.Length < wallWords)
+        {
+            _nativeWallSeenBits = new ulong[wallWords];
+        }
+
+        int requiredPainted = Math.Max((endX - startX) * (bottom + 1 - top) * 2, 16);
+        if (_nativePaintedBuffer.Length < requiredPainted)
+        {
+            _nativePaintedBuffer = new ulong[requiredPainted];
+        }
+
+        int paintedCount;
+        unsafe
+        {
+            fixed (ulong* pTileBits = _nativeTileSeenBits)
+            fixed (ulong* pWallBits = _nativeWallSeenBits)
+            fixed (ulong* pPainted = _nativePaintedBuffer)
+            {
+                var scanParams = new NativeRenderKernels.PrepareAreaParams
+                {
+                    TileStates = td.TileStates,
+                    TileTypes = td.TileTypes,
+                    WallTypes = td.WallTypes,
+                    TileStrideY = tiles.Height,
+                    StartX = startX,
+                    EndX = endX,
+                    StartY = top,
+                    EndY = bottom + 1,
+                    MaxTileType = TileID.Count,
+                    MaxWallType = WallID.Count,
+                    OutTileSeenBits = pTileBits,
+                    OutWallSeenBits = pWallBits,
+                };
+                paintedCount = NativeRenderKernels.ScanPrepareArea(&scanParams, pPainted, _nativePaintedBuffer.Length);
+            }
+        }
+
+        if (paintedCount < 0)
+        {
+            return false;
+        }
+
+        _scanCol = endX - left;
+        if (endX > right)
+        {
+            _scanCol = 0;
+            _windowComplete = true;
+        }
+
+        for (int w = 0; w < tileWords; w++)
+        {
+            ulong bits = _nativeTileSeenBits[w];
+            while (bits != 0)
+            {
+                int bit = (int)ulong.TrailingZeroCount(bits);
+                int type = (w << 6) + bit;
+                if ((uint)type < (uint)TileID.Count && !_tileWanted[type])
+                {
+                    _tileWanted[type] = true;
+                    _tilesRemaining--;
+                    Want(TextureAssets.Tile[type]);
+                }
+                bits &= bits - 1;
+            }
+        }
+
+        for (int w = 0; w < wallWords; w++)
+        {
+            ulong bits = _nativeWallSeenBits[w];
+            while (bits != 0)
+            {
+                int bit = (int)ulong.TrailingZeroCount(bits);
+                int wall = (w << 6) + bit;
+                if (wall > 0 && wall < WallID.Count && !_wallWanted[wall])
+                {
+                    _wallWanted[wall] = true;
+                    _wallsRemaining--;
+                    Want(TextureAssets.Wall[wall]);
+                }
+                bits &= bits - 1;
+            }
+        }
+
+        return true;
     }
 
     private static void ScanEntities()
@@ -751,6 +879,9 @@ internal static class TextureAheadPatch
         Skipped.Clear();
         _tileWanted = Array.Empty<bool>();
         _wallWanted = Array.Empty<bool>();
+        _nativeTileSeenBits = Array.Empty<ulong>();
+        _nativeWallSeenBits = Array.Empty<ulong>();
+        _nativePaintedBuffer = Array.Empty<ulong>();
         _tilesRemaining = 0;
         _wallsRemaining = 0;
         _scanCol = 0;

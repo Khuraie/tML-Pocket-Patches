@@ -3,14 +3,14 @@
     "id": "touch-magicstorage",
     "scope": "mod",
     "name": "MagicStorage",
-    "description": "储存界面、搜索框和物品拖放",
+    "description": "Storage, search and item dragging",
     "version": "1",
     "targetMod": "MagicStorage",
     "required": true,
     "settings": [
       {
         "key": "searchKeyboard",
-        "label": "搜索时打开系统键盘",
+        "label": "Open system keyboard for search",
         "type": "boolean",
         "default": true
       }

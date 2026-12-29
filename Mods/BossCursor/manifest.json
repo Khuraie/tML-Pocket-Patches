@@ -3,14 +3,14 @@
     "id": "touch-bosscursor",
     "scope": "mod",
     "name": "BossCursor",
-    "description": "光标覆盖层触摸穿透",
+    "description": "Pass touches through the cursor overlay",
     "version": "1",
     "targetMod": "BossCursor",
     "required": true,
     "settings": [
       {
         "key": "passThrough",
-        "label": "允许触摸穿过光标箭头",
+        "label": "Let touches pass through cursor arrows",
         "type": "boolean",
         "default": true
       }

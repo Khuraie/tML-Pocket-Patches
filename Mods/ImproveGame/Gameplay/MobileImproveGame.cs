@@ -15,81 +15,16 @@ namespace MobileJoystick;
 public sealed partial class MobileExternalUiSystem
 {
 	private static ILHook burstMenuHook;
-	// Only count a menu that actually drew. The mod can keep a hidden UIState attached.
-	internal static bool WandMenuVisible => (burstType != null || spaceWandType != null || paintWandType != null)
-		&& (drawingRoots.Exists(static panel => IsWandMenu(panel.Root as UIState) && panel.Available)
-			|| visibleRoots.Exists(static panel => !finishedLayers.Contains(panel.LayerName) && layerOrder.ContainsKey(panel.LayerName)
-				&& IsWandMenu(panel.Root as UIState) && panel.Available));
-
-	private static Type burstType, spaceWandType, paintWandType, roundButtonType, selectionButtonType;
-	private static UIElement pressedWandOption;
-	private static MobileModPopupTouch.Sample? lastWandEdge;
-	internal static bool IsWandMenu(UIState state) => state != null && (state.GetType() == burstType
-		|| state.GetType() == spaceWandType || state.GetType() == paintWandType);
-
-	// The mod draws the UIState directly but updates a separate UserInterface.
-	// Give each displayed round option exactly one native event at its drawn position.
-	private static MobileModPopupTouch.Sample? WandMenuPointer(UIState state, MobileModPopupTouch.Sample? input, float scale)
-	{
-		if (!IsWandMenu(state) || input is not { } sample || !ReferenceEquals(sample.Target, state)) return input;
-		Vector2 point = MobileSpriteLayerLayout.NativeScreenPoint(state, sample.Point) / scale;
-		var hit = state.GetElementAt(point);
-		bool center = state.GetType() == spaceWandType && hit != null && hit.GetType() == selectionButtonType;
-		if (!center && hit?.GetType() != roundButtonType) hit = null;
-		if (lastWandEdge != input) {
-			lastWandEdge = input;
-			if (sample.Phase == MobileModPopupTouch.Phase.Hover) pressedWandOption = null;
-			if (sample.Phase == MobileModPopupTouch.Phase.Down) {
-				pressedWandOption = hit;
-				// SelectionButton chooses a sector from Main.MouseScreen during MouseDown.
-				// Scope this edge before the normal UI update receives its hover-only sample.
-				using var pointer = new MobileModPopupTouch.PointerScope(center ? input : null, scale, state);
-				if (hit != null) hit.LeftMouseDown(new UIMouseEvent(hit, point));
-			}
-			if (sample.Phase == MobileModPopupTouch.Phase.Up && pressedWandOption is { } pressed) {
-				pressedWandOption = null;
-				pressed.LeftMouseUp(new UIMouseEvent(pressed, point));
-				if (hit == pressed) pressed.LeftClick(new UIMouseEvent(pressed, point));
-			}
-		}
-		return sample with { Phase = MobileModPopupTouch.Phase.Hover };
-	}
 	private delegate void AdjustMenuCenter(ref int x, ref int y);
 	// CreateWand uses a Silky BaseBody, independent of the round Terraria UIState menus.
 	private static Func<object, object> wandViewUi;
 	private static Func<object> getCreateWand;
-	private static Type createWandType;
-	private static object pressedMaterialElement;
-
-	private static object CreateWandHit(Vector2 screen, out Vector2 point)
+	internal static object CreateWandUiAt(Vector2 screen)
 	{
-		point = default;
 		var body = getCreateWand?.Invoke();
-		if (body == null || silkyClick == null || silkyEnabled?.Invoke(body) != true || silkyInteractable?.Invoke(body) != true
+		if (body == null || silkyEnabled?.Invoke(body) != true || silkyInteractable?.Invoke(body) != true
 			|| wandViewUi(body) is not { } ui) return null;
-		float scale = silkyByUi.TryGetValue(ui, out var placement) ? placement.DrawScale : MobileUiScale.ModLayerScale;
-		// The UIMouseEvent constructor applies the saved layout transform to its own position.
-		point = screen / scale;
-		return silkyGetElement?.Invoke(body, SilkyLocalPoint(ui, point));
-	}
-
-	internal static object CreateWandUiAt(Vector2 screen) => CreateWandHit(screen, out _) is { } hit ? wandViewUi(hit) : null;
-	internal static bool IsCreateWandUi(object ui) => ui != null && silkyClick != null && silkyRoot?.Invoke(ui)?.GetType() == createWandType;
-
-	internal static void DispatchCreateWandTouch(MobileModPopupTouch.Sample? input)
-	{
-		if (input is not { } tap || !IsCreateWandUi(tap.SilkyUi)) { pressedMaterialElement = null; return; }
-		if (tap.Phase is not (MobileModPopupTouch.Phase.Down or MobileModPopupTouch.Phase.Up)) return;
-		var hit = CreateWandHit(tap.Point, out var point);
-		using var pointer = new MobileModPopupTouch.PointerScope(input, MobileUiScale.ModLayerScale, null, customPanel: true, silky: true);
-		if (tap.Phase == MobileModPopupTouch.Phase.Down) {
-			pressedMaterialElement = hit;
-			if (hit != null) silkyDown(hit, point);
-		} else if (pressedMaterialElement is { } pressed) {
-			pressedMaterialElement = null;
-			silkyUp(pressed, point);
-			if (ReferenceEquals(pressed, hit)) silkyClick(pressed, point);
-		}
+		return silkyGetElement?.Invoke(body, SilkyScreenPoint(ui, screen)) != null ? ui : null;
 	}
 
 	private static void BindCreateWand(Type body)
@@ -99,7 +34,6 @@ public sealed partial class MobileExternalUiSystem
 		if (view == null || body.GetProperty("Instance", Flags)?.GetMethod is not { } getter) return;
 		wandViewUi = CompilePropertyGetter<object>(view.GetProperty("SilkyUI"));
 		if (wandViewUi == null) return;
-		createWandType = body;
 		getCreateWand = getter.CreateDelegate<Func<object>>();
 	}
 
@@ -114,11 +48,7 @@ public sealed partial class MobileExternalUiSystem
 		MobileModKeybinds.HoldableRadialKeys.Add(ImproveGameKeybinds.MasterControl);
 		var assembly = mod.Code;
 		BindCreateWand(assembly.GetType("ImproveGame.UserInterfaces.CreateWand.CreateWandController"));
-		burstType = assembly.GetType("ImproveGame.UI.BurstGUI");
-		spaceWandType = assembly.GetType("ImproveGame.UI.SpaceWand.SpaceWandGUI");
-		selectionButtonType = assembly.GetType("ImproveGame.UI.SpaceWand.SelectionButton");
-		paintWandType = assembly.GetType("ImproveGame.UI.PaintWandGUI");
-		roundButtonType = assembly.GetType("ImproveGame.UIFramework.UIElements.RoundButton");
+		var burstType = assembly.GetType("ImproveGame.UI.BurstGUI");
 		var open = burstType?.GetMethod("Open", Flags, Type.EmptyTypes);
 		if (open != null) {
 			try { burstMenuHook = new ILHook(open, PatchBurstMenuCenter); }
@@ -126,9 +56,6 @@ public sealed partial class MobileExternalUiSystem
 		}
 		fisherType = assembly.GetType("ImproveGame.UI.Autofisher.AutofisherGUI");
 		fisherPanel = fisherType?.GetField("basePanel", Flags);
-		RegisterBagStorage(fisherType, assembly.GetType("ImproveGame.UIFramework.UIElements.ModItemSlot"), wholeBagStack: true, returnOverflow: false);
-		RegisterBagStorage(assembly.GetType("ImproveGame.UI.BigBagGUI"), assembly.GetType("ImproveGame.UIFramework.SUIElements.BigBagItemSlot"), wholeBagStack: false, returnOverflow: true);
-		RegisterItemSearch(assembly);
 		var hint = assembly.GetType("ImproveGame.UI.MasterControl.PopupPanel")?.GetProperty("Visible", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
 		if (hint?.PropertyType == typeof(bool) && hint.GetMethod != null && hint.SetMethod != null) {
 			masterHintVisible = hint.GetMethod.CreateDelegate<Func<bool>>();
@@ -190,14 +117,9 @@ public sealed partial class MobileExternalUiSystem
 	private static void UnloadImproveGame()
 	{
 		getCreateWand = null;
-		createWandType = null;
 		wandViewUi = null;
-		pressedMaterialElement = null;
 		burstMenuHook?.Dispose();
 		burstMenuHook = null;
-		burstType = spaceWandType = paintWandType = roundButtonType = selectionButtonType = null;
-		pressedWandOption = null;
-		lastWandEdge = null;
 		MobileModKeybinds.HoldableRadialKeys.Remove(ImproveGameKeybinds.MasterControl);
 		masterHintVisible = null;
 		setMasterHintVisible = null;

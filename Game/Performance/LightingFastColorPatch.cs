@@ -291,6 +291,36 @@ internal static class LightingFastColorPatch
         return true;
     }
 
+    internal static bool IsBrightnessUnhooked()
+    {
+        MethodInfo? brightness = typeof(Lighting).GetMethod(nameof(Lighting.Brightness), AnyFlags, null, new[] { typeof(int), typeof(int) }, null);
+        if (brightness is null)
+        {
+            return false;
+        }
+
+        IlInspectionResult inspection = IlConflictGuard.Inspect(brightness);
+        return !inspection.HasExternalILHooks && !inspection.HasExternalDetours;
+    }
+
+    internal static bool TryGetActiveLightGridForNative(
+        out Vector3[] colors,
+        out int areaX,
+        out int areaY,
+        out int areaW,
+        out int areaH,
+        out int mapH)
+    {
+        if (_newEngine is null && !TryVerifyFieldLayout())
+        {
+            colors = null!;
+            areaX = areaY = areaW = areaH = mapH = 0;
+            return false;
+        }
+
+        return TryGetActiveLightGrid(out colors, out areaX, out areaY, out areaW, out areaH, out mapH);
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool TryGetActiveLightGrid(
         out Vector3[] colors,

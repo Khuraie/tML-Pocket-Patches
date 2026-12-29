@@ -3,7 +3,7 @@
     "id": "touch-fargowiltas",
     "scope": "mod",
     "name": "Fargowiltas",
-    "description": "统计面板的触屏布局",
+    "description": "Touch layout for statistics",
     "version": "1",
     "targetMod": "Fargowiltas",
     "required": true

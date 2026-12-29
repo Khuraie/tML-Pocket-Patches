@@ -1,0 +1,20 @@
+{
+  "skill_name": "patch-source-placement",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "为某个模组加触摸面板，应该放到哪个项目？",
+      "expected_output": "Choose Mods/<internal name>/Gameplay, use MobileJoystick, check its catalog and build the launcher gameplay project."
+    },
+    {
+      "id": 2,
+      "prompt": "给 Luminance 粒子优化加一个缓存并处理卸载。",
+      "expected_output": "Extend the particle partial in Mods/Luminance/Runtime/Performance, check the shared reset and disposal paths and run the patch tests."
+    },
+    {
+      "id": 3,
+      "prompt": "Add an optional version-specific runtime hook to a mod.",
+      "expected_output": "Use Mods/<internal name>/Runtime with the targeted namespace, a matching entryPoint and exact version, then test independent runtime and gameplay ownership."
+    }
+  ]
+}

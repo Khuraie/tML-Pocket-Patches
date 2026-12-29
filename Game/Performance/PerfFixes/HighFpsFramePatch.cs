@@ -106,7 +106,8 @@ internal static class HighFpsFramePatch
         var created = new List<IDisposable>();
 
         string? capEnv = Environment.GetEnvironmentVariable("TML_GAME_FRAME_RATE_CAP");
-        _highFpsCapActive = capEnv is "0" or "120" || ModLoader.HasMod("HighFPSSupport");
+        int cap = FrameRate.Patcher.ParseFrameCap(capEnv, legacyHighFpsEnabled: false);
+        _highFpsCapActive = FrameRate.Patcher.IsHighFpsCap(cap) || ModLoader.HasMod("HighFPSSupport");
 
         if (config.ModPackFixes)
         {

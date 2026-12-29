@@ -9,7 +9,7 @@ namespace MobileJoystick;
 
 public sealed partial class MobileExternalUiSystem
 {
-	private static FieldInfo browserPanel, favoritesPanel, browserConfig, browserInterface;
+	private static FieldInfo browserPanel, favoritesPanel, browserConfig;
 	private static PropertyInfo browserPosition, browserSize, favoritesPosition;
 	private static MethodInfo saveBrowserConfig;
 	private static Type browserTextBox;
@@ -21,7 +21,6 @@ public sealed partial class MobileExternalUiSystem
 		Type ui = code.GetType("RecipeBrowser.RecipeBrowserUI"), config = code.GetType("RecipeBrowser.RecipeBrowserClientConfig");
 		browserPanel = ui?.GetField("mainPanel", Flags);
 		favoritesPanel = ui?.GetField("favoritePanel", Flags);
-		browserInterface = ui?.GetField("userInterface", Flags);
 		browserConfig = config?.GetField("Instance", Flags);
 		browserPosition = config?.GetProperty("RecipeBrowserPosition", Flags);
 		browserSize = config?.GetProperty("RecipeBrowserSize", Flags);
@@ -91,10 +90,6 @@ public sealed partial class MobileExternalUiSystem
 		}
 	}
 
-	private static bool SuspendBrowserInput(UserInterface self) =>
-		RecipeBrowserRoot is UIElement root && ReferenceEquals(browserInterface?.GetValue(root), self)
-			&& (MobileMenuSystem.DrawingEditorScene || MobileInventorySystem.HasItemGesture);
-
 	private static void BrowserClicked(UIMouseEvent evt, UIElement listeningElement)
 	{
 		for (UIElement element = evt.Target; element != null; element = element.Parent) {
@@ -108,7 +103,7 @@ public sealed partial class MobileExternalUiSystem
 	{
 		if (subscribedBrowser != null) subscribedBrowser.OnLeftClick -= BrowserClicked;
 		subscribedBrowser = null;
-		browserPanel = favoritesPanel = browserConfig = browserInterface = null;
+		browserPanel = favoritesPanel = browserConfig = null;
 		browserPosition = browserSize = favoritesPosition = null;
 		saveBrowserConfig = null; browserTextBox = null;
 	}

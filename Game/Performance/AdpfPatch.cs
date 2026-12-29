@@ -59,11 +59,15 @@ public static class AdpfPatch
 
     internal static int ResolveAdpfTargetFps(int activeTargetFps, bool preferMaxThroughput = false)
     {
-        // Keep uncapped ADPF work targets anchored at 120 Hz (8.33 ms): reporting 240 Hz (4.17 ms)
-        // on 9 ms mid-range mobile frames creates a constant >2x PowerHAL error that elevates SoC
-        // thermal headroom (+0.03-0.04) and accelerates hardware thermal clamping.
+        // Keep uncapped and >120 Hz ADPF work targets anchored at <=120 Hz (8.33 ms): reporting
+        // 144-240 Hz (4.17-6.94 ms) on 9 ms mid-range mobile frames creates a constant >2x PowerHAL
+        // error that elevates SoC thermal headroom (+0.03-0.04) and accelerates hardware thermal clamping.
         _ = preferMaxThroughput;
-        return activeTargetFps == 0 ? 120 : activeTargetFps;
+        if (activeTargetFps <= 0)
+        {
+            return 120;
+        }
+        return Math.Min(activeTargetFps, 120);
     }
 
     internal static long ResolveSpikeThresholdNanos(int activeTargetFps, long budgetNanos)
@@ -254,7 +258,7 @@ public static class AdpfPatch
         // on uncapped sessions (~9 ms frames vs 7.08 ms threshold) this sends per-frame hints like 0.2.1.50
         // so ADPF PowerHAL maintains steady CPU clocks without decaying between 4-frame windows.
         int activeTargetFps = FrameRate.Patcher.ActiveTargetFps;
-        int budgetFps = activeTargetFps == 0 ? 120 : activeTargetFps;
+        int budgetFps = activeTargetFps <= 0 ? 120 : Math.Min(activeTargetFps, 120);
         long budgetNanos = (1_000_000_000L + budgetFps / 2) / budgetFps;
         int hintFps = ResolveAdpfTargetFps(activeTargetFps, _ignoreHeadroomGovernor);
         long hintTargetNanos = (1_000_000_000L + hintFps / 2) / hintFps;

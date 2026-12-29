@@ -2,8 +2,8 @@
   {
     "id": "touch-tweakitrecipes",
     "scope": "mod",
-    "name": "触屏配方查询",
-    "description": "触屏配方查询",
+    "name": "Touch recipe search",
+    "description": "Touch recipe search",
     "version": "1",
     "targetMod": "TweakItRecipes",
     "required": false,

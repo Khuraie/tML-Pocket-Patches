@@ -3,14 +3,14 @@
     "id": "touch-improvegame",
     "scope": "mod",
     "name": "ImproveGame",
-    "description": "背包、快捷键和面板布局",
+    "description": "Inventory, hotkeys and panel layout",
     "version": "1",
     "targetMod": "ImproveGame",
     "required": true,
     "settings": [
       {
         "key": "mobileTrash",
-        "label": "启用触屏自动垃圾箱面板",
+        "label": "Use touch auto-trash panel",
         "type": "boolean",
         "default": true
       }

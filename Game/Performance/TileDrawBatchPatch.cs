@@ -213,7 +213,9 @@ public static class TileDrawBatchPatch
             }
 
             int loaderMasks = InstallLoaderDrawHookBitmasks(created, hookOrder);
-            string sceneMetricsMode = TryInstallSceneMetricsFastOrMusicGuard(created, hookOrder);
+            string sceneMetricsMode = SceneMetricsFastPathPatch.IsActive
+                ? "off(native-rust)"
+                : TryInstallSceneMetricsFastOrMusicGuard(created, hookOrder);
             bool solidTileBatchGuard = TryInstallSolidTileBatchSkip(created);
 
             created.Insert(0, new StateResetDisposable());

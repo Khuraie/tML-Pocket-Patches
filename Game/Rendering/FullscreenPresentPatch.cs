@@ -275,6 +275,7 @@ internal static class FullscreenPresentPatch
 
     public static void ResetPrefix(PresentationParameters presentationParameters, IAndroidBridge bridge)
     {
+        FrameRate.Patcher.ApplyPresentationInterval(presentationParameters);
         // Always re-query display bounds and drawable size across a device reset.
         _nextDisplayPollTickMs = 0;
         _lastSyncedWindow = IntPtr.Zero;

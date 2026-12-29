@@ -1,6 +1,6 @@
+using System.Collections.Generic;
 using System;
 using Microsoft.Xna.Framework;
-using Microsoft.Xna.Framework.Input.Touch;
 using Terraria;
 using Terraria.ModLoader;
 using Terraria.GameInput;
@@ -27,7 +27,7 @@ internal sealed class StargazingTouch : MobileSystem
 	internal static bool SceneActive => isActive != null && !Main.gameMenu && Main.hasFocus && isActive();
 
 	internal static bool Active => getOffset != null && setOffset != null
-		&& MobileJoystickConfig.Instance is { EnableMobileControls: true, EnableTouchInput: true } && SceneActive;
+		&& MobileJoystickConfig.Instance is { EnableMobileControls: true } && SceneActive;
 
 	public override void PostSetupContent()
 	{
@@ -71,7 +71,7 @@ internal sealed class StargazingTouch : MobileSystem
 			Reset();
 			return null;
 		}
-		var display = new Vector2(Math.Max(1, TouchPanel.DisplayWidth), Math.Max(1, TouchPanel.DisplayHeight));
+		var display = MobileTouchInput.Bounds;
 		var viewport = Main.instance.GraphicsDevice.Viewport;
 		var touches = MobileTouchInput.GetState();
 		UpdateMoveStick(touches);
@@ -81,15 +81,15 @@ internal sealed class StargazingTouch : MobileSystem
 
 	// The scene disables ordinary gameplay controls. Capture only a move stick,
 	// leaving a second finger free to pan the view or select an object.
-	private static void UpdateMoveStick(TouchCollection touches)
+	private static void UpdateMoveStick(List<MobileTouchContact> touches)
 	{
 		Movement = Vector2.Zero;
 		if (ShowMoveSticks) {
 			var config = MobileJoystickConfig.Instance;
 			foreach (var touch in touches) {
-				if (touch.Id == finger || touch.State == TouchLocationState.Released) continue;
-				var position = MobileJoystickInput.ScaleTouchPosition(touch.Position);
-				if (stickFinger < 0 && touch.State == TouchLocationState.Pressed) {
+				if (touch.Id == finger || touch.State == TouchPhase.Released) continue;
+				var position = touch.Position;
+				if (stickFinger < 0 && touch.State == TouchPhase.Pressed) {
 					var layout = MobileJoystickLayout.CreateControlsLayout(config, PlayerInput.RealScreenWidth, PlayerInput.RealScreenHeight);
 					foreach (var stick in layout.Sticks) {
 						if (stick.Role != MobileJoystickRole.Move || stick.Radius <= 0 ||
@@ -110,7 +110,7 @@ internal sealed class StargazingTouch : MobileSystem
 		MoveStick = default;
 	}
 
-	private static (Vector2 Position, bool Pressed)? ReadGesture(TouchCollection touches, float slop, Vector2 scale)
+	private static (Vector2 Position, bool Pressed)? ReadGesture(List<MobileTouchContact> touches, float slop, Vector2 scale)
 	{
 		// The scene selects on mouse-up. Send a tap as two samples at its target,
 		// and keep the button released throughout a pan.
@@ -128,7 +128,7 @@ internal sealed class StargazingTouch : MobileSystem
 		}
 		foreach (var touch in touches) {
 			if (touch.Id == stickFinger) continue;
-			if (finger < 0 && touch.State == TouchLocationState.Pressed) {
+			if (finger < 0 && touch.State == TouchPhase.Pressed) {
 				finger = touch.Id;
 				origin = last = touch.Position;
 				dragging = false;
@@ -141,7 +141,7 @@ internal sealed class StargazingTouch : MobileSystem
 				setOffset(getOffset() + (touch.Position - last) * scale * panMultiplier / 1.5f);
 				last = touch.Position;
 			}
-			if (touch.State == TouchLocationState.Released) {
+			if (touch.State == TouchPhase.Released) {
 				finger = -1;
 				last = touch.Position;
 				releaseTap = !dragging;

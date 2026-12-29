@@ -16,7 +16,7 @@ internal sealed class TargetedPatches : IDisposable
 
     internal static void Attach(List<IDisposable> session, HashSet<string> enabled)
     {
-        if (enabled.Count == 0 && !ExternalPatches.HasSelection) return;
+        // Client compatibility fixes also need the mod lifecycle when no optional patches are selected.
         var owner = new TargetedPatches();
         try
         {
@@ -44,7 +44,6 @@ internal sealed class TargetedPatches : IDisposable
                     }
                 }
             }
-            if (owner.targets.Count == 0 && !ExternalPatches.HasSelection) return;
             owner.lifecycle.Add(new Hook(PerfPatchManager.Method(typeof(ModContent), "Load", typeof(CancellationToken)), (LoadHook)owner.Load));
             owner.lifecycle.Add(new Hook(PerfPatchManager.Method(typeof(ModLoader), "Unload"), (UnloadHook)owner.Unload));
             session.Add(owner);
@@ -61,6 +60,8 @@ internal sealed class TargetedPatches : IDisposable
         Clear(applied);
         next(token);
         ExternalPatches.Load(applied);
+        // The interlude watcher can stall the game even with the performance suite disabled.
+        if (CalamityPerfPatch.InstallMusicEventWait() is { } wait) applied.Add(wait);
         foreach (var target in targets)
         {
             if (!ModLoader.TryGetMod(target.Mod, out var mod) || mod.Version != target.Version)

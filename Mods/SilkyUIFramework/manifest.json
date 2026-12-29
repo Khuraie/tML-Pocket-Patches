@@ -3,14 +3,14 @@
     "id": "touch-silkyuiframework",
     "scope": "mod",
     "name": "SilkyUIFramework",
-    "description": "面板布局与触摸",
+    "description": "Panel layout and touch input",
     "version": "1",
     "targetMod": "SilkyUIFramework",
     "required": true,
     "settings": [
       {
         "key": "panelInput",
-        "label": "适配面板布局与触摸",
+        "label": "Adapt panel layout and touch",
         "type": "boolean",
         "default": true
       }

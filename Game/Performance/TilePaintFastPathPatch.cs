@@ -98,6 +98,9 @@ internal static class TilePaintFastPathPatch
 
     private static TilePaintSystemV2? _cachedOwner;
     private static Dictionary<int, int>? _plantStyleLimits;
+    private static ulong[] _prepareTileSeenBits = Array.Empty<ulong>();
+    private static ulong[] _prepareWallSeenBits = Array.Empty<ulong>();
+    private static ulong[] _preparePaintedBuf = Array.Empty<ulong>();
     private static bool _hasPaintDictAccessors;
     private static bool _hasPrepareAreaAccessors;
 
@@ -612,6 +615,129 @@ internal static class TilePaintFastPathPatch
         TilePaintSystemV2.TileVariationkey tileKey = default;
         TilePaintSystemV2.WallVariationKey wallKey = default;
 
+        // ABI v3 Rust NEON fast path: scans pinned TileData<T> at 4 tiles/iter, marks unique seen
+        // tile/wall types in a compact bitset, and returns only painted tile/wall entries.
+        if (NativeRenderKernels.IsTileDataV3Available &&
+            tileAssets.Length > 0 &&
+            wallAssets.Length > 0 &&
+            endX <= 65536 &&
+            endY <= 65536 &&
+            NativeRenderKernels.TryGetTileDataPointers(tiles.Width, tiles.Height, out NativeRenderKernels.TileDataPointers td))
+        {
+            int tileWords = (tileAssets.Length + 63) >> 6;
+            int wallWords = (wallAssets.Length + 63) >> 6;
+            if (_prepareTileSeenBits.Length < tileWords)
+            {
+                _prepareTileSeenBits = new ulong[tileWords];
+            }
+            if (_prepareWallSeenBits.Length < wallWords)
+            {
+                _prepareWallSeenBits = new ulong[wallWords];
+            }
+            if (_preparePaintedBuf.Length < 1024)
+            {
+                _preparePaintedBuf = new ulong[1024];
+            }
+
+            int paintedCount = RunNativePrepareAreaScan(
+                td,
+                tiles.Height,
+                startX,
+                endX,
+                startY,
+                endY,
+                tileAssets.Length,
+                wallAssets.Length);
+            if (paintedCount < 0)
+            {
+                int needed = Math.Max((endX - startX) * (endY - startY) * 2, 4096);
+                if (_preparePaintedBuf.Length < needed)
+                {
+                    _preparePaintedBuf = new ulong[needed];
+                    paintedCount = RunNativePrepareAreaScan(
+                        td,
+                        tiles.Height,
+                        startX,
+                        endX,
+                        startY,
+                        endY,
+                        tileAssets.Length,
+                        wallAssets.Length);
+                }
+            }
+
+            if (paintedCount >= 0)
+            {
+                for (int w = 0; w < tileWords; w++)
+                {
+                    ulong bits = _prepareTileSeenBits[w];
+                    while (bits != 0)
+                    {
+                        int bit = (int)ulong.TrailingZeroCount(bits);
+                        int tileType = (w << 6) + bit;
+                        if ((uint)tileType < (uint)tileAssets.Length && tileAssets[tileType] is { IsLoaded: false })
+                        {
+                            main.LoadTiles(tileType);
+                        }
+                        bits &= bits - 1;
+                    }
+                }
+
+                for (int w = 0; w < wallWords; w++)
+                {
+                    ulong bits = _prepareWallSeenBits[w];
+                    while (bits != 0)
+                    {
+                        int bit = (int)ulong.TrailingZeroCount(bits);
+                        int wallType = (w << 6) + bit;
+                        if ((uint)wallType < (uint)wallAssets.Length && wallAssets[wallType] is { IsLoaded: false })
+                        {
+                            main.LoadWall(wallType);
+                        }
+                        bits &= bits - 1;
+                    }
+                }
+
+                ulong[] paintedBuf = _preparePaintedBuf;
+                for (int i = 0; i < paintedCount; i++)
+                {
+                    ulong entry = paintedBuf[i];
+                    int id = (int)((entry >> 32) & 0xFFFFu);
+                    byte paint = (byte)((entry >> 48) & 0xFFu);
+                    if ((entry >> 63) == 0)
+                    {
+                        int tileStyle = 0;
+                        if (id == TileID.Trees)
+                        {
+                            int px = (int)(entry & 0xFFFFu);
+                            int py = (int)((entry >> 16) & 0xFFFFu);
+                            Tile t = tiles[px, py];
+                            tileStyle = CallGetTreeBiome(null!, px, py, t.TileFrameX, t.TileFrameY);
+                        }
+                        else if (id == TileID.PalmTree)
+                        {
+                            int px = (int)(entry & 0xFFFFu);
+                            int py = (int)((entry >> 16) & 0xFFFFu);
+                            tileStyle = CallGetPalmTreeBiome(self, px, py);
+                        }
+
+                        tileKey.TileType = id;
+                        tileKey.TileStyle = tileStyle;
+                        tileKey.PaintColor = paint;
+                        paintSystem.RequestTile(ref tileKey);
+                    }
+                    else
+                    {
+                        wallKey.WallType = id;
+                        wallKey.PaintColor = paint;
+                        paintSystem.RequestWall(ref wallKey);
+                    }
+                }
+
+                return;
+            }
+        }
+
         // Column-major traversal matches Main.tile[x, y] memory layout, and checking paint color
         // before GetTreeBiome/GetPalmTreeBiome skips redundant biome queries on unpainted trees.
         for (int x = startX; x < endX; x++)
@@ -671,11 +797,48 @@ internal static class TilePaintFastPathPatch
         PaintedTreeBranches.Clear();
     }
 
+    private static unsafe int RunNativePrepareAreaScan(
+        NativeRenderKernels.TileDataPointers td,
+        int tileStrideY,
+        int startX,
+        int endX,
+        int startY,
+        int endY,
+        int maxTileType,
+        int maxWallType)
+    {
+        fixed (ulong* pTileBits = _prepareTileSeenBits)
+        fixed (ulong* pWallBits = _prepareWallSeenBits)
+        fixed (ulong* pPainted = _preparePaintedBuf)
+        {
+            var scanParams = new NativeRenderKernels.PrepareAreaParams
+            {
+                TileStates = td.TileStates,
+                TileTypes = td.TileTypes,
+                WallTypes = td.WallTypes,
+                TileStrideY = tileStrideY,
+                StartX = startX,
+                EndX = endX,
+                StartY = startY,
+                EndY = endY,
+                MaxTileType = maxTileType,
+                MaxWallType = maxWallType,
+                OutTileSeenBits = pTileBits,
+                OutWallSeenBits = pWallBits,
+            };
+
+            return NativeRenderKernels.ScanPrepareArea(&scanParams, pPainted, _preparePaintedBuf.Length);
+        }
+    }
+
     private static void ResetState()
     {
         ClearShadowCaches();
         _cachedOwner = null;
         _plantStyleLimits = null;
+        _prepareTileSeenBits = Array.Empty<ulong>();
+        _prepareWallSeenBits = Array.Empty<ulong>();
+        _preparePaintedBuf = Array.Empty<ulong>();
         _hasPaintDictAccessors = false;
         _hasPrepareAreaAccessors = false;
     }

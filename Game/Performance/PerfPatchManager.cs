@@ -109,6 +109,7 @@ public static class PerfPatchManager
 
             SyncGcTuning(config);
             ParallelAndLockPatch.SyncAssetRepositoryHooks(config);
+            NativeVorbisAudioPatch.SyncHooks(config);
             Console.WriteLine($"[MobilePerfSuite] Ready: config={configPath}; {config.ToSummary()}.");
             return 0;
         }
@@ -184,6 +185,7 @@ public static class PerfPatchManager
                 string preConfigPath = preOverridePath ?? PerfConfig.ResolveConfigPath(preBridge, Main.SavePath);
                 PerfConfig preConfig = PerfConfig.LoadOrCreate(preConfigPath, useRecommendedPreset: true);
                 ParallelAndLockPatch.SyncAssetRepositoryHooks(preConfig);
+                NativeVorbisAudioPatch.SyncHooks(preConfig);
                 OnGameThread(() => InstallPreLoadPatches(preConfig));
             }
         }
@@ -216,6 +218,7 @@ public static class PerfPatchManager
         }
 
         SyncGcTuning(config);
+        NativeVorbisAudioPatch.SyncHooks(config);
         OnGameThread(() =>
         {
             InstallModLifecyclePatches(config, bridge);
@@ -292,9 +295,9 @@ public static class PerfPatchManager
             PerfFixes.ModPackFixesCoordinator.OnWorldUnload();
             NoxusBossPerfPatch.OnWorldUnload();
             EngineFastPathPatch.OnWorldUnload();
+            TileDrawBatchPatch.OnWorldUnload();
             SimulationAndWorldFastPathPatch.OnWorldUnload();
             GpuBandwidthFastPathPatch.OnWorldUnload();
-            TileDrawBatchPatch.OnWorldUnload();
 
             PerfConfig cfg = CurrentConfig;
             if (!GcTuningPatch.IsInitialized)
@@ -457,6 +460,11 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
+        foreach (IDisposable hook in LightingScanFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
         foreach (IDisposable hook in MinimapExportFastPathPatch.Install(config))
         {
             RegisterModHook(hook);
@@ -468,6 +476,11 @@ public static class PerfPatchManager
         }
 
         foreach (IDisposable hook in CollisionFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in SceneMetricsFastPathPatch.Install(config))
         {
             RegisterModHook(hook);
         }

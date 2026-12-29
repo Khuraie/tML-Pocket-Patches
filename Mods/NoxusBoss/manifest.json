@@ -2,8 +2,8 @@
   {
     "id": "touch-noxusboss",
     "scope": "mod",
-    "name": "观星场景触控",
-    "description": "观星场景触控",
+    "name": "Stargazing touch controls",
+    "description": "Stargazing touch controls",
     "version": "1",
     "targetMod": "NoxusBoss",
     "required": false,
@@ -12,7 +12,7 @@
     "settings": [
       {
         "key": "panPercent",
-        "label": "观星拖动灵敏度（%）",
+        "label": "Stargazing pan sensitivity (%)",
         "type": "integer",
         "default": 100,
         "min": 25,
@@ -24,8 +24,8 @@
   {
     "id": "noxus-particle-indices",
     "scope": "mod",
-    "name": "虚无化身粒子索引缓存",
-    "description": "复用 Wrath of the Gods 快速粒子绘制的三角形索引，减少每帧的 CPU 重复计算。",
+    "name": "Wrath of the Gods particle index cache",
+    "description": "Reuses triangle indices when drawing fast particles in Wrath of the Gods to reduce repeated CPU work per frame.",
     "version": "1.0.0",
     "targetMod": "NoxusBoss",
     "targetModVersion": "1.2.31",
@@ -34,7 +34,7 @@
     "settings": [
       {
         "key": "maxCacheKiB",
-        "label": "索引缓存上限（KiB）",
+        "label": "Index cache limit (KiB)",
         "type": "integer",
         "default": 4096,
         "min": 64,

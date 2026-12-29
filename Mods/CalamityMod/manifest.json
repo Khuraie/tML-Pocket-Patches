@@ -3,14 +3,14 @@
     "id": "touch-calamitymod",
     "scope": "mod",
     "name": "CalamityMod",
-    "description": "仪表、冲刺和机器槽位触控",
+    "description": "Touch controls for gauges, dashing and machine slots",
     "version": "1",
     "targetMod": "CalamityMod",
     "required": true,
     "settings": [
       {
         "key": "touchDash",
-        "label": "触控冲刺",
+        "label": "Touch dash",
         "type": "boolean",
         "default": true
       }
@@ -21,16 +21,16 @@
     "id": "calamity-mech-input",
     "scope": "mod",
     "version": "1",
-    "description": "拖动机甲面板并处理交互键。",
+    "description": "Drag the mech panel and handle interaction keys.",
     "targetMod": "CalamityMod",
-    "name": "机甲面板触控",
+    "name": "Mech panel touch controls",
     "required": false,
     "defaultEnabled": true,
     "gameplaySystem": "MobileJoystick.MobileCalamityMechInput",
     "settings": [
       {
         "key": "hitPadding",
-        "label": "机甲面板触摸边距",
+        "label": "Mech panel touch margin",
         "type": "integer",
         "default": 10,
         "min": 0,

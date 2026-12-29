@@ -16,11 +16,16 @@ public sealed partial class MobileExternalUiSystem
 	{
 		if (!BuiltinPatchSettings.Flag("touch-bosschecklist", "layout")) return;
 		if (!ModLoader.TryGetMod("BossChecklist", out Mod mod)) return;
-		Assembly code = mod.Code;
-		var systemType = code.GetType("BossChecklist.Systems.BossLogSystem");
+		BindBossLogButton(mod.Code);
+	}
+
+	private static void BindBossLogButton(Assembly code)
+	{
+		var systemType = code.GetType("BossChecklist.Systems.BossLogSystem") ?? code.GetType("BossChecklist.BossUISystem");
 		object system = systemType?.GetProperty("Instance", Flags)?.GetValue(null);
-		if (system == null || systemType.GetField("BossLog", Flags)?.GetValue(system) is not UIState root
-			|| root.GetType().GetField("OpenBossLogButton", Flags)?.GetValue(root) is not UIElement button) return;
+		if (system == null || systemType.GetField("BossLog", Flags)?.GetValue(system) is not UIState root) return;
+		var buttonField = root.GetType().GetField("OpenBossLogButton", Flags) ?? root.GetType().GetField("bosslogbutton", Flags);
+		if (buttonField?.GetValue(root) is not UIElement button) return;
 
 		var modType = code.GetType("BossChecklist.BossChecklist");
 		FieldInfo configField = modType?.GetField("BossLogConfig", Flags);
@@ -53,14 +58,14 @@ public sealed partial class MobileExternalUiSystem
 			Vector2 offset = getPosition(config);
 			CalculatedStyle parent = root.GetInnerDimensions();
 			return ScreenBounds(parent.X + parent.Width + offset.X, parent.Y + parent.Height + offset.Y,
-				button.Width.Pixels, button.Height.Pixels, Main.UIScale);
+				button.Width.Pixels, button.Height.Pixels, MobileUiScale.CurrentScale);
 		}
 
 		void Move(Vector2 center)
 		{
 			CalculatedStyle parent = root.GetInnerDimensions();
 			Vector2 halfSize = new Vector2(button.Width.Pixels, button.Height.Pixels) * .5f;
-			SetOffset(center / Main.UIScale - halfSize - new Vector2(parent.X + parent.Width, parent.Y + parent.Height));
+			SetOffset(center / MobileUiScale.CurrentScale - halfSize - new Vector2(parent.X + parent.Width, parent.Y + parent.Height));
 		}
 
 		Action reset = position.GetCustomAttribute<DefaultValueAttribute>()?.Value is Vector2 defaults
