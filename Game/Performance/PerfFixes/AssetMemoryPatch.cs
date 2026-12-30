@@ -608,7 +608,7 @@ internal static class AssetMemoryPatch
             }
 
             var stale = new List<object>();
-            foreach (DictionaryEntry pair in states)
+            foreach (DictionaryEntry pair in SnapshotEntries(states))
             {
                 if (pair.Key is not MethodBase method || pair.Value is null)
                 {
@@ -716,7 +716,7 @@ internal static class AssetMemoryPatch
                 }
 
                 int droppedNow = 0;
-                foreach (DictionaryEntry entry in _hmStates)
+                foreach (DictionaryEntry entry in SnapshotEntries(_hmStates))
                 {
                     object? state = entry.Value;
                     if (state is null)
@@ -767,6 +767,28 @@ internal static class AssetMemoryPatch
         }
     }
 
+    private static List<DictionaryEntry> SnapshotEntries(IDictionary dict)
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            var copy = new List<DictionaryEntry>();
+            try
+            {
+                foreach (DictionaryEntry entry in dict)
+                {
+                    copy.Add(entry);
+                }
+
+                return copy;
+            }
+            catch (InvalidOperationException) when (attempt < 2)
+            {
+            }
+        }
+
+        return new List<DictionaryEntry>();
+    }
+
     private static bool CanRebuildFromMetadata(MethodBase source)
     {
         if (source is DynamicMethod)
@@ -800,7 +822,7 @@ internal static class AssetMemoryPatch
 
             try
             {
-                foreach (DictionaryEntry entry in _hmStates)
+                foreach (DictionaryEntry entry in SnapshotEntries(_hmStates))
                 {
                     if (entry.Value is null ||
                         _hmSourceField?.GetValue(entry.Value) is not MethodBase source ||
